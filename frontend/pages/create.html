@@ -6,6 +6,13 @@
                     <span class="ws-section-title"><i class="fas fa-layer-group"></i> Workspaces</span>
                     <button id="new-workspace" class="ws-action-btn ws-action-btn-sm" title="New Workspace"><i class="fas fa-plus"></i></button>
                   </div>
+                  <label class="ws-template-row" for="new-workspace-template">
+                    <span>New from</span>
+                    <select id="new-workspace-template" class="ws-template-select" title="Template for new workspaces: soroban-sdk 28 with OpenZeppelin (OZ) crates, or plain soroban-sdk 30">
+                      <option value="default" selected>SDK 28 + OZ</option>
+                      <option value="sdk30">SDK 30 (plain)</option>
+                    </select>
+                  </label>
                   <div id="workspace-list" class="ws-list"></div>
                 </div>
                 <div class="ws-main">

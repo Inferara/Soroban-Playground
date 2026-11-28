@@ -606,12 +606,24 @@ function startMcpBridge() {
   mcpPollTimer = setInterval(() => pollMcpChanges(), MCP_POLL_MS);
 }
 
-async function loadDefaultFiles() {
+// Contract templates offered for new workspaces. The default pins the newest
+// soroban-sdk that the OpenZeppelin Stellar crates support; "sdk30" is a plain
+// contract on the latest soroban-sdk without the OpenZeppelin crates. Both share
+// lib.rs and test.rs; only Cargo.toml differs.
+const WORKSPACE_TEMPLATES = {
+  default: { label: 'soroban-sdk 28 + OpenZeppelin', cargoTomlPath: './templates/Cargo.toml' },
+  sdk30: { label: 'soroban-sdk 30 (plain)', cargoTomlPath: './templates/sdk30/Cargo.toml' },
+};
+
+async function loadDefaultFiles(templateId = 'default') {
+  const template = WORKSPACE_TEMPLATES[templateId] || WORKSPACE_TEMPLATES.default;
   const defaultFiles = {};
   const templateFiles = ['Cargo.toml', 'lib.rs', 'test.rs'];
   try {
     for (const fileName of templateFiles) {
-      const response = await fetch(`./templates/${fileName}`);
+      const templateUrl = fileName === 'Cargo.toml' ? template.cargoTomlPath : `./templates/${fileName}`;
+      // Versioned like the other frontend assets, so a template update is not hidden by the browser cache.
+      const response = await fetch(`${templateUrl}?v=0.8.2`);
       if (response.ok) {
         const targetPath = fileName === 'Cargo.toml' ? 'Cargo.toml' : `src/${fileName}`;
         defaultFiles[targetPath] = await response.text();
@@ -627,10 +639,10 @@ async function loadDefaultFiles() {
   return defaultFiles;
 }
 
-async function createDefaultWorkspace(name = 'Workspace 1') {
+async function createDefaultWorkspace(name = 'Workspace 1', templateId = 'default') {
   return createWorkspaceRecord({
     name,
-    files: await loadDefaultFiles(),
+    files: await loadDefaultFiles(templateId),
   });
 }
 
@@ -1223,14 +1235,14 @@ function renameActiveWorkspace(name) {
   renderWorkspaceList();
 }
 
-async function createWorkspace(name = null, workspaceFiles = null, source = null) {
+async function createWorkspace(name = null, workspaceFiles = null, source = null, templateId = 'default') {
   const workspace = workspaceFiles
     ? createWorkspaceRecord({
       name: name || `Workspace ${workspaces.length + 1}`,
       files: workspaceFiles,
       source,
     })
-    : await createDefaultWorkspace(name || `Workspace ${workspaces.length + 1}`);
+    : await createDefaultWorkspace(name || `Workspace ${workspaces.length + 1}`, templateId);
 
   workspace.source = source;
   workspaces = [workspace, ...workspaces];

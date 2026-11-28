@@ -31,9 +31,9 @@ RUN apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev libud
 # Needed for rustc_private / rustc_driver (scout-audit)
 RUN rustup component add rustc-dev llvm-tools-preview
 
-# Install stellar cli
-
-RUN cargo +stable install --locked stellar-cli
+# Install stellar cli (pinned; bump together with the contract templates)
+ARG STELLAR_CLI_VERSION=30.0.1
+RUN cargo +stable install --locked stellar-cli --version ${STELLAR_CLI_VERSION}
 RUN install -m 0755 /mnt/cargo/bin/stellar /usr/local/bin/stellar
 
 # Install scout in the image.
@@ -68,5 +68,12 @@ RUN cargo test
 RUN cargo scout-audit --toolchain
 RUN CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly;
 RUN stellar contract build
+
+# Warm the cache for the plain soroban-sdk 30 template as well
+RUN mkdir -p /workspace-sdk30/src
+COPY frontend/templates/sdk30/Cargo.toml /workspace-sdk30/Cargo.toml
+COPY frontend/templates/lib.rs /workspace-sdk30/src/lib.rs
+COPY frontend/templates/test.rs /workspace-sdk30/src/test.rs
+RUN cd /workspace-sdk30 && cargo fetch && cargo test && stellar contract build
 
 CMD ["bash"]

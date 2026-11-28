@@ -10,25 +10,25 @@ const PAGE_ORDER = [
 ];
 
 const PANEL_CSS = {
-  create: './style/workspace.css?v=0.8.0',
-  settings: './style/settings.css?v=0.8.0',
-  ai: './style/ai.css?v=0.8.0',
-  deploy: './style/deploy.css?v=0.8.0',
-  explore: './style/deploy.css?v=0.8.0',
-  academy: './style/academy.css?v=0.8.0',
+  create: './style/workspace.css?v=0.8.2',
+  settings: './style/settings.css?v=0.8.2',
+  ai: './style/ai.css?v=0.8.2',
+  deploy: './style/deploy.css?v=0.8.2',
+  explore: './style/deploy.css?v=0.8.2',
+  academy: './style/academy.css?v=0.8.2',
 };
 
 const LEGACY_SCRIPTS = [
-  './js/state.js?v=0.8.0',
-  './js/workspaces.js?v=0.8.0',
-  './js/academy.js?v=0.8.0',
-  './js/editor-init.js?v=0.8.0',
-  './js/console-utils.js?v=0.8.0',
-  './js/build-test.js?v=0.8.0',
-  './js/explore.js?v=0.8.0',
-  './js/network-settings.js?v=0.8.0',
-  './js/wallet-deploy.js?v=0.8.0',
-  './js/app-init.js?v=0.8.0',
+  './js/state.js?v=0.8.2',
+  './js/workspaces.js?v=0.8.2',
+  './js/academy.js?v=0.8.2',
+  './js/editor-init.js?v=0.8.2',
+  './js/console-utils.js?v=0.8.2',
+  './js/build-test.js?v=0.8.2',
+  './js/explore.js?v=0.8.2',
+  './js/network-settings.js?v=0.8.2',
+  './js/wallet-deploy.js?v=0.8.2',
+  './js/app-init.js?v=0.8.2',
 ];
 
 const loadedCss = new Set();
@@ -45,7 +45,7 @@ function loadCssForPanel(panelName) {
 }
 
 async function loadPage(name) {
-  const response = await fetch(`./pages/${name}.html?v=0.8.0`);
+  const response = await fetch(`./pages/${name}.html?v=0.8.2`);
   if (!response.ok) {
     throw new Error(`Failed to load ${name} panel (${response.status})`);
   }
