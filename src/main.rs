@@ -14,8 +14,8 @@
 */
 mod docker;
 mod models;
+mod queue;
 mod routes;
-mod semaphore;
 
 use actix_files::Files;
 use actix_web::{middleware::Logger, web, App, HttpServer};

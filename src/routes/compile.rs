@@ -1,4 +1,4 @@
-use actix_web::{post, web, HttpResponse, Responder};
+use actix_web::{post, web, HttpRequest, HttpResponse, Responder};
 use base64::Engine;
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -6,19 +6,21 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::{sync::mpsc, time};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tracing::{error, info};
+use tracing::info;
 
 use crate::{
     docker::run_in_docker_with_files_and_id_stream,
     models::{extract_main_source, CompileRequest},
-    semaphore::SEMAPHORE,
+    queue::BUILD_QUEUE,
+    routes::jobs::{client_key, wait_for_slot_streaming},
 };
 
 const WASM_BASE64_START: &[u8] = b"\n<<<SOROBAN_WASM_BASE64_START>>>\n";
 const WASM_BASE64_END: &[u8] = b"\n<<<SOROBAN_WASM_BASE64_END>>>\n";
 
 #[post("/compile")]
-pub async fn compile(req: web::Json<CompileRequest>) -> impl Responder {
+pub async fn compile(http: HttpRequest, req: web::Json<CompileRequest>) -> impl Responder {
+    let client = client_key(&http);
     let hash = {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
@@ -36,13 +38,6 @@ pub async fn compile(req: web::Json<CompileRequest>) -> impl Responder {
         hex::encode(h.finalize())
     };
 
-    let permit = match SEMAPHORE.acquire().await {
-        Ok(p) => p,
-        Err(_) => {
-            error!("Semaphore closed");
-            return HttpResponse::ServiceUnavailable().body("Server shutting down");
-        }
-    };
 
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
 
@@ -68,7 +63,9 @@ pub async fn compile(req: web::Json<CompileRequest>) -> impl Responder {
     let build_hash = hash.clone();
 
     tokio::spawn(async move {
-        let _permit = permit;
+        let Some(_permit) = wait_for_slot_streaming(&BUILD_QUEUE, &client, &tx).await else {
+            return;
+        };
         let mut heartbeat = time::interval(Duration::from_secs(25));
 
         let compile_fut = run_in_docker_with_files_and_id_stream(

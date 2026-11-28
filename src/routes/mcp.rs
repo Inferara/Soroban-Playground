@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    docker::run_in_docker_with_files_and_id, models::extract_main_source, semaphore::SEMAPHORE,
+    docker::run_in_docker_with_files_and_id, models::extract_main_source, queue::BUILD_QUEUE,
 };
 
 const SESSION_TTL: Duration = Duration::from_secs(90);
@@ -622,11 +622,13 @@ pub(crate) async fn run_project_command_for_user(
         return Err("No src/lib.rs or lib.rs file found".to_string());
     };
 
-    let permit = SEMAPHORE
-        .acquire()
+    let mut ticket = BUILD_QUEUE
+        .enqueue(user_key)
+        .map_err(|e| e.user_message().trim().to_string())?;
+    let _permit = ticket
+        .turn()
         .await
-        .map_err(|_| "Server shutting down".to_string())?;
-    let _permit = permit;
+        .ok_or_else(|| "Server shutting down".to_string())?;
 
     let build_id = if command_name == "build" || command_name == "audit" {
         let mut hash = Sha256::new();
@@ -1184,16 +1186,21 @@ pub async fn run_command(
         );
     };
 
-    let permit = match SEMAPHORE.acquire().await {
-        Ok(permit) => permit,
-        Err(_) => {
+    let mut ticket = match BUILD_QUEUE.enqueue(&user_key) {
+        Ok(ticket) => ticket,
+        Err(error) => {
             return error_response(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "Server shutting down",
+                actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+                error.user_message().trim(),
             )
         }
     };
-    let _permit = permit;
+    let Some(_permit) = ticket.turn().await else {
+        return error_response(
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            "Server shutting down",
+        );
+    };
 
     let build_id = if command_name == "build" || command_name == "audit" {
         let mut hash = Sha256::new();

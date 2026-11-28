@@ -1,4 +1,4 @@
-use actix_web::{post, web, HttpResponse, Responder};
+use actix_web::{post, web, HttpRequest, HttpResponse, Responder};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use std::time::Duration;
@@ -8,19 +8,15 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::{
     docker::run_in_docker_with_files_and_id_stream,
     models::{extract_main_source, CompileRequest},
-    semaphore::SEMAPHORE,
+    queue::BUILD_QUEUE,
+    routes::jobs::{client_key, wait_for_slot_streaming},
 };
 
 #[post("/scout-audit")]
-pub async fn scout_audit(req: web::Json<CompileRequest>) -> impl Responder {
+pub async fn scout_audit(http: HttpRequest, req: web::Json<CompileRequest>) -> impl Responder {
+    let client = client_key(&http);
     println!("Running scout audit");
 
-    let permit = match SEMAPHORE.acquire().await {
-        Ok(p) => p,
-        Err(_) => {
-            return HttpResponse::ServiceUnavailable().body("Server shutting down");
-        }
-    };
 
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
 
@@ -56,7 +52,9 @@ pub async fn scout_audit(req: web::Json<CompileRequest>) -> impl Responder {
     };
 
     tokio::spawn(async move {
-        let _permit = permit;
+        let Some(_permit) = wait_for_slot_streaming(&BUILD_QUEUE, &client, &tx).await else {
+            return;
+        };
         let mut heartbeat = time::interval(Duration::from_secs(25));
 
         let scout_fut = run_in_docker_with_files_and_id_stream(
