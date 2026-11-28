@@ -622,7 +622,8 @@ async function loadDefaultFiles(templateId = 'default') {
   try {
     for (const fileName of templateFiles) {
       const templateUrl = fileName === 'Cargo.toml' ? template.cargoTomlPath : `./templates/${fileName}`;
-      const response = await fetch(templateUrl);
+      // Versioned like the other frontend assets, so a template update is not hidden by the browser cache.
+      const response = await fetch(`${templateUrl}?v=0.8.2`);
       if (response.ok) {
         const targetPath = fileName === 'Cargo.toml' ? 'Cargo.toml' : `src/${fileName}`;
         defaultFiles[targetPath] = await response.text();

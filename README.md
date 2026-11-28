@@ -128,9 +128,11 @@ git pull origin main
 git fetch origin
 git reset --hard origin/main
 
-# Optional update OZ or other dependencies in cargo.toml.template
+# Rebuild the sandbox image. Remove the cargo-cache volume first: Docker only fills a
+# volume from the image when the volume is empty, so an old volume would keep the old
+# stellar-cli and Scout on the PATH ahead of the versions pinned in the new image.
 docker system prune -a
-docker run --rm -v cargo-cache:/cache alpine sh -c "rm -rf /cache/target/debug /cache/target/tmp"
+docker volume rm cargo-cache
 docker volume create cargo-cache
 docker build --pull --no-cache -f Dockerfile.sandbox -t wasm_sandbox .
 
