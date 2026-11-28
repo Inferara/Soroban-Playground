@@ -177,7 +177,10 @@ pub async fn assistant(
         }
     };
 
-    let rate_key = format!("{}:{}", client_identity(&req), user_key);
+    // Until sign-in exists the per-user window counts by connection address: bearer tokens
+    // are chosen by the client.
+    let queue_client = client_identity(&req);
+    let rate_key = queue_client.clone();
     let limit_result = {
         let mut limiter = match ai_state.limiter.lock() {
             Ok(limiter) => limiter,
@@ -209,6 +212,7 @@ pub async fn assistant(
             tx,
             mcp_state,
             user_key,
+            queue_client,
             active_workspace_id,
             message,
             api_key,
@@ -227,6 +231,7 @@ async fn run_assistant_task(
     tx: mpsc::UnboundedSender<Bytes>,
     mcp_state: Data<McpState>,
     user_key: String,
+    queue_client: String,
     active_workspace_id: String,
     user_message: String,
     api_key: String,
@@ -321,6 +326,7 @@ async fn run_assistant_task(
             let tool_result = execute_tool_call(
                 &mcp_state,
                 &user_key,
+                &queue_client,
                 &active_workspace_id,
                 &tool_call.function.name,
                 &tool_call.function.arguments,
@@ -396,6 +402,7 @@ async fn call_openrouter(
 async fn execute_tool_call(
     state: &Data<McpState>,
     user_key: &str,
+    queue_client: &str,
     active_project_id: &str,
     name: &str,
     raw_arguments: &str,
@@ -465,7 +472,7 @@ async fn execute_tool_call(
         "soropg_run_command" => {
             let command = required_str(&args, "command")?;
             serde_json::to_value(
-                run_project_command_for_user(state, user_key, project_id, command).await?,
+                run_project_command_for_user(state, user_key, queue_client, project_id, command).await?,
             )
             .map_err(|error| error.to_string())
         }
@@ -645,33 +652,7 @@ fn send_event(tx: &mpsc::UnboundedSender<Bytes>, event: &str, data: Value) {
 }
 
 fn client_identity(req: &HttpRequest) -> String {
-    if let Some(forwarded) = req
-        .headers()
-        .get("Forwarded")
-        .and_then(|value| value.to_str().ok())
-    {
-        if let Some(for_part) = forwarded
-            .split(';')
-            .find(|part| part.trim_start().starts_with("for="))
-        {
-            return for_part
-                .trim()
-                .trim_start_matches("for=")
-                .trim_matches('"')
-                .to_string();
-        }
-    }
-    if let Some(forwarded_for) = req
-        .headers()
-        .get("X-Forwarded-For")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-    {
-        return forwarded_for.trim().to_string();
-    }
-    req.peer_addr()
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+    crate::client_address::client_key(req)
 }
 
 fn public_origin(req: &HttpRequest) -> String {

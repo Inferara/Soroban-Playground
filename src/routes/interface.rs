@@ -1,24 +1,33 @@
-use actix_web::{post, web, HttpResponse, Responder};
+use actix_web::{post, web, HttpRequest, HttpResponse, Responder};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use std::time::Duration;
 use tokio::{sync::mpsc, time};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::{docker::run_in_docker_no_files, models::InterfaceRequest, semaphore::SEMAPHORE};
+use crate::{
+    docker::run_in_docker_no_files,
+    models::InterfaceRequest,
+    queue::BUILD_QUEUE,
+    routes::jobs::client_key,
+};
 
 #[post("/interface")]
-pub async fn interface(req: web::Json<InterfaceRequest>) -> impl Responder {
+pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> impl Responder {
+    let client = client_key(&http);
     println!("Requesting contract interface");
 
-    let permit = match SEMAPHORE.acquire().await {
-        Ok(p) => p,
-        Err(_) => {
-            return HttpResponse::ServiceUnavailable().body("Server shutting down");
+
+    let mut ticket = match BUILD_QUEUE.enqueue(&client) {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            return HttpResponse::TooManyRequests()
+                .content_type("text/plain; charset=utf-8")
+                .body(error.user_message());
         }
     };
 
-    let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(10);
+    let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
     let network = req.network.clone();
     let contract_id = req.contract.clone();
     let clean_network: String = network.chars().filter(|c| c.is_alphanumeric()).collect();
@@ -39,7 +48,10 @@ pub async fn interface(req: web::Json<InterfaceRequest>) -> impl Responder {
     // let command = format!("{}", contract_id);
 
     tokio::spawn(async move {
-        let _permit = permit;
+        // The interface text is parsed by the page, so no queue messages go into it.
+        let Some(_permit) = ticket.turn().await else {
+            return;
+        };
         let mut heartbeat = time::interval(Duration::from_secs(25));
 
         let interface_fut = run_in_docker_no_files(&command);
@@ -47,17 +59,18 @@ pub async fn interface(req: web::Json<InterfaceRequest>) -> impl Responder {
 
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 _ = heartbeat.tick() => {
-                    if tx.send(Ok(Bytes::from_static(b" "))).await.is_err() { break; }
+                    if tx.send(Bytes::from_static(b" ")).is_err() { break; }
                 }
                 res = &mut interface_fut => {
                     match res {
                         Ok((stdout, _tmp)) => {
-                            let _ = tx.send(Ok(Bytes::from(stdout))).await;
+                            let _ = tx.send(Bytes::from(stdout));
                         }
                         Err(e) => {
                             let msg = format!("Interface Errors: \n{}\n", e);
-                            let _ = tx.send(Ok(Bytes::from(msg))).await;
+                            let _ = tx.send(Bytes::from(msg));
                         }
                     }
                     break;
@@ -66,10 +79,7 @@ pub async fn interface(req: web::Json<InterfaceRequest>) -> impl Responder {
         }
     });
 
-    let stream = ReceiverStream::new(rx).map(|chunk| match chunk {
-        Ok(bytes) => Ok::<Bytes, actix_web::Error>(bytes),
-        Err(_) => unreachable!(),
-    });
+    let stream = UnboundedReceiverStream::new(rx).map(Ok::<Bytes, actix_web::Error>);
 
     HttpResponse::Ok()
         .content_type("text/plain; charset=utf-8")
