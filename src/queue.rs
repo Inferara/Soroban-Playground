@@ -111,10 +111,6 @@ impl BuildQueue {
         })
     }
 
-    pub fn limits(&self) -> QueueLimits {
-        self.state.lock().unwrap().limits
-    }
-
     /// (running, waiting) right now.
     pub fn load(&self) -> (usize, usize) {
         let state = self.state.lock().unwrap();
