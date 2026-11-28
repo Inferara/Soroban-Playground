@@ -440,3 +440,28 @@
     max-height: 120px;
   }
 }
+
+/* ── New-workspace template picker ── */
+.ws-template-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 11px;
+  color: var(--text-dim);
+  border-bottom: 1px solid var(--border-color);
+  flex-shrink: 0;
+}
+
+.ws-template-select {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--input-text);
+  background: var(--panel-control-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+}

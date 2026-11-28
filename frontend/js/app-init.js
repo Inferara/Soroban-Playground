@@ -52,8 +52,11 @@ async function init() {
     newWorkspaceButton.addEventListener('click', async () => {
       const name = prompt('Name the new workspace:', `Workspace ${workspaces.length + 1}`);
       if (name === null) return;
-      await createWorkspace(name.trim() || null);
-      setWorkspaceStatus('Created a new workspace.');
+      const templateSelect = document.getElementById('new-workspace-template');
+      const templateId = templateSelect ? templateSelect.value : 'default';
+      await createWorkspace(name.trim() || null, null, null, templateId);
+      const templateLabel = (WORKSPACE_TEMPLATES[templateId] || WORKSPACE_TEMPLATES.default).label;
+      setWorkspaceStatus(`Created a new workspace (${templateLabel}).`);
     });
   }
 

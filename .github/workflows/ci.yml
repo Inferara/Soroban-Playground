@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Server (build + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: cargo test
+
+  mcp:
+    name: soropg-mcp package
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mcp/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+  templates:
+    name: Contract template (${{ matrix.template }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - template: default
+            cargo_toml: frontend/templates/Cargo.toml
+          - template: sdk30
+            cargo_toml: frontend/templates/sdk30/Cargo.toml
+    env:
+      STELLAR_CLI_VERSION: 30.0.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
+      - name: Assemble the template project
+        run: |
+          mkdir -p "$RUNNER_TEMP/project/src"
+          cp "${{ matrix.cargo_toml }}" "$RUNNER_TEMP/project/Cargo.toml"
+          cp frontend/templates/lib.rs frontend/templates/test.rs "$RUNNER_TEMP/project/src/"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ runner.temp }}/project
+          key: template-${{ matrix.template }}
+      - name: Install stellar-cli ${{ env.STELLAR_CLI_VERSION }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/stellar.tar.gz" \
+            "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/stellar.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/stellar" /usr/local/bin/stellar
+          stellar --version
+      - name: Unit tests
+        working-directory: ${{ runner.temp }}/project
+        run: cargo test
+      - name: Build the contract (WASM)
+        working-directory: ${{ runner.temp }}/project
+        run: |
+          stellar contract build
+          ls -l target/wasm32v1-none/release/*.wasm
