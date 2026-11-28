@@ -48,6 +48,10 @@ const SANDBOX_USER: &str = "10001:10001";
 /// the dated nightly installed in Dockerfile.sandbox (ARG RUST_NIGHTLY); a test checks that.
 const SANDBOX_TOOLCHAIN: &str = "nightly-2026-11-25";
 
+/// Scout runs on the dated nightly its detectors are built for (ARG SCOUT_NIGHTLY in
+/// Dockerfile.sandbox); it picks its detectors by the active toolchain.
+const SCOUT_TOOLCHAIN: &str = "nightly-2025-08-07";
+
 /// Most output a sandbox job may produce. Beyond this the job is stopped. The stdout limit
 /// is for the base64 WASM; the stderr limit is for the build log, which is also all that is
 /// streamed to the page.
@@ -70,6 +74,13 @@ impl Job {
             Job::Build => "stellar contract build",
             Job::Test => "cargo test",
             Job::Scout => "CARGO_BUILD_JOBS=1 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly",
+        }
+    }
+
+    fn toolchain(self) -> &'static str {
+        match self {
+            Job::Scout => SCOUT_TOOLCHAIN,
+            _ => SANDBOX_TOOLCHAIN,
         }
     }
 
@@ -302,7 +313,7 @@ const INTERFACE_LIMITS: Limits = Limits {
 
 /// The `docker run` arguments shared by every sandbox container, up to (not including) the
 /// volumes, environment and image.
-fn isolation_args(name: &str, limits: &Limits) -> Vec<String> {
+fn isolation_args(name: &str, limits: &Limits, toolchain: &str) -> Vec<String> {
     [
         "run",
         "--rm",
@@ -336,7 +347,7 @@ fn isolation_args(name: &str, limits: &Limits) -> Vec<String> {
     ]
     .iter()
     .map(|s| s.to_string())
-    .chain(std::iter::once(format!("RUSTUP_TOOLCHAIN={}", SANDBOX_TOOLCHAIN)))
+    .chain(std::iter::once(format!("RUSTUP_TOOLCHAIN={}", toolchain)))
     .collect()
 }
 
@@ -639,7 +650,7 @@ async fn fetch_dependencies(
     tx: Option<mpsc::UnboundedSender<Bytes>>,
 ) -> Result<(), String> {
     let name = container_name();
-    let mut args = isolation_args(&name, &FETCH_LIMITS);
+    let mut args = isolation_args(&name, &FETCH_LIMITS, SANDBOX_TOOLCHAIN);
     args.extend(
         [
             "--volume".to_string(),
@@ -691,7 +702,7 @@ pub async fn run_contract_job_with(
     fetch_dependencies(config, &project.manifests_tar()?, tx.clone()).await?;
 
     let name = container_name();
-    let mut args = isolation_args(&name, &JOB_LIMITS);
+    let mut args = isolation_args(&name, &JOB_LIMITS, job.toolchain());
     args.extend(
         [
             "--volume".to_string(),
@@ -742,7 +753,7 @@ pub async fn run_contract_job_with(
 pub async fn run_contract_interface(network_args: &str, contract_id: &str) -> Result<Vec<u8>, String> {
     let config = SandboxConfig::from_env();
     let name = container_name();
-    let mut args = isolation_args(&name, &INTERFACE_LIMITS);
+    let mut args = isolation_args(&name, &INTERFACE_LIMITS, SANDBOX_TOOLCHAIN);
     args.extend(
         [
             "--env".to_string(),
@@ -927,7 +938,7 @@ mod tests {
 
     #[test]
     fn every_container_is_isolated() {
-        let job = isolation_args("x", &JOB_LIMITS).join(" ");
+        let job = isolation_args("x", &JOB_LIMITS, SANDBOX_TOOLCHAIN).join(" ");
         for expected in [
             "--user 10001:10001",
             "--cap-drop ALL",
@@ -943,12 +954,12 @@ mod tests {
         }
         assert!(!job.contains("/host-tmp"));
         assert!(!job.contains("--privileged"));
-        assert!(isolation_args("x", &FETCH_LIMITS).join(" ").contains("--network bridge"));
+        assert!(isolation_args("x", &FETCH_LIMITS, SANDBOX_TOOLCHAIN).join(" ").contains("--network bridge"));
     }
 
     #[test]
     fn containers_are_labelled_and_stop_themselves() {
-        let args = isolation_args("x", &JOB_LIMITS).join(" ");
+        let args = isolation_args("x", &JOB_LIMITS, SANDBOX_TOOLCHAIN).join(" ");
         assert!(args.contains("--label soropg.sandbox=1"));
         let limited = self_limited("cargo test".to_string(), Duration::from_secs(180));
         assert_eq!(limited, vec!["timeout", "--signal=KILL", "210", "bash", "-c", "cargo test"]);
@@ -957,9 +968,12 @@ mod tests {
     #[test]
     fn every_container_pins_the_toolchain() {
         for limits in [&JOB_LIMITS, &FETCH_LIMITS, &INTERFACE_LIMITS] {
-            let args = isolation_args("x", limits).join(" ");
+            let args = isolation_args("x", limits, SANDBOX_TOOLCHAIN).join(" ");
             assert!(args.contains(&format!("--env RUSTUP_TOOLCHAIN={}", SANDBOX_TOOLCHAIN)), "{args}");
         }
+        assert_eq!(Job::Build.toolchain(), SANDBOX_TOOLCHAIN);
+        assert_eq!(Job::Test.toolchain(), SANDBOX_TOOLCHAIN);
+        assert_eq!(Job::Scout.toolchain(), SCOUT_TOOLCHAIN);
         assert!(FETCH_SCRIPT.contains("rustup which cargo"));
     }
 
@@ -972,6 +986,11 @@ mod tests {
             "Dockerfile.sandbox must install {SANDBOX_TOOLCHAIN}"
         );
         assert!(SANDBOX_TOOLCHAIN.starts_with("nightly-20"), "a dated toolchain, never a bare channel");
+        let scout = format!("ARG SCOUT_NIGHTLY={}", SCOUT_TOOLCHAIN.trim_start_matches("nightly-"));
+        assert!(
+            dockerfile.lines().any(|line| line.trim_end() == scout),
+            "Dockerfile.sandbox must build Scout for {SCOUT_TOOLCHAIN}"
+        );
     }
 
     #[test]

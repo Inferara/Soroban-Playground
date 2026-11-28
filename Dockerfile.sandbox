@@ -75,6 +75,7 @@ RUN set -eux; \
         cd /templates/$t; cargo fetch; cargo test; stellar contract build; \
     done; \
     cd /templates/default; \
+    export RUSTUP_TOOLCHAIN=nightly-${SCOUT_NIGHTLY}; \
     cargo scout-audit --toolchain; \
     CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly; \
     rm -rf /cargo-registry/bin
