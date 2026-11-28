@@ -231,6 +231,27 @@ async fn sandbox_container_is_stopped_when_the_job_is_dropped() {
     cleanup(&config, &["it-slow"]).await;
 }
 
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_toolchain_files_in_a_project_have_no_effect() {
+    let config = config();
+    // Both toolchain file forms name a channel that is not installed in the image. Every job
+    // must still build with the sandbox's own toolchain.
+    for (file, content) in [
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.60.0\"\n"),
+        ("rust-toolchain", "1.60.0\n"),
+    ] {
+        let mut files = template(TEMPLATE_SDK30_CARGO).into_files();
+        files.push((file.into(), content.into()));
+        let project = Project::unchecked(files, "ExampleContract");
+        let output = run_contract_job_with(&config, Job::Build, &project, "it-toolchain", None)
+            .await
+            .unwrap_or_else(|e| panic!("{file} must not change the toolchain: {e}"));
+        assert!(output.wasm.is_some());
+    }
+    cleanup(&config, &["it-toolchain"]).await;
+}
+
 /// A project whose build script only checks for the marker the "alice" client leaves.
 fn marker_probe() -> Project {
     probing_project(

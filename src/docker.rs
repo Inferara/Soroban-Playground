@@ -44,6 +44,19 @@ const INTERFACE_TIMEOUT_SECS: u64 = 60;
 /// The user id the sandbox image runs jobs as (created in Dockerfile.sandbox).
 const SANDBOX_USER: &str = "10001:10001";
 
+/// The Rust toolchain every sandbox container uses, whatever the project asks for. It must be
+/// the dated nightly installed in Dockerfile.sandbox (ARG RUST_NIGHTLY); a test checks that.
+const SANDBOX_TOOLCHAIN: &str = "nightly-2026-11-25";
+
+/// Most output a sandbox job may produce. Beyond this the job is stopped. The stdout limit
+/// is for the base64 WASM; the stderr limit is for the build log, which is also all that is
+/// streamed to the page.
+const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 2 * 1024 * 1024;
+
+/// File names a project may not contain: they would choose the toolchain the sandbox runs.
+const FORBIDDEN_FILE_NAMES: &[&str] = &["rust-toolchain", "rust-toolchain.toml"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Job {
     Build,
@@ -319,9 +332,11 @@ fn isolation_args(name: &str, limits: &Limits) -> Vec<String> {
         limits.memory,
         "--network",
         if limits.network { "bridge" } else { "none" },
+        "--env",
     ]
     .iter()
     .map(|s| s.to_string())
+    .chain(std::iter::once(format!("RUSTUP_TOOLCHAIN={}", SANDBOX_TOOLCHAIN)))
     .collect()
 }
 
@@ -329,7 +344,9 @@ fn isolation_args(name: &str, limits: &Limits) -> Vec<String> {
 /// read-only shared cache, then the project unpacked from stdin.
 const JOB_PROLOGUE: &str = concat!(
     "set -eu; ",
-    "mkdir -p /tmp/cargo-home /tmp/home /workspace/project; ",
+    "mkdir -p /tmp/cargo-home/bin /tmp/home /workspace/project; ",
+    // Scout looks for rustup in $CARGO_HOME/bin.
+    "ln -s /usr/local/cargo/bin/rustup /tmp/cargo-home/bin/rustup; ",
     "ln -s /cargo-registry/registry /tmp/cargo-home/registry; ",
     "if [ -d /cargo-registry/git ]; then ln -s /cargo-registry/git /tmp/cargo-home/git; fi; ",
     "tar -x -C /workspace/project; ",
@@ -370,7 +387,10 @@ const FETCH_SCRIPT: &str = concat!(
     "mkdir -p /workspace/project; ",
     "tar -x -C /workspace/project; ",
     "cd /workspace/project; ",
-    "cargo fetch --quiet 1>&2"
+    // Call the pinned toolchain's cargo directly rather than through the rustup proxy.
+    "\"$(rustup which cargo)\" fetch --quiet 1>&2; ",
+    // Nothing in the shared registry needs to be executable.
+    "find /cargo-registry/registry /cargo-registry/git -type f -perm /111 -exec chmod a-x {} + 2>/dev/null || true"
 );
 
 /// A validated project, ready to be sent into a container.
@@ -416,6 +436,12 @@ impl Project {
             if !is_safe_relative_path(&target_path) {
                 return Err(format!("Invalid filename: {}", target_path));
             }
+            if is_forbidden_file(&target_path) {
+                return Err(format!(
+                    "{} is not supported here: the playground always uses its own Rust toolchain.",
+                    target_path
+                ));
+            }
             out.push((target_path, content.clone()));
         }
 
@@ -435,18 +461,38 @@ impl Project {
         }
     }
 
+    #[cfg(test)]
+    pub fn into_files(self) -> Vec<(String, String)> {
+        self.files
+    }
+
     pub fn wasm_name(&self) -> String {
         to_snake_case(&self.contract_name)
     }
 
     fn tar(&self) -> Result<Vec<u8>, String> {
+        self.tar_with(|_, content| content)
+    }
+
+    /// What the fetch step gets: the manifests as they are, every other file present but empty,
+    /// so Cargo sees the same targets without any project code being there.
+    fn manifests_tar(&self) -> Result<Vec<u8>, String> {
+        self.tar_with(|path, content| if is_manifest(path) { content } else { "" })
+    }
+
+    fn tar_with<'a>(&'a self, content_for: impl Fn(&str, &'a str) -> &'a str) -> Result<Vec<u8>, String> {
         let mut builder = tar::Builder::new(Vec::new());
         for (path, content) in &self.files {
             if !is_safe_relative_path(path) {
                 return Err(format!("Invalid filename: {}", path));
             }
+            if is_forbidden_file(path) {
+                continue;
+            }
+            let content = content_for(path, content);
             let mut header = tar::Header::new_gnu();
             header.set_size(content.len() as u64);
+            // Never executable, whatever the project intends.
             header.set_mode(0o644);
             header.set_cksum();
             builder
@@ -473,8 +519,64 @@ async fn run_container(
     timeout: Duration,
     tx: Option<mpsc::UnboundedSender<Bytes>>,
 ) -> Result<ContainerRun, String> {
+    run_process("docker", args, stdin, name, timeout, tx, OutputLimits::default()).await
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OutputLimits {
+    stdout: usize,
+    stderr: usize,
+}
+
+impl Default for OutputLimits {
+    fn default() -> Self {
+        Self {
+            stdout: MAX_STDOUT_BYTES,
+            stderr: MAX_STDERR_BYTES,
+        }
+    }
+}
+
+/// Reads a stream up to `limit` bytes, forwarding what it reads to `tx` if given. Reports on
+/// `overflow` and stops as soon as the limit is passed.
+async fn collect_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+    overflow: mpsc::UnboundedSender<&'static str>,
+    stream: &'static str,
+) -> Vec<u8> {
+    let mut collected = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if collected.len() + n > limit {
+                    let _ = overflow.send(stream);
+                    break;
+                }
+                collected.extend_from_slice(&chunk[..n]);
+                if let Some(tx) = &tx {
+                    let _ = tx.send(Bytes::copy_from_slice(&chunk[..n]));
+                }
+            }
+        }
+    }
+    collected
+}
+
+async fn run_process(
+    program: &str,
+    args: Vec<String>,
+    stdin: Vec<u8>,
+    name: &str,
+    timeout: Duration,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+    limits: OutputLimits,
+) -> Result<ContainerRun, String> {
     let mut guard = ContainerGuard::new(name);
-    let mut child = tokio::process::Command::new("docker")
+    let mut child = tokio::process::Command::new(program)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -484,42 +586,36 @@ async fn run_container(
         .map_err(|e| format!("Could not start the sandbox: {}", e))?;
 
     let mut child_stdin = child.stdin.take().ok_or("Failed to open sandbox stdin")?;
-    let mut stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
-    let mut stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
+    let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
+    let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
 
     let feed = tokio::spawn(async move {
         let _ = child_stdin.write_all(&stdin).await;
         let _ = child_stdin.shutdown().await;
     });
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf).await;
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut collected = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match stderr.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    collected.extend_from_slice(&chunk[..n]);
-                    if let Some(tx) = &tx {
-                        let _ = tx.send(Bytes::copy_from_slice(&chunk[..n]));
-                    }
-                }
-            }
-        }
-        collected
-    });
+    let (overflow_tx, mut overflow_rx) = mpsc::unbounded_channel::<&'static str>();
+    let stdout_task = tokio::spawn(collect_capped(stdout, limits.stdout, None, overflow_tx.clone(), "stdout"));
+    let stderr_task = tokio::spawn(collect_capped(stderr, limits.stderr, tx, overflow_tx, "stderr"));
 
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(result) => result.map_err(|e| e.to_string())?,
-        Err(_) => {
+    let status = tokio::select! {
+        waited = tokio::time::timeout(timeout, child.wait()) => match waited {
+            Ok(result) => result.map_err(|e| e.to_string())?,
+            Err(_) => {
+                feed.abort();
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(timeout_message(timeout));
+            }
+        },
+        Some(stream) = overflow_rx.recv() => {
             feed.abort();
             stdout_task.abort();
             stderr_task.abort();
-            return Err(timeout_message(timeout));
+            // Dropping `child` and `guard` stops the container.
+            return Err(format!(
+                "The job wrote more output than allowed (on {}) and was stopped.",
+                stream
+            ));
         }
     };
     guard.disarm();
@@ -592,7 +688,7 @@ pub async fn run_contract_job_with(
     tx: Option<mpsc::UnboundedSender<Bytes>>,
 ) -> Result<JobOutput, String> {
     let tar = project.tar()?;
-    fetch_dependencies(config, &tar, tx.clone()).await?;
+    fetch_dependencies(config, &project.manifests_tar()?, tx.clone()).await?;
 
     let name = container_name();
     let mut args = isolation_args(&name, &JOB_LIMITS);
@@ -684,6 +780,18 @@ fn extract_wasm(stdout: &[u8]) -> Option<Vec<u8>> {
     let end = start + text[start..].find(WASM_BASE64_END)?;
     let encoded: String = text[start..end].chars().filter(|c| !c.is_whitespace()).collect();
     base64::engine::general_purpose::STANDARD.decode(encoded).ok()
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn is_forbidden_file(path: &str) -> bool {
+    FORBIDDEN_FILE_NAMES.contains(&file_name(path))
+}
+
+fn is_manifest(path: &str) -> bool {
+    file_name(path) == "Cargo.toml"
 }
 
 fn is_safe_relative_path(path: &str) -> bool {
@@ -844,6 +952,133 @@ mod tests {
         assert!(args.contains("--label soropg.sandbox=1"));
         let limited = self_limited("cargo test".to_string(), Duration::from_secs(180));
         assert_eq!(limited, vec!["timeout", "--signal=KILL", "210", "bash", "-c", "cargo test"]);
+    }
+
+    #[test]
+    fn every_container_pins_the_toolchain() {
+        for limits in [&JOB_LIMITS, &FETCH_LIMITS, &INTERFACE_LIMITS] {
+            let args = isolation_args("x", limits).join(" ");
+            assert!(args.contains(&format!("--env RUSTUP_TOOLCHAIN={}", SANDBOX_TOOLCHAIN)), "{args}");
+        }
+        assert!(FETCH_SCRIPT.contains("rustup which cargo"));
+    }
+
+    #[test]
+    fn the_pinned_toolchain_is_the_one_in_the_image() {
+        let dockerfile = include_str!("../Dockerfile.sandbox");
+        let expected = format!("ARG RUST_NIGHTLY={}", SANDBOX_TOOLCHAIN);
+        assert!(
+            dockerfile.lines().any(|line| line.trim_end() == expected),
+            "Dockerfile.sandbox must install {SANDBOX_TOOLCHAIN}"
+        );
+        assert!(SANDBOX_TOOLCHAIN.starts_with("nightly-20"), "a dated toolchain, never a bare channel");
+    }
+
+    #[test]
+    fn toolchain_files_are_rejected_and_never_sent() {
+        for name in ["rust-toolchain", "rust-toolchain.toml", "sub/rust-toolchain.toml"] {
+            let mut files = HashMap::new();
+            files.insert("Cargo.toml".to_string(), "[package]\nname = \"project\"\n".to_string());
+            files.insert("src/lib.rs".to_string(), "#[contract]\npub struct A;".to_string());
+            files.insert(name.to_string(), "[toolchain]\nchannel = \"stable\"\n".to_string());
+            let error = Project::prepare("#[contract]\npub struct A;", Some(files)).unwrap_err();
+            assert!(error.contains("toolchain"), "{error}");
+        }
+        let project = Project::unchecked(
+            vec![
+                ("Cargo.toml".into(), "m".into()),
+                ("rust-toolchain.toml".into(), "t".into()),
+            ],
+            "A",
+        );
+        for tar in [project.tar().unwrap(), project.manifests_tar().unwrap()] {
+            let names = tar_entries(&tar).into_iter().map(|(n, _, _)| n).collect::<Vec<_>>();
+            assert_eq!(names, vec!["Cargo.toml"]);
+        }
+    }
+
+    #[test]
+    fn the_fetch_step_gets_manifests_and_empty_stubs_only() {
+        let project = Project::unchecked(
+            vec![
+                ("Cargo.toml".into(), "[package]".into()),
+                ("build.rs".into(), "fn main() { do_things() }".into()),
+                ("src/lib.rs".into(), "code".into()),
+                ("member/Cargo.toml".into(), "[package] member".into()),
+            ],
+            "A",
+        );
+        let entries = tar_entries(&project.manifests_tar().unwrap());
+        assert_eq!(
+            entries.iter().map(|(n, c, _)| (n.as_str(), c.as_str())).collect::<Vec<_>>(),
+            vec![
+                ("Cargo.toml", "[package]"),
+                ("build.rs", ""),
+                ("src/lib.rs", ""),
+                ("member/Cargo.toml", "[package] member"),
+            ]
+        );
+        assert!(entries.iter().all(|(_, _, mode)| mode & 0o111 == 0), "nothing executable");
+    }
+
+    fn tar_entries(tar: &[u8]) -> Vec<(String, String, u32)> {
+        use std::io::Read;
+        let mut archive = tar::Archive::new(tar);
+        archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let name = e.path().unwrap().to_string_lossy().to_string();
+                let mode = e.header().mode().unwrap();
+                let mut content = String::new();
+                e.read_to_string(&mut content).unwrap();
+                (name, content, mode)
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_past_the_limit_stops_the_job() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let limits = OutputLimits { stdout: 1024, stderr: 1024 };
+        let result = run_process(
+            "sh",
+            vec!["-c".into(), "head -c 100000 /dev/zero >&2; sleep 30".into()],
+            Vec::new(),
+            "soropg-test-not-a-container",
+            Duration::from_secs(20),
+            Some(tx),
+            limits,
+        )
+        .await;
+        let error = result.err().expect("overflow is an error");
+        assert!(error.contains("more output than allowed"), "{error}");
+        let mut streamed = 0;
+        while let Ok(chunk) = rx.try_recv() {
+            streamed += chunk.len();
+        }
+        assert!(streamed <= 1024, "streamed {streamed} bytes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_within_the_limit_is_kept() {
+        let result = run_process(
+            "sh",
+            vec!["-c".into(), "printf out; printf err >&2".into()],
+            Vec::new(),
+            "soropg-test-not-a-container",
+            Duration::from_secs(20),
+            None,
+            OutputLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert_eq!(result.stdout, b"out");
+        assert_eq!(result.stderr, b"err");
     }
 
     #[test]
