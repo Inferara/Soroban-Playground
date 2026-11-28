@@ -6,7 +6,7 @@ use tokio::{sync::mpsc, time};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::{
-    docker::run_in_docker_no_files,
+    docker::run_contract_interface,
     models::InterfaceRequest,
     queue::BUILD_QUEUE,
     routes::jobs::client_key,
@@ -41,20 +41,20 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
     } else if clean_network_string == "futurenet" {
         clean_network_string = "futurenet --rpc-url https://rpc-futurenet.stellar.org --network-passphrase \"Test SDF Future Network ; October 2022\"".to_string();
     }
-    let command = format!(
-        "stellar contract info interface --network {} --contract-id {}",
-        clean_network_string, clean_contract_id
-    );
-    // let command = format!("{}", contract_id);
 
     tokio::spawn(async move {
-        // The interface text is parsed by the page, so no queue messages go into it.
-        let Some(_permit) = ticket.turn().await else {
-            return;
+        // The interface text is parsed by the page, so no queue messages go into it. Leaving
+        // the page while waiting drops the ticket, which takes the job out of the line.
+        let _permit = tokio::select! {
+            permit = ticket.turn() => match permit {
+                Some(permit) => permit,
+                None => return,
+            },
+            _ = tx.closed() => return,
         };
         let mut heartbeat = time::interval(Duration::from_secs(25));
 
-        let interface_fut = run_in_docker_no_files(&command);
+        let interface_fut = run_contract_interface(&clean_network_string, &clean_contract_id);
         tokio::pin!(interface_fut);
 
         loop {
@@ -65,7 +65,7 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
                 }
                 res = &mut interface_fut => {
                     match res {
-                        Ok((stdout, _tmp)) => {
+                        Ok(stdout) => {
                             let _ = tx.send(Bytes::from(stdout));
                         }
                         Err(e) => {

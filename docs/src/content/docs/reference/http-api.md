@@ -86,22 +86,21 @@ The server sanitizes the network and contract ID before building the CLI command
 
 ## GET /friendbot
 
-Proxies local friendbot funding requests.
+Funds an account through the friendbot configured on the server.
 
 Query parameters:
 
-- `addr`: account public key to fund.
-- `friendbot_url`: optional local friendbot base URL.
+- `addr`: account public key to fund (a `G...` account id).
 
-Only `localhost`, `127.0.0.1`, and `::1` friendbot hosts are allowed. This endpoint is for local network development, not public friendbot use.
+The server calls only the friendbot set in its `FRIENDBOT_URL` environment variable (for example `http://localhost:8000/friendbot` for a local quickstart network). When `FRIENDBOT_URL` is not set the endpoint answers 404. The page itself funds accounts by calling the friendbot directly, so most setups don't need this.
 
 Example:
 
 ```text
-/friendbot?addr=G...&friendbot_url=http://localhost:8000/friendbot
+/friendbot?addr=G...
 ```
 
-Responses preserve the upstream status code and content type where possible.
+The response keeps the upstream status code; the body is returned as plain text.
 
 ## MCP bridge API
 
