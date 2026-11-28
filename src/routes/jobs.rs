@@ -11,19 +11,10 @@ use crate::queue::{BuildQueue, Permit};
 
 const HEARTBEAT: Duration = Duration::from_secs(25);
 
-/// Identifies who a job belongs to, for the per-client queue limits. Until sign-in exists this
-/// is the client address as seen by the server (behind the ingress, the first X-Forwarded-For
-/// entry it sets).
+/// Identifies who a job belongs to, for the per-client queue limits: the connection address
+/// (see `client_address`). Sign-in will replace this with the user.
 pub fn client_key(req: &HttpRequest) -> String {
-    let info = req.connection_info();
-    let address = info.realip_remote_addr().unwrap_or("unknown");
-    // Strip a port so one browser opening several connections counts once.
-    match address.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => {
-            host.to_string()
-        }
-        _ => address.trim_start_matches('[').trim_end_matches(']').to_string(),
-    }
+    crate::client_address::client_key(req)
 }
 
 pub fn queue_position_message(position: usize) -> String {
@@ -36,15 +27,19 @@ pub fn queue_position_message(position: usize) -> String {
 /// Joins the build queue and waits for a slot, streaming the place in line to the client.
 /// Returns None (and has already told the client why) when the queue refuses the job, or when
 /// the client went away while waiting, which also takes the job out of the line.
+///
+/// `error_prefix` starts the refusal message (for example "Test Errors:"), the same way a
+/// failed job's output starts, so the page shows a refused job as failed.
 pub async fn wait_for_slot_streaming(
     queue: &std::sync::Arc<BuildQueue>,
     client: &str,
     tx: &mpsc::UnboundedSender<Bytes>,
+    error_prefix: &str,
 ) -> Option<Permit> {
     let mut ticket = match queue.enqueue(client) {
         Ok(ticket) => ticket,
         Err(error) => {
-            let _ = tx.send(Bytes::from_static(error.user_message().as_bytes()));
+            let _ = tx.send(Bytes::from(format!("{} \n{}", error_prefix, error.user_message())));
             return None;
         }
     };
@@ -127,7 +122,7 @@ mod tests {
     async fn starts_at_once_when_a_slot_is_free() {
         let queue = BuildQueue::new(limits(1));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let permit = wait_for_slot_streaming(&queue, "a", &tx).await;
+        let permit = wait_for_slot_streaming(&queue, "a", &tx, "Build Errors:").await;
         assert!(permit.is_some());
         let out = drain(&mut rx);
         assert!(!out.contains("in line"), "no queue message when nobody waits: {out}");
@@ -138,11 +133,11 @@ mod tests {
     async fn reports_the_place_in_line_then_starts() {
         let queue = BuildQueue::new(limits(1));
         let (tx_a, _rx_a) = mpsc::unbounded_channel();
-        let first = wait_for_slot_streaming(&queue, "a", &tx_a).await.unwrap();
+        let first = wait_for_slot_streaming(&queue, "a", &tx_a, "Build Errors:").await.unwrap();
 
         let (tx_b, mut rx_b) = mpsc::unbounded_channel();
         let q = queue.clone();
-        let waiting = tokio::spawn(async move { wait_for_slot_streaming(&q, "b", &tx_b).await.is_some() });
+        let waiting = tokio::spawn(async move { wait_for_slot_streaming(&q, "b", &tx_b, "Build Errors:").await.is_some() });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(drain(&mut rx_b).contains("next in line"));
 
@@ -155,23 +150,26 @@ mod tests {
     async fn refuses_with_a_message_when_full() {
         let queue = BuildQueue::new(QueueLimits { max_waiting: 1, ..limits(1) });
         let (tx, _rx) = mpsc::unbounded_channel();
-        let _running = wait_for_slot_streaming(&queue, "a", &tx).await.unwrap();
+        let _running = wait_for_slot_streaming(&queue, "a", &tx, "Build Errors:").await.unwrap();
         let _waiting = queue.enqueue("b").unwrap();
 
         let (tx_c, mut rx_c) = mpsc::unbounded_channel();
-        assert!(wait_for_slot_streaming(&queue, "c", &tx_c).await.is_none());
-        assert!(drain(&mut rx_c).contains("queue is full"));
+        assert!(wait_for_slot_streaming(&queue, "c", &tx_c, "Test Errors:").await.is_none());
+        let out = drain(&mut rx_c);
+        assert!(out.contains("queue is full"));
+        // The page marks a run as failed when it sees the route's error prefix.
+        assert!(out.starts_with("Test Errors:"), "{out}");
     }
 
     #[tokio::test]
     async fn a_client_that_goes_away_leaves_the_line() {
         let queue = BuildQueue::new(limits(1));
         let (tx_a, _rx_a) = mpsc::unbounded_channel();
-        let _first = wait_for_slot_streaming(&queue, "a", &tx_a).await.unwrap();
+        let _first = wait_for_slot_streaming(&queue, "a", &tx_a, "Build Errors:").await.unwrap();
 
         let (tx_b, rx_b) = mpsc::unbounded_channel();
         let q = queue.clone();
-        let waiting = tokio::spawn(async move { wait_for_slot_streaming(&q, "b", &tx_b).await.is_some() });
+        let waiting = tokio::spawn(async move { wait_for_slot_streaming(&q, "b", &tx_b, "Build Errors:").await.is_some() });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(queue.load(), (1, 1));
 

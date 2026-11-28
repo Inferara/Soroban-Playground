@@ -12,6 +12,7 @@
                         '\ /'
                           '
 */
+mod client_address;
 mod docker;
 mod models;
 mod queue;
@@ -43,6 +44,10 @@ async fn main() -> std::io::Result<()> {
     }
 
     println!("Starting server at http://127.0.0.1:{}", port);
+
+    // Containers left over from a previous run (crash, restart) would keep using CPU outside
+    // the build queue.
+    docker::remove_leftover_sandboxes().await;
 
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())

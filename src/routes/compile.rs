@@ -63,7 +63,7 @@ pub async fn compile(http: HttpRequest, req: web::Json<CompileRequest>) -> impl 
     let build_hash = hash.clone();
 
     tokio::spawn(async move {
-        let Some(_permit) = wait_for_slot_streaming(&BUILD_QUEUE, &client, &tx).await else {
+        let Some(_permit) = wait_for_slot_streaming(&BUILD_QUEUE, &client, &tx, "Build Errors:").await else {
             return;
         };
         let mut heartbeat = time::interval(Duration::from_secs(25));
@@ -79,6 +79,8 @@ pub async fn compile(http: HttpRequest, req: web::Json<CompileRequest>) -> impl 
 
         loop {
             tokio::select! {
+                // The browser went away: dropping the job stops its sandbox.
+                _ = tx.closed() => break,
                 _ = heartbeat.tick() => {
                     if tx.send(Bytes::from_static(b" ")).is_err() {
                         break;

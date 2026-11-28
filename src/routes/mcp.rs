@@ -588,6 +588,7 @@ pub(crate) fn move_project_file_for_user(
 pub(crate) async fn run_project_command_for_user(
     state: &Data<McpState>,
     user_key: &str,
+    client: &str,
     project_id: &str,
     command: &str,
 ) -> Result<CommandResponse, String> {
@@ -622,8 +623,9 @@ pub(crate) async fn run_project_command_for_user(
         return Err("No src/lib.rs or lib.rs file found".to_string());
     };
 
+    // Jobs count against the connection address, like jobs started from the page.
     let mut ticket = BUILD_QUEUE
-        .enqueue(user_key)
+        .enqueue(client)
         .map_err(|e| e.user_message().trim().to_string())?;
     let _permit = ticket
         .turn()
@@ -1186,7 +1188,8 @@ pub async fn run_command(
         );
     };
 
-    let mut ticket = match BUILD_QUEUE.enqueue(&user_key) {
+    // Jobs count against the connection address, like jobs started from the page.
+    let mut ticket = match BUILD_QUEUE.enqueue(&crate::client_address::client_key(&req)) {
         Ok(ticket) => ticket,
         Err(error) => {
             return error_response(

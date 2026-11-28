@@ -1161,7 +1161,12 @@ async function loadContract(contractId) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ contract: contractId, network: network.toLowerCase() })
-    }).then(response => response.text());
+    }).then(async response => {
+      const text = await response.text();
+      // A refusal (for example a full build queue) comes back as an error status.
+      if (!response.ok) throw new Error(text.trim() || `Interface request failed (${response.status})`);
+      return text;
+    });
     const specPromise = getContractSpec(contractId);
     const [specResult, interfaceResult] = await Promise.allSettled([specPromise, interfacePromise]);
     if (specResult.status === 'fulfilled') {

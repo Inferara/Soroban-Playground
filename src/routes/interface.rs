@@ -9,7 +9,7 @@ use crate::{
     docker::run_in_docker_no_files,
     models::InterfaceRequest,
     queue::BUILD_QUEUE,
-    routes::jobs::{client_key, wait_for_slot_streaming},
+    routes::jobs::client_key,
 };
 
 #[post("/interface")]
@@ -17,6 +17,15 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
     let client = client_key(&http);
     println!("Requesting contract interface");
 
+
+    let mut ticket = match BUILD_QUEUE.enqueue(&client) {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            return HttpResponse::TooManyRequests()
+                .content_type("text/plain; charset=utf-8")
+                .body(error.user_message());
+        }
+    };
 
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
     let network = req.network.clone();
@@ -39,7 +48,8 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
     // let command = format!("{}", contract_id);
 
     tokio::spawn(async move {
-        let Some(_permit) = wait_for_slot_streaming(&BUILD_QUEUE, &client, &tx).await else {
+        // The interface text is parsed by the page, so no queue messages go into it.
+        let Some(_permit) = ticket.turn().await else {
             return;
         };
         let mut heartbeat = time::interval(Duration::from_secs(25));
@@ -49,6 +59,7 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
 
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 _ = heartbeat.tick() => {
                     if tx.send(Bytes::from_static(b" ")).is_err() { break; }
                 }

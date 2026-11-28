@@ -70,24 +70,105 @@ impl Drop for ContainerGuard {
         let name = self.name.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(async move {
-                    let _ = tokio::process::Command::new("docker")
-                        .args(["kill", &name])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .await;
-                });
+                handle.spawn(async move { remove_container_until_gone(&name).await });
             }
             Err(_) => {
                 let _ = std::process::Command::new("docker")
-                    .args(["kill", &name])
+                    .args(["rm", "--force", &name])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
             }
         }
     }
+}
+
+/// Label on every sandbox container, so leftovers can be found after a restart.
+const SANDBOX_LABEL: &str = "soropg.sandbox=1";
+
+/// How often, and how far apart, to try removing a container. Keeps trying for a while because
+/// the Docker daemon may still be creating it when the job is dropped.
+const REMOVE_ATTEMPTS: u32 = 15;
+const REMOVE_INTERVAL: Duration = Duration::from_secs(2);
+
+async fn container_exists(name: &str) -> Option<bool> {
+    let output = tokio::process::Command::new("docker")
+        .args(["ps", "--all", "--quiet", "--filter", &format!("name=^{}$", name)])
+        .output()
+        .await
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| !String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+async fn remove_container_until_gone(name: &str) {
+    let mut gone_checks = 0;
+    for _ in 0..REMOVE_ATTEMPTS {
+        let _ = tokio::process::Command::new("docker")
+            .args(["rm", "--force", name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(REMOVE_INTERVAL).await;
+        match container_exists(name).await {
+            // Gone twice in a row: the daemon is not still creating it.
+            Some(false) => {
+                gone_checks += 1;
+                if gone_checks >= 2 {
+                    return;
+                }
+            }
+            _ => gone_checks = 0,
+        }
+    }
+    tracing::error!(container = %name, "could not remove sandbox container; it may still be running");
+}
+
+/// Removes sandbox containers left over from an earlier run of the server (a crash or a
+/// restart), which would otherwise keep using CPU outside the build queue.
+pub async fn remove_leftover_sandboxes() {
+    let output = match tokio::process::Command::new("docker")
+        .args(["ps", "--all", "--quiet", "--filter", &format!("label={}", SANDBOX_LABEL)])
+        .output()
+        .await
+    {
+        Ok(output) if output.status.success() => output,
+        _ => {
+            tracing::warn!("could not list leftover sandbox containers");
+            return;
+        }
+    };
+    let ids: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    tracing::info!(count = ids.len(), "removing leftover sandbox containers");
+    let _ = tokio::process::Command::new("docker")
+        .args(["rm", "--force"])
+        .args(&ids)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+/// Wraps a sandbox command so the container stops itself even if the server is gone: a little
+/// longer than the server-side limit, which normally fires first.
+fn self_limited(command: &str, timeout: Duration) -> Vec<String> {
+    vec![
+        "timeout".to_string(),
+        "--signal=KILL".to_string(),
+        (timeout.as_secs() + 30).to_string(),
+        "bash".to_string(),
+        "-c".to_string(),
+        command.to_string(),
+    ]
 }
 
 struct PreparedDockerRun {
@@ -403,6 +484,8 @@ pub async fn run_in_docker_no_files(command: &str) -> Result<(Vec<u8>, TempDir),
             "--rm",
             "--name",
             &name,
+            "--label",
+            SANDBOX_LABEL,
             "--memory=2G",
             "--cpus=2",
             "-v",
@@ -412,10 +495,8 @@ pub async fn run_in_docker_no_files(command: &str) -> Result<(Vec<u8>, TempDir),
             "-e",
             "CARGO_HOME=/mnt/cargo",
             "wasm_sandbox:latest",
-            "bash",
-            "-c",
-            &final_command,
         ])
+        .args(self_limited(&final_command, timeout))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -468,6 +549,8 @@ pub async fn run_in_docker_with_files_and_id(
             "--rm",
             "--name",
             &name,
+            "--label",
+            SANDBOX_LABEL,
             "--memory=2G",
             "--cpus=2",
             "-v",
@@ -481,10 +564,8 @@ pub async fn run_in_docker_with_files_and_id(
             "-e",
             &format!("CARGO_TARGET_DIR={}", prepared.target_dir),
             "wasm_sandbox:latest",
-            "bash",
-            "-c",
-            &prepared.final_command,
         ])
+        .args(self_limited(&prepared.final_command, timeout))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -546,6 +627,8 @@ pub async fn run_in_docker_with_files_and_id_stream(
             "--rm",
             "--name",
             &name,
+            "--label",
+            SANDBOX_LABEL,
             "--memory=2G",
             "--cpus=2",
             "-v",
@@ -559,10 +642,8 @@ pub async fn run_in_docker_with_files_and_id_stream(
             "-e",
             &format!("CARGO_TARGET_DIR={}", prepared.target_dir),
             "wasm_sandbox:latest",
-            "bash",
-            "-c",
-            &prepared.final_command,
         ])
+        .args(self_limited(&prepared.final_command, timeout))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -621,5 +702,16 @@ mod job_limit_tests {
         assert_ne!(a, b);
         assert!(a.starts_with("soropg-"));
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    }
+}
+
+#[cfg(test)]
+mod self_limit_tests {
+    use super::*;
+
+    #[test]
+    fn the_container_stops_itself_after_the_server_limit() {
+        let args = self_limited("cargo test", Duration::from_secs(180));
+        assert_eq!(args, vec!["timeout", "--signal=KILL", "210", "bash", "-c", "cargo test"]);
     }
 }
