@@ -37,13 +37,13 @@ RUN cargo +stable install --locked stellar-cli --version ${STELLAR_CLI_VERSION}
 RUN install -m 0755 /mnt/cargo/bin/stellar /usr/local/bin/stellar
 
 # Install scout in the image.
-RUN CARGO_BUILD_JOBS=2 cargo install --locked --debug cargo-scout-audit --version 0.3.17
+RUN CARGO_BUILD_JOBS=2 cargo install --locked --debug cargo-scout-audit --version 0.3.16
 RUN install -m 0755 /mnt/cargo/bin/cargo-scout-audit /usr/local/bin/cargo-scout-audit
-RUN git clone --depth 1 --branch release/0.3.17 https://github.com/CoinFabrik/scout-audit.git /scout-audit
-RUN test -d /scout-audit/nightly/2025-09-18/detectors/soroban
+RUN git clone --depth 1 --branch release/0.3.16 https://github.com/CoinFabrik/scout-audit.git /scout-audit
+RUN test -d /scout-audit/nightly/2025-08-07/detectors/soroban
 RUN set -eux; \
     cd /scout-audit/apps/cargo-scout-audit/crates/scout-driver; \
-    CARGO_BUILD_JOBS=2 cargo +nightly-2025-09-18 build --bin scout-driver --bin detector-helper; \
+    CARGO_BUILD_JOBS=2 cargo +nightly-2025-08-07 build --bin scout-driver --bin detector-helper; \
     mkdir -p /opt/scout-prebuilt; \
     cp -f /mnt/cargo/target/debug/scout-driver /opt/scout-prebuilt/scout-driver; \
     cp -f /mnt/cargo/target/debug/detector-helper /opt/scout-prebuilt/detector-helper; \
