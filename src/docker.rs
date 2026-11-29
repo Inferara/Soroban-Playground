@@ -63,8 +63,18 @@ const MAX_STDERR_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROJECT_FILES: usize = 100;
 const MAX_PROJECT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Default size cap of the shared registry cache, in MB (`SANDBOX_REGISTRY_MAX_MB`).
+/// Default size cap of the shared registry cache, in MB (`SANDBOX_REGISTRY_MAX_MB`), and how
+/// often at most it is checked (`SANDBOX_REGISTRY_PRUNE_SECS`).
 const DEFAULT_REGISTRY_MAX_MB: u64 = 5120;
+const DEFAULT_REGISTRY_PRUNE_SECS: u64 = 600;
+const PRUNE_TIMEOUT_SECS: u64 = 120;
+
+/// Jobs hold this shared from their fetch to the end of the job; pruning the registry cache
+/// needs it exclusively. Pruning never waits for it: it is skipped while any job runs and
+/// done by the next job that starts with nothing else running.
+static REGISTRY_IN_USE: once_cell::sync::Lazy<tokio::sync::RwLock<()>> =
+    once_cell::sync::Lazy::new(|| tokio::sync::RwLock::new(()));
+static LAST_PRUNE_CHECK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// How much of the log a stopped job still returns when its output was not streamed.
 const STOPPED_JOB_LOG_TAIL_BYTES: usize = 32 * 1024;
@@ -127,8 +137,10 @@ pub struct JobOutput {
 pub struct SandboxConfig {
     pub image: String,
     pub registry_volume: String,
-    /// The registry cache is pruned back below this size (MB) when a fetch takes it past it.
+    /// The registry cache is pruned back below this size (MB) when it has grown past it.
     pub registry_max_mb: u64,
+    /// How often at most the registry cache size is checked.
+    pub registry_prune_every: Duration,
 }
 
 impl SandboxConfig {
@@ -148,6 +160,7 @@ impl SandboxConfig {
                 .ok()
                 .filter(|mb| *mb > 0)
                 .unwrap_or(DEFAULT_REGISTRY_MAX_MB),
+            registry_prune_every: env_secs("SANDBOX_REGISTRY_PRUNE_SECS", DEFAULT_REGISTRY_PRUNE_SECS),
         }
     }
 }
@@ -334,6 +347,13 @@ const FETCH_LIMITS: Limits = Limits {
     pids: "256",
 };
 
+const PRUNE_LIMITS: Limits = Limits {
+    network: false,
+    cpus: "1",
+    memory: "256m",
+    pids: "64",
+};
+
 const INTERFACE_LIMITS: Limits = Limits {
     network: true,
     cpus: "1",
@@ -434,14 +454,18 @@ const FETCH_SCRIPT: &str = concat!(
     "tar -x -C /workspace/project; ",
     "cd /workspace/project; ",
     // Call the pinned toolchain's cargo directly rather than through the rustup proxy.
-    "\"$(rustup which cargo)\" fetch --quiet 1>&2; ",
-    // Keep the shared cache under REGISTRY_MAX_MB: remove the oldest unpacked crates (and their
-    // downloads) until it is below 80% of the cap, except the crates this project uses and the
-    // ones the image came with.
+    "\"$(rustup which cargo)\" fetch --quiet 1>&2"
+);
+
+/// Keeps the shared cache under REGISTRY_MAX_MB: removes the oldest unpacked crates (and their
+/// downloads) until it is below 80% of the cap, except the ones the image came with. Runs only
+/// while no job uses the registry; a crate a later project needs is fetched again.
+const PRUNE_SCRIPT: &str = concat!(
+    "set -eu; ",
     r#"used=$(du -sk /cargo-registry 2>/dev/null | cut -f1); max=$((REGISTRY_MAX_MB * 1024)); "#,
     r#"if [ "$used" -gt "$max" ]; then "#,
-    r#"echo "Pruning the crate cache ($((used / 1024)) MB)" >&2; "#,
-    r#"keep=$({ awk -F'"' '/^name = /{n=$2} /^version = /{print n "-" $2}' Cargo.lock; cat /opt/registry-baseline.txt; } 2>/dev/null || true); "#,
+    r#"echo "Pruning the crate cache ($((used / 1024)) MB)"; "#,
+    r#"keep=$(cat /opt/registry-baseline.txt 2>/dev/null || true); "#,
     r#"find /cargo-registry/registry/src -mindepth 2 -maxdepth 2 -type d -printf '%T@ %p\n' | sort -n | "#,
     r#"while read -r _ dir; do "#,
     r#"[ "$used" -le $((max * 8 / 10)) ] && break; "#,
@@ -776,6 +800,48 @@ async fn run_process(
     })
 }
 
+/// Prunes the registry cache if it is due and no job is using the registry. Never waits: when
+/// another job runs, the next idle start does it. A failed prune only leaves the cache larger.
+async fn prune_registry_if_idle(config: &SandboxConfig) {
+    {
+        let mut last = LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < config.registry_prune_every) {
+            return;
+        }
+        // Claimed now, so concurrent starts don't all check.
+        *last = Some(std::time::Instant::now());
+    }
+    let Ok(_exclusive) = REGISTRY_IN_USE.try_write() else {
+        // Busy: let the next start try again.
+        *LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    };
+    let name = container_name();
+    let mut args = isolation_args(&name, &PRUNE_LIMITS, SANDBOX_TOOLCHAIN);
+    args.extend(
+        [
+            "--volume".to_string(),
+            format!("{}:/cargo-registry", config.registry_volume),
+            "--env".to_string(),
+            format!("REGISTRY_MAX_MB={}", config.registry_max_mb),
+            config.image.clone(),
+        ]
+        .into_iter(),
+    );
+    let timeout = Duration::from_secs(PRUNE_TIMEOUT_SECS);
+    args.extend(self_limited(PRUNE_SCRIPT.to_string(), timeout));
+    match run_container(args, Vec::new(), &name, timeout, None).await {
+        Ok(run) if run.success => {
+            let said = String::from_utf8_lossy(&run.stdout);
+            if !said.trim().is_empty() {
+                tracing::info!(message = %said.trim(), "registry cache pruned");
+            }
+        }
+        Ok(run) => tracing::warn!(status = %run.status, stderr = %String::from_utf8_lossy(&run.stderr), "registry prune failed"),
+        Err(error) => tracing::warn!(%error, "registry prune failed"),
+    }
+}
+
 /// Downloads the project's dependencies into the shared registry cache. Runs with network but
 /// without running any project code.
 async fn fetch_dependencies(
@@ -791,8 +857,6 @@ async fn fetch_dependencies(
             format!("{}:/cargo-registry", config.registry_volume),
             "--env".to_string(),
             "CARGO_HOME=/cargo-registry".to_string(),
-            "--env".to_string(),
-            format!("REGISTRY_MAX_MB={}", config.registry_max_mb),
             "--env".to_string(),
             "HOME=/tmp".to_string(),
             config.image.clone(),
@@ -845,6 +909,9 @@ pub async fn run_contract_job_with(
     tx: Option<mpsc::UnboundedSender<Bytes>>,
 ) -> Result<JobOutput, String> {
     let tar = project.tar()?;
+    prune_registry_if_idle(config).await;
+    // Held until the job is over, so the registry is never pruned under it.
+    let _registry = REGISTRY_IN_USE.read().await;
     fetch_dependencies(config, &project.manifests_tar()?, tx.clone()).await?;
 
     let name = container_name();
@@ -1303,6 +1370,7 @@ mod tests {
             image: "img".into(),
             registry_volume: "reg".into(),
             registry_max_mb: 1,
+            registry_prune_every: Duration::ZERO,
         };
         let args = job_volume_args(&config).join(" ");
         assert_eq!(
@@ -1392,13 +1460,35 @@ mod tests {
     }
 
     #[test]
-    fn the_fetch_clears_exec_bits_whatever_happens_and_keeps_the_cache_capped() {
+    fn the_fetch_clears_exec_bits_whatever_happens() {
         let trap = FETCH_SCRIPT.find("trap strip_exec EXIT").expect("trap");
         let fetch = FETCH_SCRIPT.find("fetch --quiet").expect("fetch");
         assert!(trap < fetch, "the trap is set before the fetch can fail");
         assert!(FETCH_SCRIPT.contains("strip_exec; mkdir"), "also cleared before the fetch");
-        assert!(FETCH_SCRIPT.contains("REGISTRY_MAX_MB"));
-        assert!(FETCH_SCRIPT.contains("/opt/registry-baseline.txt"));
+        assert!(PRUNE_SCRIPT.contains("REGISTRY_MAX_MB"));
+        assert!(PRUNE_SCRIPT.contains("/opt/registry-baseline.txt"));
+    }
+
+    #[tokio::test]
+    async fn the_registry_is_not_pruned_while_a_job_uses_it() {
+        let config = SandboxConfig {
+            // Not a real image: a prune that ran would fail, and nothing here may get that far.
+            image: "soropg-test-no-such-image".into(),
+            registry_volume: "soropg-test-no-such-volume".into(),
+            registry_max_mb: 1,
+            registry_prune_every: Duration::ZERO,
+        };
+        let job = REGISTRY_IN_USE.read().await;
+        let started = std::time::Instant::now();
+        prune_registry_if_idle(&config).await;
+        assert!(started.elapsed() < Duration::from_secs(1), "the prune must not wait for the job");
+        assert!(LAST_PRUNE_CHECK.lock().unwrap().is_none(), "the next start tries again");
+        drop(job);
+    }
+
+    #[test]
+    fn prune_limits_have_no_network() {
+        assert!(isolation_args("x", &PRUNE_LIMITS, SANDBOX_TOOLCHAIN).join(" ").contains("--network none"));
     }
 
     #[cfg(unix)]

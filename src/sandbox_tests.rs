@@ -24,6 +24,7 @@ fn config() -> SandboxConfig {
         image: std::env::var("SANDBOX_IMAGE").unwrap_or_else(|_| "wasm_sandbox:ci".to_string()),
         registry_volume: format!("soropg-it-registry-{}", &run[..8]),
         registry_max_mb: 5120,
+        registry_prune_every: Duration::ZERO,
     }
 }
 
@@ -391,7 +392,7 @@ async fn sandbox_fetch_leaves_nothing_executable_even_when_it_fails() {
 #[ignore = "needs Docker and the sandbox image"]
 async fn sandbox_registry_cache_is_kept_under_its_cap() {
     let mut config = config();
-    // A cap the template alone is over: everything the project and the image do not need goes.
+    // A cap the image's crates alone are over: everything else goes.
     config.registry_max_mb = 1;
     in_registry(
         &config,
@@ -400,17 +401,34 @@ async fn sandbox_registry_cache_is_kept_under_its_cap() {
          && touch -d '2000-01-01' \"$index/zz-planted-0.0.1\"",
     )
     .await;
+    let planted = || {
+        in_registry(
+            &config,
+            "ls -d /cargo-registry/registry/src/*/zz-planted-0.0.1 2>/dev/null || true; \
+             ls -d /cargo-registry/registry/src/*/soroban-sdk-28.* | head -n 1",
+        )
+    };
 
+    // While another job runs, a starting job does not prune.
+    let slow = probing_project(r#"std::thread::sleep(std::time::Duration::from_secs(60));"#);
+    let running = tokio::spawn({
+        let config = config.clone();
+        async move { run_contract_job_with(&config, Job::Build, &slow, None).await }
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    timed(&config, Job::Build, &template(TEMPLATE_CARGO), "build while another runs")
+        .await
+        .expect("the template builds");
+    let left = planted().await;
+    assert!(left.contains("zz-planted"), "nothing is pruned while a job runs: {left}");
+    running.await.expect("join").expect("the slow job builds");
+
+    // With nothing else running, the next job prunes first.
     timed(&config, Job::Build, &template(TEMPLATE_CARGO), "build after pruning")
         .await
         .expect("the template still builds after pruning");
-    let left = in_registry(
-        &config,
-        "ls -d /cargo-registry/registry/src/*/zz-planted-0.0.1 2>/dev/null || true; \
-         ls -d /cargo-registry/registry/src/*/soroban-sdk-28.* | head -n 1",
-    )
-    .await;
+    let left = planted().await;
     assert!(!left.contains("zz-planted"), "the unused crate is pruned: {left}");
-    assert!(left.contains("soroban-sdk-28."), "the template's crates stay: {left}");
+    assert!(left.contains("soroban-sdk-28."), "the image's crates stay: {left}");
     cleanup(&config).await;
 }
