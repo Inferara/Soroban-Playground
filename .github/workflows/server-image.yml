@@ -132,6 +132,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
         run: |
-          docker push "$IMAGE:sha-$GITHUB_SHA"
-          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GITHUB_SHA")
-          echo "Published $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker push "$IMAGE:sha-$GITHUB_SHA" | tee "$RUNNER_TEMP/push.log"
+          digest=$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/push.log" | tail -n 1 | cut -d' ' -f2)
+          test -n "$digest"
+          echo "Published $IMAGE@$digest (sha-$GITHUB_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"

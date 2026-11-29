@@ -1,0 +1,238 @@
+# The IDE: one pod with three parts, started in this order.
+#
+#   dind    Docker daemon for the sandbox containers (a native sidecar: an init container with
+#           restartPolicy Always). Privileged, which dind needs; its containers are mapped to
+#           unprivileged host users (--userns-remap). Listens only on a unix socket in a shared
+#           emptyDir. /var/lib/docker is an emptyDir with a size limit, so a full disk evicts
+#           this pod and never fills the node.
+#   puller  Pulls the sandbox image by digest into dind with the registry credential, then
+#           exits. The only part that sees the credential.
+#   server  The IDE server. No credential, read-only root, unprivileged, no capabilities.
+#
+# Image digests come from the publish runs on main (sha-<commit> tags on ghcr.io).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: soropg
+  namespace: stellar-ide
+  labels:
+    app: soropg
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: soropg
+  template:
+    metadata:
+      labels:
+        app: soropg
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      imagePullSecrets:
+        - name: ghcr-pull
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: dind
+          image: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
+          restartPolicy: Always
+          command:
+            - dind
+            - dockerd
+            - --host=unix:///var/run/docker/docker.sock
+            # The server and the puller run as group 10001.
+            - --group=10001
+            - --userns-remap=default
+            - --mtu=1400
+          env:
+            - name: DOCKER_HOST
+              value: unix:///var/run/docker/docker.sock
+          securityContext:
+            privileged: true
+          startupProbe:
+            exec:
+              command: ["docker", "info"]
+            periodSeconds: 2
+            failureThreshold: 90
+          livenessProbe:
+            exec:
+              command: ["docker", "info"]
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 500m
+              memory: 2Gi
+              ephemeral-storage: 2Gi
+            limits:
+              cpu: "4"
+              memory: 10Gi
+              ephemeral-storage: 42Gi
+          volumeMounts:
+            - name: docker-socket
+              mountPath: /var/run/docker
+            - name: docker-data
+              mountPath: /var/lib/docker
+        - name: puller
+          image: docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              until docker info >/dev/null 2>&1; do sleep 2; done
+              docker pull --quiet "$SANDBOX_IMAGE"
+          env:
+            - name: DOCKER_HOST
+              value: unix:///var/run/docker/docker.sock
+            - name: DOCKER_CONFIG
+              value: /etc/docker-auth
+            - name: SANDBOX_IMAGE
+              value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+              ephemeral-storage: 256Mi
+          volumeMounts:
+            - name: docker-socket
+              mountPath: /var/run/docker
+            - name: registry-auth
+              mountPath: /etc/docker-auth
+              readOnly: true
+      containers:
+        - name: server
+          image: ghcr.io/inferara/soropg-server@sha256:535789430540391903e3885d422a73c53a1e16e84e57eb53912eff7a08d4d89b
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: DOCKER_HOST
+              value: unix:///var/run/docker/docker.sock
+            - name: SANDBOX_IMAGE
+              value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
+            # One registry cache per sandbox image, so an image upgrade starts from that
+            # image's crates.
+            - name: SANDBOX_REGISTRY_VOLUME
+              value: soropg-registry-c524aedcd315
+            - name: SANDBOX_REGISTRY_MAX_MB
+              value: "5120"
+            - name: BUILD_MAX_RUNNING
+              value: "2"
+            - name: BUILD_MAX_WAITING
+              value: "20"
+            # Only Traefik can reach this pod (see the ingress NetworkPolicy), so the pod
+            # network is where trusted proxies connect from.
+            - name: TRUSTED_PROXIES
+              value: 10.42.0.0/16
+            - name: CLIENT_IP_HEADER
+              value: X-Real-Ip
+            - name: FRIENDBOT_URL
+              value: https://friendbot.stellar.org
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+              ephemeral-storage: 256Mi
+            limits:
+              cpu: 400m
+              memory: 896Mi
+              ephemeral-storage: 1Gi
+          volumeMounts:
+            - name: docker-socket
+              mountPath: /var/run/docker
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: docker-socket
+          emptyDir: {}
+        - name: docker-data
+          emptyDir:
+            sizeLimit: 40Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: registry-auth
+          secret:
+            secretName: ghcr-pull
+            items:
+              - key: .dockerconfigjson
+                path: config.json
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: soropg
+  namespace: stellar-ide
+spec:
+  type: ClusterIP
+  selector:
+    app: soropg
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: soropg
+  namespace: stellar-ide
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    acme.cert-manager.io/http01-edit-in-place: "true"
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: stellar-ide.world-access.ru
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: soropg
+                port:
+                  name: http
+  tls:
+    - hosts:
+        - stellar-ide.world-access.ru
+      secretName: stellar-ide-tls
