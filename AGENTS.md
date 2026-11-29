@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- `src/` contains the Rust server (Actix-web). Key modules: `src/main.rs` (app entry), `src/routes/` (HTTP handlers), `src/docker.rs` (sandbox integration), `src/models.rs` and `src/semaphore.rs`.
+- `src/` contains the Rust server (Actix-web). Key modules: `src/main.rs` (app entry), `src/routes/` (HTTP handlers), `src/docker.rs` (sandbox integration), `src/models.rs`, `src/queue.rs` (build queue) and `src/routes/jobs.rs` (queued, streamed jobs).
 - `frontend/` is a static single-page app with no build step. `index.html` is the shell, `frontend/pages/` contains lazily inserted tab HTML, `frontend/js/` contains browser JavaScript, `frontend/style/` contains shared and tab-specific CSS, and `frontend/templates/` contains default contract files.
 - `Dockerfile.sandbox` defines the `wasm_sandbox` image used to compile/test contracts.
 - Root files like `Cargo.toml` and `Cargo.lock` track Rust dependencies.
@@ -10,7 +10,7 @@
 - `cargo build --release` builds the production binary.
 - `sudo setcap 'cap_net_bind_service=+ep' target/release/Soroban-Playground` allows binding to port 80 without running as root.
 - `./target/release/Soroban-Playground --port 80` runs the server (omit `--port` for default 80).
-- `docker volume create cargo-cache` creates the shared build cache volume.
+- The sandbox registry volume (`soropg-registry`) is created on first use and filled from the image; remove it after rebuilding the image. Each job's `target` volume is anonymous and goes away with its container.
 - `docker build -f Dockerfile.sandbox -t wasm_sandbox .` builds the sandbox image.
 - `docker system prune -a` cleans Docker images/containers when the cache gets bloated.
 
@@ -30,7 +30,7 @@
 - PRs should include: a brief summary, local run instructions, and notes on any Docker or sandbox changes. Add UI screenshots when frontend behavior changes.
 
 ## Security & Configuration Tips
-- Docker is required; the app uses the `wasm_sandbox` image and `cargo-cache` volume for isolated builds.
+- Docker is required; the app runs every job in a locked-down `wasm_sandbox` container (see the top of `src/docker.rs`), through the build queue in `src/queue.rs`.
 - If you can’t bind to port 80, run with `--port 8080` or apply `setcap` as shown above.
 
 ## Frontend Architecture

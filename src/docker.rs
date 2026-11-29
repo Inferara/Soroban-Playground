@@ -1,6 +1,27 @@
+//! Runs contract jobs (build, test, Scout) and contract-interface lookups in throwaway Docker
+//! containers.
+//!
+//! Every container is isolated the same way:
+//! - no host directories are mounted: the project goes in as a tar on stdin and is unpacked
+//!   into a tmpfs `/workspace`; a built WASM comes back base64-encoded on stdout;
+//! - read-only root filesystem, writable tmpfs only for `/tmp` and `/workspace`;
+//! - non-root user, all capabilities dropped, no privilege escalation, a process limit, and
+//!   CPU, memory (swap off) and time limits;
+//! - jobs that run project code (build, test, Scout) have no network. Dependencies are fetched
+//!   first in a separate container that does have network but runs no project code
+//!   (`cargo fetch` does not run build scripts or macros);
+//! - the crate registry cache is shared, but mounted read-only wherever project code runs;
+//! - every job gets a fresh `target` volume that is removed with its container, so no job sees
+//!   the build output of an earlier one. It starts as a copy of the template dependencies
+//!   pre-built in the image;
+//! - projects may only use crates.io dependencies, projects are size-limited, and the shared
+//!   registry cache is pruned when it grows past its cap.
+//!
+//! The content checks below (`is_safe_file_content`) only reject obviously unsuitable files;
+//! the container isolation is what keeps jobs apart.
+
 use std::{
     collections::HashMap,
-    fs,
     path::{Component, Path},
     process::Stdio,
     time::Duration,
@@ -8,20 +29,145 @@ use std::{
 
 use bytes::Bytes;
 use regex::Regex;
-use tempfile::TempDir;
-use tokio::{io::AsyncReadExt, sync::mpsc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+};
+
+pub const WASM_BASE64_START: &str = "<<<SOROBAN_WASM_BASE64_START>>>";
+pub const WASM_BASE64_END: &str = "<<<SOROBAN_WASM_BASE64_END>>>";
 
 const DEFAULT_JOB_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_SCOUT_TIMEOUT_SECS: u64 = 300;
+const FETCH_TIMEOUT_SECS: u64 = 120;
+const INTERFACE_TIMEOUT_SECS: u64 = 60;
 
-/// How long a sandbox job may run before it is stopped. Scout gets longer because it compiles
-/// its detectors. Override with BUILD_TIMEOUT_SECS / SCOUT_TIMEOUT_SECS.
-fn job_timeout(command: &str) -> Duration {
-    let (name, default) = if command.contains("scout-audit") {
-        ("SCOUT_TIMEOUT_SECS", DEFAULT_SCOUT_TIMEOUT_SECS)
-    } else {
-        ("BUILD_TIMEOUT_SECS", DEFAULT_JOB_TIMEOUT_SECS)
-    };
+/// The user id the sandbox image runs jobs as (created in Dockerfile.sandbox).
+const SANDBOX_USER: &str = "10001:10001";
+
+/// The Rust toolchain every sandbox container uses, whatever the project asks for. It must be
+/// the dated nightly installed in Dockerfile.sandbox (ARG RUST_NIGHTLY); a test checks that.
+const SANDBOX_TOOLCHAIN: &str = "nightly-2026-11-25";
+
+/// Scout runs on the dated nightly its detectors are built for (ARG SCOUT_NIGHTLY in
+/// Dockerfile.sandbox); it picks its detectors by the active toolchain.
+const SCOUT_TOOLCHAIN: &str = "nightly-2025-08-07";
+
+/// Most output a sandbox job may produce. Beyond this the job is stopped. The stdout limit
+/// is for the base64 WASM; the stderr limit is for the build log, which is also all that is
+/// streamed to the page.
+const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 2 * 1024 * 1024;
+
+/// The most files, and the most bytes in all files together, a project may have.
+const MAX_PROJECT_FILES: usize = 100;
+const MAX_PROJECT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default size cap of the shared registry cache, in MB (`SANDBOX_REGISTRY_MAX_MB`), and how
+/// often at most it is checked (`SANDBOX_REGISTRY_PRUNE_SECS`).
+const DEFAULT_REGISTRY_MAX_MB: u64 = 5120;
+const DEFAULT_REGISTRY_PRUNE_SECS: u64 = 600;
+const PRUNE_TIMEOUT_SECS: u64 = 120;
+/// Past this share of its cap, the registry cache is pruned even if jobs must wait for it.
+const REGISTRY_FORCE_PRUNE_PERCENT: u64 = 150;
+
+/// Jobs hold this shared from their fetch to the end of the job; pruning the registry cache
+/// needs it exclusively. While jobs run, pruning is left to the next job that starts with
+/// nothing else running, unless the cache is far past its cap (see `prune_registry_if_idle`).
+static REGISTRY_IN_USE: once_cell::sync::Lazy<tokio::sync::RwLock<()>> =
+    once_cell::sync::Lazy::new(|| tokio::sync::RwLock::new(()));
+static LAST_PRUNE_CHECK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// How much of the log a stopped job still returns when its output was not streamed.
+const STOPPED_JOB_LOG_TAIL_BYTES: usize = 32 * 1024;
+
+/// Manifest keys that would take a dependency from anywhere but crates.io.
+const NON_CRATES_IO_KEYS: &[&str] = &["git", "path", "registry", "registry-index", "branch", "tag", "rev"];
+const DEPENDENCY_TABLES: &[&str] = &[
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+];
+
+/// File names a project may not contain: they would choose the toolchain the sandbox runs.
+const FORBIDDEN_FILE_NAMES: &[&str] = &["rust-toolchain", "rust-toolchain.toml"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    Build,
+    Test,
+    Scout,
+}
+
+impl Job {
+    fn command(self) -> &'static str {
+        match self {
+            Job::Build => "stellar contract build",
+            Job::Test => "cargo test",
+            Job::Scout => "CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly",
+        }
+    }
+
+    fn toolchain(self) -> &'static str {
+        match self {
+            Job::Scout => SCOUT_TOOLCHAIN,
+            _ => SANDBOX_TOOLCHAIN,
+        }
+    }
+
+    fn timeout(self) -> Duration {
+        match self {
+            Job::Scout => env_secs("SCOUT_TIMEOUT_SECS", DEFAULT_SCOUT_TIMEOUT_SECS),
+            _ => env_secs("BUILD_TIMEOUT_SECS", DEFAULT_JOB_TIMEOUT_SECS),
+        }
+    }
+}
+
+/// What a finished job produced. `output` is everything the job printed; `wasm` is the built
+/// contract for `Job::Build`.
+#[derive(Debug, Default)]
+pub struct JobOutput {
+    pub output: Vec<u8>,
+    pub wasm: Option<Vec<u8>>,
+}
+
+/// Where the sandbox containers come from and which volumes they use. All overridable through
+/// the environment so the hosted setup can point at its own image and volumes.
+#[derive(Debug, Clone)]
+pub struct SandboxConfig {
+    pub image: String,
+    pub registry_volume: String,
+    /// The registry cache is pruned back below this size (MB) when it has grown past it.
+    pub registry_max_mb: u64,
+    /// How often at most the registry cache size is checked.
+    pub registry_prune_every: Duration,
+}
+
+impl SandboxConfig {
+    pub fn from_env() -> Self {
+        let read = |name: &str, default: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default.to_string())
+        };
+        Self {
+            image: read("SANDBOX_IMAGE", "wasm_sandbox:latest"),
+            registry_volume: read("SANDBOX_REGISTRY_VOLUME", "soropg-registry"),
+            registry_max_mb: read("SANDBOX_REGISTRY_MAX_MB", "")
+                .parse()
+                .ok()
+                .filter(|mb| *mb > 0)
+                .unwrap_or(DEFAULT_REGISTRY_MAX_MB),
+            registry_prune_every: env_secs("SANDBOX_REGISTRY_PRUNE_SECS", DEFAULT_REGISTRY_PRUNE_SECS),
+        }
+    }
+}
+
+fn env_secs(name: &str, default: u64) -> Duration {
     let secs = std::env::var(name)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -74,7 +220,7 @@ impl Drop for ContainerGuard {
             }
             Err(_) => {
                 let _ = std::process::Command::new("docker")
-                    .args(["rm", "--force", &name])
+                    .args(["rm", "--force", "--volumes", &name])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
@@ -107,7 +253,7 @@ async fn remove_container_until_gone(name: &str) {
     let mut gone_checks = 0;
     for _ in 0..REMOVE_ATTEMPTS {
         let _ = tokio::process::Command::new("docker")
-            .args(["rm", "--force", name])
+            .args(["rm", "--force", "--volumes", name])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -128,8 +274,18 @@ async fn remove_container_until_gone(name: &str) {
 }
 
 /// Removes sandbox containers left over from an earlier run of the server (a crash or a
-/// restart), which would otherwise keep using CPU outside the build queue.
+/// restart), which would otherwise keep using CPU outside the build queue, and their volumes.
 pub async fn remove_leftover_sandboxes() {
+    remove_leftover_containers().await;
+    let _ = tokio::process::Command::new("docker")
+        .args(["volume", "prune", "--force", "--filter", &format!("label={}", SANDBOX_LABEL)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+async fn remove_leftover_containers() {
     let output = match tokio::process::Command::new("docker")
         .args(["ps", "--all", "--quiet", "--filter", &format!("label={}", SANDBOX_LABEL)])
         .output()
@@ -150,7 +306,7 @@ pub async fn remove_leftover_sandboxes() {
     }
     tracing::info!(count = ids.len(), "removing leftover sandbox containers");
     let _ = tokio::process::Command::new("docker")
-        .args(["rm", "--force"])
+        .args(["rm", "--force", "--volumes"])
         .args(&ids)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -158,40 +314,819 @@ pub async fn remove_leftover_sandboxes() {
         .await;
 }
 
-/// Wraps a sandbox command so the container stops itself even if the server is gone: a little
+/// Wraps a sandbox script so the container stops itself even if the server is gone: a little
 /// longer than the server-side limit, which normally fires first.
-fn self_limited(command: &str, timeout: Duration) -> Vec<String> {
+fn self_limited(script: String, timeout: Duration) -> Vec<String> {
     vec![
         "timeout".to_string(),
         "--signal=KILL".to_string(),
         (timeout.as_secs() + 30).to_string(),
         "bash".to_string(),
         "-c".to_string(),
-        command.to_string(),
+        script,
     ]
 }
 
-struct PreparedDockerRun {
-    tmp: TempDir,
-    final_command: String,
-    output_filename: String,
-    target_dir: String,
+/// Resource and isolation settings for one container.
+struct Limits {
+    network: bool,
+    cpus: &'static str,
+    memory: &'static str,
+    pids: &'static str,
 }
 
-fn with_rustup_bootstrap(command: &str, trace: bool) -> String {
-    let set_flags = if trace {
-        "set -e; set -o pipefail; set -x"
-    } else {
-        "set -e; set -o pipefail"
+const JOB_LIMITS: Limits = Limits {
+    network: false,
+    cpus: "2",
+    memory: "2g",
+    pids: "512",
+};
+
+const FETCH_LIMITS: Limits = Limits {
+    network: true,
+    cpus: "1",
+    memory: "1g",
+    pids: "256",
+};
+
+const PRUNE_LIMITS: Limits = Limits {
+    network: false,
+    cpus: "1",
+    memory: "256m",
+    pids: "64",
+};
+
+const INTERFACE_LIMITS: Limits = Limits {
+    network: true,
+    cpus: "1",
+    memory: "512m",
+    pids: "128",
+};
+
+/// The `docker run` arguments shared by every sandbox container, up to (not including) the
+/// volumes, environment and image.
+fn isolation_args(name: &str, limits: &Limits, toolchain: &str) -> Vec<String> {
+    [
+        "run",
+        "--rm",
+        "--interactive",
+        "--name",
+        name,
+        "--label",
+        SANDBOX_LABEL,
+        "--user",
+        SANDBOX_USER,
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777",
+        "--tmpfs",
+        "/workspace:rw,exec,nosuid,nodev,size=256m,mode=1777",
+        "--pids-limit",
+        limits.pids,
+        "--cpus",
+        limits.cpus,
+        "--memory",
+        limits.memory,
+        "--memory-swap",
+        limits.memory,
+        "--network",
+        if limits.network { "bridge" } else { "none" },
+        "--env",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain(std::iter::once(format!("RUSTUP_TOOLCHAIN={}", toolchain)))
+    .collect()
+}
+
+/// Shell prologue run inside every job container: a private CARGO_HOME whose registry is the
+/// read-only shared cache, then the project unpacked from stdin.
+const JOB_PROLOGUE: &str = concat!(
+    "set -eu; ",
+    "mkdir -p /tmp/cargo-home/bin /tmp/home /workspace/project; ",
+    // Scout looks for rustup in $CARGO_HOME/bin.
+    "ln -s /usr/local/cargo/bin/rustup /tmp/cargo-home/bin/rustup; ",
+    "ln -s /cargo-registry/registry /tmp/cargo-home/registry; ",
+    "if [ -d /cargo-registry/git ]; then ln -s /cargo-registry/git /tmp/cargo-home/git; fi; ",
+    "tar -x -C /workspace/project; ",
+    "cd /workspace/project; ",
+    // Scout looks for its prebuilt driver next to the build output.
+    "if [ -x /opt/scout-prebuilt/scout-driver ]; then mkdir -p /target/release; ",
+    "cp -f /opt/scout-prebuilt/scout-driver /opt/scout-prebuilt/detector-helper /target/release/ 2>/dev/null || true; fi; "
+);
+
+fn job_script(job: Job, wasm_name: &str) -> String {
+    match job {
+        // Everything the build prints goes to stderr (streamed to the user); stdout carries
+        // only the WASM, so nothing the project prints can be mistaken for it.
+        Job::Build => format!(
+            concat!(
+                "{prologue}",
+                "{{ {command}; }} 1>&2; ",
+                "wasm=/target/wasm32v1-none/release/{wasm_name}.wasm; ",
+                "if [ ! -f \"$wasm\" ]; then ",
+                "wasm=\"$(ls -t /target/wasm32v1-none/release/*.wasm 2>/dev/null | grep -v '\\.optimized\\.wasm$' | head -n 1)\"; ",
+                "fi; ",
+                "if [ -z \"$wasm\" ] || [ ! -f \"$wasm\" ]; then echo 'No WASM artifact was produced.' >&2; exit 1; fi; ",
+                "echo \"Built $(basename \"$wasm\") ($(stat -c %s \"$wasm\") bytes)\" >&2; ",
+                "printf '%s\\n' '{start}'; base64 -w0 \"$wasm\"; printf '\\n%s\\n' '{end}'"
+            ),
+            prologue = JOB_PROLOGUE,
+            command = job.command(),
+            wasm_name = wasm_name,
+            start = WASM_BASE64_START,
+            end = WASM_BASE64_END,
+        ),
+        Job::Test | Job::Scout => format!("{}{{ {}; }} 1>&2", JOB_PROLOGUE, job.command()),
+    }
+}
+
+const FETCH_SCRIPT: &str = concat!(
+    "set -eu; ",
+    // Nothing in the shared registry needs to be executable: cleared before the fetch and again
+    // on the way out, whether or not the fetch succeeded.
+    "strip_exec() { find /cargo-registry/registry /cargo-registry/git -type f -perm /111 -exec chmod a-x {} + 2>/dev/null || true; }; ",
+    "trap strip_exec EXIT; ",
+    "strip_exec; ",
+    "mkdir -p /workspace/project; ",
+    "tar -x -C /workspace/project; ",
+    "cd /workspace/project; ",
+    // Call the pinned toolchain's cargo directly rather than through the rustup proxy.
+    "\"$(rustup which cargo)\" fetch --quiet 1>&2"
+);
+
+/// Keeps the shared cache under REGISTRY_MAX_MB. Does nothing while the cache is within the cap;
+/// past it, removes the oldest unpacked crates (and their downloads) until the cache is below
+/// 80% of the cap, except the ones the image came with. Runs only while no job uses the
+/// registry; a crate a later project needs is fetched again. REGISTRY_DIR and
+/// REGISTRY_BASELINE are only set by tests.
+const PRUNE_SCRIPT: &str = concat!(
+    "set -eu; ",
+    r#"reg=${REGISTRY_DIR:-/cargo-registry}; baseline=${REGISTRY_BASELINE:-/opt/registry-baseline.txt}; "#,
+    r#"used=$(du -sk "$reg" 2>/dev/null | cut -f1); max=$((REGISTRY_MAX_MB * 1024)); "#,
+    r#"if [ "$used" -gt "$max" ]; then "#,
+    r#"echo "Pruning the crate cache ($((used / 1024)) MB)"; "#,
+    r#"keep=$(cat "$baseline" 2>/dev/null || true); "#,
+    r#"find "$reg/registry/src" -mindepth 2 -maxdepth 2 -type d -printf '%T@ %p\n' | sort -n | "#,
+    r#"while read -r _ dir; do "#,
+    r#"[ "$used" -le $((max * 8 / 10)) ] && break; "#,
+    r#"crate=${dir##*/}; "#,
+    r#"if printf '%s\n' "$keep" | grep -qxF -- "$crate"; then continue; fi; "#,
+    r#"index=${dir%/*}; index=${index##*/}; "#,
+    r#"file=$reg/registry/cache/$index/$crate.crate; "#,
+    r#"size=$(du -skc "$dir" "$file" 2>/dev/null | tail -n 1 | cut -f1); "#,
+    r#"rm -rf "$dir" "$file"; used=$((used - size)); "#,
+    r#"done; fi"#
+);
+
+/// A validated project, ready to be sent into a container.
+#[derive(Debug, Clone)]
+pub struct Project {
+    /// Relative path -> content, already normalised (e.g. lib.rs -> src/lib.rs).
+    files: Vec<(String, String)>,
+    contract_name: String,
+    /// Tests only: send toolchain files into the container instead of dropping them, to show
+    /// that they have no effect there either.
+    #[cfg(test)]
+    send_toolchain_files: bool,
+}
+
+impl Project {
+    /// Validates the submitted files and works out the contract name.
+    pub fn prepare(code: &str, files: Option<HashMap<String, String>>) -> Result<Self, String> {
+        if !is_safe_file_content(code) {
+            return Err("Unsafe code content detected in main file".to_string());
+        }
+        let contract_name = extract_contract_name(code).unwrap_or_else(|| "project".to_string());
+
+        let files_map = files.ok_or_else(|| "Files are required but not provided".to_string())?;
+        if files_map.len() > MAX_PROJECT_FILES {
+            return Err(format!("A project may have at most {} files.", MAX_PROJECT_FILES));
+        }
+        let total_bytes: usize = files_map.iter().map(|(path, content)| path.len() + content.len()).sum();
+        if total_bytes > MAX_PROJECT_BYTES {
+            return Err(format!(
+                "A project may be at most {} MB in total.",
+                MAX_PROJECT_BYTES / (1024 * 1024)
+            ));
+        }
+        let custom_cargo = files_map
+            .get("Cargo.toml")
+            .ok_or_else(|| "Cargo.toml file is required but not provided".to_string())?;
+        if !is_safe_file_content(custom_cargo) {
+            return Err("Unsafe content detected in Cargo.toml".to_string());
+        }
+        check_dependency_sources("Cargo.toml", custom_cargo)?;
+
+        let package_name = to_snake_case(&contract_name);
+        let updated_cargo =
+            custom_cargo.replace("name = \"project\"", &format!("name = \"{}\"", package_name));
+
+        let mut out = vec![("Cargo.toml".to_string(), updated_cargo)];
+        let mut filenames: Vec<_> = files_map.keys().cloned().collect();
+        filenames.sort();
+        for filename in filenames {
+            if filename == "Cargo.toml" || filename == "Cargo.lock" || filename.ends_with("/Cargo.lock") {
+                continue;
+            }
+            let content = &files_map[&filename];
+            if !is_safe_file_content(content) {
+                return Err(format!("Unsafe content detected in file: {}", filename));
+            }
+            let target_path = legacy_workspace_path(&filename, &files_map);
+            if !is_safe_relative_path(&target_path) {
+                return Err(format!("Invalid filename: {}", target_path));
+            }
+            if is_forbidden_file(&target_path) {
+                return Err(format!(
+                    "{} is not supported here: the playground always uses its own Rust toolchain.",
+                    target_path
+                ));
+            }
+            if is_manifest(&target_path) {
+                check_dependency_sources(&target_path, content)?;
+            }
+            out.push((target_path, content.clone()));
+        }
+
+        Ok(Self {
+            files: out,
+            contract_name,
+            #[cfg(test)]
+            send_toolchain_files: false,
+        })
+    }
+
+    /// Builds a project directly from files, without the content checks. For tests of the
+    /// isolation itself, which must hold even for content the checks would reject.
+    #[cfg(test)]
+    pub fn unchecked(files: Vec<(String, String)>, contract_name: &str) -> Self {
+        Self {
+            files,
+            contract_name: contract_name.to_string(),
+            send_toolchain_files: false,
+        }
+    }
+
+    /// Like `unchecked`, and toolchain files are sent into the container as well.
+    #[cfg(test)]
+    pub fn unchecked_with_toolchain_files(files: Vec<(String, String)>, contract_name: &str) -> Self {
+        Self {
+            send_toolchain_files: true,
+            ..Self::unchecked(files, contract_name)
+        }
+    }
+
+    #[cfg(test)]
+    fn sends_toolchain_files(&self) -> bool {
+        self.send_toolchain_files
+    }
+
+    #[cfg(not(test))]
+    fn sends_toolchain_files(&self) -> bool {
+        false
+    }
+
+    pub fn wasm_name(&self) -> String {
+        to_snake_case(&self.contract_name)
+    }
+
+    fn tar(&self) -> Result<Vec<u8>, String> {
+        self.tar_with(|_, content| content)
+    }
+
+    /// What the fetch step gets: the manifests as they are, every other file present but empty,
+    /// so Cargo sees the same targets without any project code being there.
+    fn manifests_tar(&self) -> Result<Vec<u8>, String> {
+        self.tar_with(|path, content| if is_manifest(path) { content } else { "" })
+    }
+
+    fn tar_with<'a>(&'a self, content_for: impl Fn(&str, &'a str) -> &'a str) -> Result<Vec<u8>, String> {
+        // Files carry the time they are sent, so Cargo always sees them as newer than any build
+        // output the job starts with.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, content) in &self.files {
+            if !is_safe_relative_path(path) {
+                return Err(format!("Invalid filename: {}", path));
+            }
+            let content = if is_forbidden_file(path) {
+                if !self.sends_toolchain_files() {
+                    continue;
+                }
+                content.as_str()
+            } else {
+                content_for(path, content)
+            };
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mtime(now);
+            // Never executable, whatever the project intends.
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, content.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        builder.into_inner().map_err(|e| e.to_string())
+    }
+}
+
+struct ContainerRun {
+    success: bool,
+    status: String,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Starts a container, feeds it `stdin`, streams its stderr to `tx` (if given) and collects
+/// both streams. Kills the container on timeout or when the caller drops the future.
+async fn run_container(
+    args: Vec<String>,
+    stdin: Vec<u8>,
+    name: &str,
+    timeout: Duration,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+) -> Result<ContainerRun, String> {
+    run_process("docker", args, stdin, name, timeout, tx, OutputLimits::default()).await
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OutputLimits {
+    stdout: usize,
+    stderr: usize,
+}
+
+impl Default for OutputLimits {
+    fn default() -> Self {
+        Self {
+            stdout: MAX_STDOUT_BYTES,
+            stderr: MAX_STDERR_BYTES,
+        }
+    }
+}
+
+/// What a stream has produced so far; shared so it can still be read if the job is stopped.
+type Collected = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+fn take_collected(collected: &Collected) -> Vec<u8> {
+    std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Reads a stream into `collected` up to `limit` bytes, forwarding what it reads to `tx` if
+/// given. Reports on `overflow` and stops as soon as the limit is passed.
+async fn collect_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+    overflow: mpsc::UnboundedSender<&'static str>,
+    stream: &'static str,
+    collected: Collected,
+) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                {
+                    let mut collected = collected.lock().unwrap_or_else(|e| e.into_inner());
+                    if collected.len() + n > limit {
+                        let _ = overflow.send(stream);
+                        break;
+                    }
+                    collected.extend_from_slice(&chunk[..n]);
+                }
+                if let Some(tx) = &tx {
+                    let _ = tx.send(Bytes::copy_from_slice(&chunk[..n]));
+                }
+            }
+        }
+    }
+}
+
+async fn run_process(
+    program: &str,
+    args: Vec<String>,
+    stdin: Vec<u8>,
+    name: &str,
+    timeout: Duration,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+    limits: OutputLimits,
+) -> Result<ContainerRun, String> {
+    let mut guard = ContainerGuard::new(name);
+    let mut child = tokio::process::Command::new(program)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Could not start the sandbox: {}", e))?;
+
+    let mut child_stdin = child.stdin.take().ok_or("Failed to open sandbox stdin")?;
+    let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
+    let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
+
+    let feed = tokio::spawn(async move {
+        let _ = child_stdin.write_all(&stdin).await;
+        let _ = child_stdin.shutdown().await;
+    });
+    let streamed = tx.is_some();
+    let (overflow_tx, mut overflow_rx) = mpsc::unbounded_channel::<&'static str>();
+    let stdout_buf = Collected::default();
+    let stderr_buf = Collected::default();
+    let stdout_task = tokio::spawn(collect_capped(
+        stdout,
+        limits.stdout,
+        None,
+        overflow_tx.clone(),
+        "stdout",
+        stdout_buf.clone(),
+    ));
+    let stderr_task = tokio::spawn(collect_capped(
+        stderr,
+        limits.stderr,
+        tx,
+        overflow_tx,
+        "stderr",
+        stderr_buf.clone(),
+    ));
+
+    let status = tokio::select! {
+        waited = tokio::time::timeout(timeout, child.wait()) => match waited {
+            Ok(result) => result.map_err(|e| e.to_string())?,
+            Err(_) => {
+                feed.abort();
+                stdout_task.abort();
+                stderr_task.abort();
+                if streamed {
+                    // The user has already seen the log.
+                    return Err(timeout_message(timeout));
+                }
+                let log = take_collected(&stderr_buf);
+                let tail = &log[log.len().saturating_sub(STOPPED_JOB_LOG_TAIL_BYTES)..];
+                return Err(format!(
+                    "{}\nLast output before it was stopped:\n{}",
+                    timeout_message(timeout),
+                    String::from_utf8_lossy(tail)
+                ));
+            }
+        },
+        Some(stream) = overflow_rx.recv() => {
+            feed.abort();
+            stdout_task.abort();
+            stderr_task.abort();
+            // Dropping `child` and `guard` stops the container.
+            return Err(format!(
+                "The job wrote more output than allowed (on {}) and was stopped.",
+                stream
+            ));
+        }
     };
-    format!(
-        "{}; mkdir -p /mnt/cargo/bin; [ -x /mnt/cargo/bin/rustup ] || ln -sf /usr/local/cargo/bin/rustup /mnt/cargo/bin/rustup; export PATH=/mnt/cargo/bin:$PATH; target_dir=\"$CARGO_TARGET_DIR\"; [ -n \"$target_dir\" ] || target_dir=/mnt/cargo/target; if [ -x /opt/scout-prebuilt/scout-driver ] && [ -x /opt/scout-prebuilt/detector-helper ]; then mkdir -p \"$target_dir/release\"; cp -f /opt/scout-prebuilt/scout-driver \"$target_dir/release/scout-driver\"; cp -f /opt/scout-prebuilt/detector-helper \"$target_dir/release/detector-helper\"; fi; {}",
-        set_flags, command
-    )
+    guard.disarm();
+    let _ = feed.await;
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+    let stdout = take_collected(&stdout_buf);
+    let stderr = take_collected(&stderr_buf);
+
+    Ok(ContainerRun {
+        success: status.success(),
+        status: status.to_string(),
+        stdout,
+        stderr,
+    })
+}
+
+/// Prunes the registry cache if it is due and no job is using the registry. While other jobs
+/// run it does not wait, and the next start tries again, unless the cache is more than
+/// `REGISTRY_FORCE_PRUNE_PERCENT` of its cap: then this job waits for the running jobs to
+/// finish (new jobs wait behind it), prunes, and the queue goes on. A failed prune only leaves
+/// the cache larger.
+async fn prune_registry_if_idle(config: &SandboxConfig) {
+    {
+        let mut last = LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < config.registry_prune_every) {
+            return;
+        }
+        // Claimed now, so concurrent starts don't all check.
+        *last = Some(std::time::Instant::now());
+    }
+    let _exclusive = match REGISTRY_IN_USE.try_write() {
+        Ok(exclusive) => exclusive,
+        Err(_) => {
+            let size_kb = registry_size_kb(config).await;
+            let cap_kb = config.registry_max_mb * 1024;
+            match size_kb {
+                Some(kb) if kb > cap_kb * REGISTRY_FORCE_PRUNE_PERCENT / 100 => {
+                    tracing::info!(size_mb = kb / 1024, "registry cache far past its cap; pruning once running jobs finish");
+                    // Fair lock: jobs that start from now on wait behind this.
+                    REGISTRY_IN_USE.write().await
+                }
+                // Within the cap: nothing to do until the next check.
+                Some(kb) if kb <= cap_kb => return,
+                // Over the cap, or unknown: the next start tries again.
+                _ => {
+                    *LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return;
+                }
+            }
+        }
+    };
+    let name = container_name();
+    let mut args = isolation_args(&name, &PRUNE_LIMITS, SANDBOX_TOOLCHAIN);
+    args.extend(
+        [
+            "--volume".to_string(),
+            format!("{}:/cargo-registry", config.registry_volume),
+            "--env".to_string(),
+            format!("REGISTRY_MAX_MB={}", config.registry_max_mb),
+            config.image.clone(),
+        ]
+        .into_iter(),
+    );
+    let timeout = Duration::from_secs(PRUNE_TIMEOUT_SECS);
+    args.extend(self_limited(PRUNE_SCRIPT.to_string(), timeout));
+    match run_container(args, Vec::new(), &name, timeout, None).await {
+        Ok(run) if run.success => {
+            let said = String::from_utf8_lossy(&run.stdout);
+            if !said.trim().is_empty() {
+                tracing::info!(message = %said.trim(), "registry cache pruned");
+            }
+        }
+        Ok(run) => tracing::warn!(status = %run.status, stderr = %String::from_utf8_lossy(&run.stderr), "registry prune failed"),
+        Err(error) => tracing::warn!(%error, "registry prune failed"),
+    }
+}
+
+/// The registry cache's size in KB, read in a container that only looks at it.
+async fn registry_size_kb(config: &SandboxConfig) -> Option<u64> {
+    let name = container_name();
+    let mut args = isolation_args(&name, &PRUNE_LIMITS, SANDBOX_TOOLCHAIN);
+    args.extend(
+        [
+            // Only ever the image that is already there.
+            "--pull".to_string(),
+            "never".to_string(),
+            "--volume".to_string(),
+            format!("{}:/cargo-registry:ro", config.registry_volume),
+            config.image.clone(),
+        ]
+        .into_iter(),
+    );
+    let timeout = Duration::from_secs(PRUNE_TIMEOUT_SECS);
+    args.extend(self_limited("du -sk /cargo-registry 2>/dev/null | cut -f1".to_string(), timeout));
+    let run = run_container(args, Vec::new(), &name, timeout, None).await.ok()?;
+    if !run.success {
+        return None;
+    }
+    String::from_utf8_lossy(&run.stdout).trim().parse().ok()
+}
+
+/// Downloads the project's dependencies into the shared registry cache. Runs with network but
+/// without running any project code.
+async fn fetch_dependencies(
+    config: &SandboxConfig,
+    tar: &[u8],
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+) -> Result<(), String> {
+    let name = container_name();
+    let mut args = isolation_args(&name, &FETCH_LIMITS, SANDBOX_TOOLCHAIN);
+    args.extend(
+        [
+            "--volume".to_string(),
+            format!("{}:/cargo-registry", config.registry_volume),
+            "--env".to_string(),
+            "CARGO_HOME=/cargo-registry".to_string(),
+            "--env".to_string(),
+            "HOME=/tmp".to_string(),
+            config.image.clone(),
+        ]
+        .into_iter(),
+    );
+    let fetch_timeout = Duration::from_secs(FETCH_TIMEOUT_SECS);
+    args.extend(self_limited(FETCH_SCRIPT.to_string(), fetch_timeout));
+    let streamed = tx.is_some();
+    let run = run_container(args, tar.to_vec(), &name, fetch_timeout, tx).await?;
+    if run.success {
+        Ok(())
+    } else if streamed {
+        Err(format!("Fetching dependencies failed ({})", run.status))
+    } else {
+        Err(format!(
+            "Fetching dependencies failed ({})\n{}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        ))
+    }
+}
+
+/// Runs a build, test or Scout job. Streams the job's output to `tx` while it runs (if given)
+/// and returns everything it printed plus, for builds, the WASM.
+pub async fn run_contract_job(
+    job: Job,
+    project: &Project,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+) -> Result<JobOutput, String> {
+    run_contract_job_with(&SandboxConfig::from_env(), job, project, tx).await
+}
+
+/// The volumes a job container gets: the shared registry cache, read-only, and a `target`
+/// volume of its own. That one is anonymous: Docker fills it from the image's pre-built
+/// `/target` and removes it with the container.
+fn job_volume_args(config: &SandboxConfig) -> Vec<String> {
+    vec![
+        "--volume".to_string(),
+        format!("{}:/cargo-registry:ro", config.registry_volume),
+        "--mount".to_string(),
+        format!("type=volume,dst=/target,volume-label={}", SANDBOX_LABEL),
+    ]
+}
+
+pub async fn run_contract_job_with(
+    config: &SandboxConfig,
+    job: Job,
+    project: &Project,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+) -> Result<JobOutput, String> {
+    let tar = project.tar()?;
+    prune_registry_if_idle(config).await;
+    // Held until the job is over, so the registry is never pruned under it.
+    let _registry = REGISTRY_IN_USE.read().await;
+    fetch_dependencies(config, &project.manifests_tar()?, tx.clone()).await?;
+
+    let name = container_name();
+    let mut args = isolation_args(&name, &JOB_LIMITS, job.toolchain());
+    args.extend(job_volume_args(config));
+    args.extend(
+        [
+            "--env".to_string(),
+            "CARGO_HOME=/tmp/cargo-home".to_string(),
+            "--env".to_string(),
+            "CARGO_TARGET_DIR=/target".to_string(),
+            "--env".to_string(),
+            "CARGO_NET_OFFLINE=true".to_string(),
+            "--env".to_string(),
+            "HOME=/tmp/home".to_string(),
+            config.image.clone(),
+        ]
+        .into_iter(),
+    );
+    args.extend(self_limited(job_script(job, &project.wasm_name()), job.timeout()));
+
+    let streamed = tx.is_some();
+    let run = run_container(args, tar, &name, job.timeout(), tx).await?;
+    let mut output = run.stderr;
+    if !run.success {
+        if streamed {
+            // The output has already been streamed to the user.
+            return Err(format!("Sandbox exited with status: {}", run.status));
+        }
+        return Err(format!(
+            "Sandbox exited with status: {}\n{}",
+            run.status,
+            String::from_utf8_lossy(&output)
+        ));
+    }
+
+    let wasm = if job == Job::Build {
+        let wasm = extract_wasm(&run.stdout)
+            .ok_or_else(|| "The build finished but returned no WASM.".to_string())?;
+        Some(wasm)
+    } else {
+        output.extend_from_slice(&run.stdout);
+        None
+    };
+    Ok(JobOutput { output, wasm })
+}
+
+/// Looks up a deployed contract's interface. Needs network (Stellar RPC); runs no project code.
+pub async fn run_contract_interface(network_args: &str, contract_id: &str) -> Result<Vec<u8>, String> {
+    let config = SandboxConfig::from_env();
+    let name = container_name();
+    let mut args = isolation_args(&name, &INTERFACE_LIMITS, SANDBOX_TOOLCHAIN);
+    args.extend(
+        [
+            "--env".to_string(),
+            "HOME=/tmp".to_string(),
+            config.image.clone(),
+        ]
+        .into_iter(),
+    );
+    let interface_timeout = Duration::from_secs(INTERFACE_TIMEOUT_SECS);
+    args.extend(self_limited(
+        format!(
+            "stellar contract info interface --network {} --contract-id {}",
+            network_args, contract_id
+        ),
+        interface_timeout,
+    ));
+    let run = run_container(args, Vec::new(), &name, interface_timeout, None).await?;
+    let mut combined = run.stdout;
+    combined.extend_from_slice(&run.stderr);
+    if run.success {
+        Ok(combined)
+    } else {
+        Err(format!(
+            "Sandbox exited with status: {}\n{}",
+            run.status,
+            String::from_utf8_lossy(&combined)
+        ))
+    }
+}
+
+fn extract_wasm(stdout: &[u8]) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let text = std::str::from_utf8(stdout).ok()?;
+    let start = text.find(WASM_BASE64_START)? + WASM_BASE64_START.len();
+    let end = start + text[start..].find(WASM_BASE64_END)?;
+    let encoded: String = text[start..end].chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD.decode(encoded).ok()
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn is_forbidden_file(path: &str) -> bool {
+    FORBIDDEN_FILE_NAMES.contains(&file_name(path))
+}
+
+fn is_manifest(path: &str) -> bool {
+    file_name(path) == "Cargo.toml"
+}
+
+/// Accepts a manifest only if every dependency it declares comes from crates.io: the fetch step
+/// downloads exactly those, and nothing else.
+fn check_dependency_sources(path: &str, manifest: &str) -> Result<(), String> {
+    let manifest: toml::Table = manifest
+        .parse()
+        .map_err(|e| format!("{} is not valid TOML: {}", path, e))?;
+    for key in ["patch", "replace"] {
+        if manifest.contains_key(key) {
+            return Err(format!(
+                "{}: [{}] is not supported here; only crates.io dependencies are.",
+                path, key
+            ));
+        }
+    }
+
+    let mut tables: Vec<(String, &toml::Value)> = Vec::new();
+    for key in DEPENDENCY_TABLES {
+        if let Some(deps) = manifest.get(*key) {
+            tables.push((key.to_string(), deps));
+        }
+    }
+    if let Some(targets) = manifest.get("target") {
+        let targets = targets
+            .as_table()
+            .ok_or_else(|| format!("{}: [target] must be a table.", path))?;
+        for (cfg, target) in targets {
+            for key in DEPENDENCY_TABLES {
+                if let Some(deps) = target.get(*key) {
+                    tables.push((format!("target.{}.{}", cfg, key), deps));
+                }
+            }
+        }
+    }
+    if let Some(deps) = manifest.get("workspace").and_then(|w| w.get("dependencies")) {
+        tables.push(("workspace.dependencies".to_string(), deps));
+    }
+
+    for (table, deps) in tables {
+        let deps = deps
+            .as_table()
+            .ok_or_else(|| format!("{}: [{}] must be a table.", path, table))?;
+        for (name, spec) in deps {
+            let Some(spec) = spec.as_table() else { continue };
+            if let Some(key) = NON_CRATES_IO_KEYS.iter().find(|key| spec.contains_key(**key)) {
+                return Err(format!(
+                    "{}: dependency `{}` in [{}] uses `{}`; only crates.io dependencies are supported here.",
+                    path, name, table, key
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty() {
+        return false;
+    }
+    // Every segment must be a plain name: `Path::components` would quietly drop "." and empty
+    // segments, so check the text itself.
+    if path
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == ".." || segment.contains('\\'))
+    {
         return false;
     }
 
@@ -234,22 +1169,7 @@ fn legacy_workspace_path(path: &str, files: &HashMap<String, String>) -> String 
     }
 }
 
-fn write_project_file(project: &Path, relative_path: &str, content: &str) -> Result<(), String> {
-    if !is_safe_relative_path(relative_path) {
-        return Err(format!("Invalid filename: {}", relative_path));
-    }
-
-    let full_path = project.join(relative_path);
-    if let Some(parent) = full_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create directory for {}: {}", relative_path, e))?;
-    }
-
-    fs::write(&full_path, content).map_err(|e| format!("Failed to write {}: {}", relative_path, e))
-}
-
 fn is_safe_file_content(content: &str) -> bool {
-    // Basic checks for suspicious content
     let suspicious_patterns = [
         "std::process::",
         "Command::",
@@ -273,19 +1193,6 @@ fn is_safe_file_content(content: &str) -> bool {
         "reqwest::",
         "hyper::",
     ];
-
-    // Allow legitimate Soroban patterns but block system access
-    if content.contains("soroban_sdk")
-        || content.contains("stellar")
-        || content.contains("#[contract]")
-    {
-        // This is likely legitimate Soroban code, but still check for dangerous patterns
-        return !suspicious_patterns
-            .iter()
-            .any(|&pattern| content.contains(pattern));
-    }
-
-    // For non-Soroban files, be more restrictive
     !suspicious_patterns
         .iter()
         .any(|&pattern| content.contains(pattern))
@@ -297,9 +1204,6 @@ fn to_snake_case(s: &str) -> String {
 
     for (i, ch) in s.chars().enumerate() {
         if ch.is_uppercase() {
-            // Add underscore before uppercase letter if:
-            // - Not at the start
-            // - Previous character was lowercase
             if i > 0 && prev_is_lowercase {
                 result.push('_');
             }
@@ -315,7 +1219,6 @@ fn to_snake_case(s: &str) -> String {
 }
 
 fn extract_contract_name(code: &str) -> Option<String> {
-    // Remove comments from code
     let code_without_comments = code
         .lines()
         .map(|line| {
@@ -328,371 +1231,20 @@ fn extract_contract_name(code: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Look for #[contract] pub struct ContractName
     let re = Regex::new(r#"#\[\s*contract\s*\]\s*pub\s+struct\s+([A-Za-z0-9_]+)\s*;"#).ok()?;
     re.captures(&code_without_comments)
         .and_then(|cap| cap.get(1))
         .map(|m| m.as_str().to_string())
 }
 
-fn build_wasm_copy_command(
-    command: &str,
-    target_dir: &str,
-    expected_wasm_filename: &str,
-    output_filename: &str,
-) -> String {
-    format!(
-        concat!(
-            "build_log=\"$(mktemp)\"; ",
-            "release_dir=\"{target_dir}/wasm32v1-none/release\"; ",
-            "cd /workspace/project; ",
-            "{command} 2>&1 | tee \"$build_log\"; ",
-            "wasm_path=\"$release_dir/{expected_wasm_filename}.wasm\"; ",
-            "if [ ! -f \"$wasm_path\" ]; then ",
-            "wasm_path=\"$(sed -n 's/^[[:space:]]*Wasm File: //p' \"$build_log\" | tail -n 1)\"; ",
-            "fi; ",
-            "if [ -n \"$wasm_path\" ] && [ ! -f \"$wasm_path\" ]; then ",
-            "case \"$wasm_path\" in ",
-            "/*) ;; ",
-            "*) wasm_path=\"/workspace/project/$wasm_path\" ;; ",
-            "esac; ",
-            "fi; ",
-            "if [ ! -f \"$wasm_path\" ]; then ",
-            "echo \"Expected WASM artifact '$release_dir/{expected_wasm_filename}.wasm' was not found; probing release directory.\" >&2; ",
-            "artifact_list=\"$(mktemp)\"; ",
-            "find \"$release_dir\" -maxdepth 1 -type f -name '*.wasm' ! -name '*.optimized.wasm' -printf '%T@ %p\\n' | sort -nr | tee \"$artifact_list\" >&2; ",
-            "wasm_path=\"$(sed -n '1s/^[^ ]* //p' \"$artifact_list\")\"; ",
-            "fi; ",
-            "[ -n \"$wasm_path\" ] && [ -f \"$wasm_path\" ]; ",
-            "ls -la \"$wasm_path\"; ",
-            "cp \"$wasm_path\" \"/host-tmp/{output_filename}\""
-        ),
-        command = command,
-        target_dir = target_dir,
-        expected_wasm_filename = expected_wasm_filename,
-        output_filename = output_filename,
-    )
-}
-
-fn prepare_docker_run(
-    code: String,
-    files: Option<HashMap<String, String>>,
-    command: &str,
-    build_id: Option<String>,
-) -> Result<PreparedDockerRun, String> {
-    let tmp = TempDir::new().map_err(|e| e.to_string())?;
-    let project = tmp.path().join("project");
-    fs::create_dir(&project).map_err(|e| e.to_string())?;
-
-    // Validate main code content
-    if !is_safe_file_content(&code) {
-        return Err("Unsafe code content detected in main file".to_string());
-    }
-
-    // Extract contract name from lib.rs code
-    //let contract_name = extract_contract_name(&code).unwrap_or_else(|| "project".to_string());
-    let contract_name = extract_contract_name(&code).unwrap_or_else(|| {
-        eprintln!("Warning: Could not extract contract name from code, using 'project'");
-        "project".to_string()
-    });
-    eprintln!("Contract name extracted: {}", contract_name);
-
-    let files_map = files.ok_or_else(|| "Files are required but not provided".to_string())?;
-    let custom_cargo = files_map
-        .get("Cargo.toml")
-        .ok_or_else(|| "Cargo.toml file is required but not provided".to_string())?;
-
-    if !is_safe_file_content(custom_cargo) {
-        return Err("Unsafe content detected in Cargo.toml".to_string());
-    }
-
-    let package_name = to_snake_case(&contract_name);
-    eprintln!("Setting package name in Cargo.toml: {}", package_name);
-    let updated_cargo = custom_cargo.replace(
-        "name = \"project\"",
-        &format!("name = \"{}\"", package_name),
-    );
-    write_project_file(&project, "Cargo.toml", &updated_cargo)?;
-
-    let mut filenames: Vec<_> = files_map.keys().cloned().collect();
-    filenames.sort();
-
-    for filename in filenames {
-        if filename == "Cargo.toml" || filename == "Cargo.lock" || filename.ends_with("/Cargo.lock")
-        {
-            continue;
-        }
-
-        let content = files_map
-            .get(&filename)
-            .ok_or_else(|| format!("Missing content for {}", filename))?;
-
-        if !is_safe_file_content(content) {
-            return Err(format!("Unsafe content detected in file: {}", filename));
-        }
-
-        let target_path = legacy_workspace_path(&filename, &files_map);
-        write_project_file(&project, &target_path, content)?;
-    }
-
-    // Use build_id to create unique target directory and output filename if provided
-    let (target_dir, output_filename) = if let Some(id) = build_id {
-        (
-            format!("/mnt/cargo/target-{}", &id[..12]), // Use first 12 chars of hash
-            format!("{}-{}.wasm", contract_name, &id[..8]), // Use contract name and first 8 chars of hash
-        )
-    } else {
-        (
-            "/mnt/cargo/target".to_string(),
-            format!("{}.wasm", contract_name),
-        )
-    };
-
-    let mut final_command =
-        with_rustup_bootstrap(&format!("cd /workspace/project && {}", command), false);
-    if command.contains("build") {
-        // Prefer the conventional contract-name artifact, then fall back to
-        // the path reported by `stellar contract build`, then probe the
-        // release directory for the newest wasm artifact.
-        let wasm_filename = to_snake_case(&contract_name);
-        eprintln!("Expected WASM file: {}.wasm", wasm_filename);
-        eprintln!("Target directory: {}", target_dir);
-        final_command = with_rustup_bootstrap(
-            &build_wasm_copy_command(command, &target_dir, &wasm_filename, &output_filename),
-            true,
-        )
-    }
-
-    Ok(PreparedDockerRun {
-        tmp,
-        final_command,
-        output_filename,
-        target_dir,
-    })
-}
-
-pub async fn run_in_docker_no_files(command: &str) -> Result<(Vec<u8>, TempDir), String> {
-    let tmp = TempDir::new().map_err(|e| e.to_string())?;
-    let final_command = with_rustup_bootstrap(command, false);
-    let name = container_name();
-    let mut guard = ContainerGuard::new(&name);
-    let timeout = job_timeout(command);
-
-    let output = tokio::process::Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "--name",
-            &name,
-            "--label",
-            SANDBOX_LABEL,
-            "--memory=2G",
-            "--cpus=2",
-            "-v",
-            &format!("{}:/workspace", tmp.path().display()),
-            "-v",
-            "cargo-cache:/mnt/cargo",
-            "-e",
-            "CARGO_HOME=/mnt/cargo",
-            "wasm_sandbox:latest",
-        ])
-        .args(self_limited(&final_command, timeout))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    let output = match tokio::time::timeout(timeout, output).await {
-        Ok(result) => result.map_err(|e| e.to_string())?,
-        Err(_) => return Err(timeout_message(timeout)),
-    };
-    guard.disarm();
-
-    let mut combined_output = output.stdout;
-    if !output.stderr.is_empty() {
-        combined_output.extend_from_slice(&output.stderr);
-    }
-
-    if !output.status.success() {
-        return Err(format!(
-            "Docker exited with status: {}\n{}",
-            output.status,
-            String::from_utf8_lossy(&combined_output)
-        ));
-    }
-
-    Ok((combined_output, tmp))
-}
-
-#[allow(dead_code)]
-pub async fn run_in_docker_with_files(
-    code: String,
-    files: Option<HashMap<String, String>>,
-    command: &str,
-) -> Result<(Vec<u8>, TempDir, String), String> {
-    run_in_docker_with_files_and_id(code, files, command, None).await
-}
-
-#[allow(dead_code)]
-pub async fn run_in_docker_with_files_and_id(
-    code: String,
-    files: Option<HashMap<String, String>>,
-    command: &str,
-    build_id: Option<String>,
-) -> Result<(Vec<u8>, TempDir, String), String> {
-    let prepared = prepare_docker_run(code, files, command, build_id)?;
-    let name = container_name();
-    let mut guard = ContainerGuard::new(&name);
-    let timeout = job_timeout(command);
-    let output = tokio::process::Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "--name",
-            &name,
-            "--label",
-            SANDBOX_LABEL,
-            "--memory=2G",
-            "--cpus=2",
-            "-v",
-            &format!("{}:/workspace", prepared.tmp.path().display()),
-            "-v",
-            "cargo-cache:/mnt/cargo",
-            "-v",
-            "/tmp:/host-tmp",
-            "-e",
-            "CARGO_HOME=/mnt/cargo",
-            "-e",
-            &format!("CARGO_TARGET_DIR={}", prepared.target_dir),
-            "wasm_sandbox:latest",
-        ])
-        .args(self_limited(&prepared.final_command, timeout))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    let output = match tokio::time::timeout(timeout, output).await {
-        Ok(result) => result.map_err(|e| e.to_string())?,
-        Err(_) => return Err(timeout_message(timeout)),
-    };
-    guard.disarm();
-
-    let mut combined_output = output.stdout;
-    if !output.stderr.is_empty() {
-        combined_output.extend_from_slice(&output.stderr);
-    }
-
-    if !output.status.success() {
-        return Err(format!(
-            "Docker exited with status: {}\n{}",
-            output.status,
-            String::from_utf8_lossy(&combined_output)
-        ));
-    }
-
-    Ok((combined_output, prepared.tmp, prepared.output_filename))
-}
-
-async fn stream_pipe<R>(mut reader: R, tx: mpsc::UnboundedSender<Bytes>) -> Result<(), String>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut buf = [0u8; 4096];
-    loop {
-        let size = reader.read(&mut buf).await.map_err(|e| e.to_string())?;
-        if size == 0 {
-            break;
-        }
-        if tx.send(Bytes::copy_from_slice(&buf[..size])).is_err() {
-            break;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_in_docker_with_files_and_id_stream(
-    code: String,
-    files: Option<HashMap<String, String>>,
-    command: &str,
-    build_id: Option<String>,
-    tx: mpsc::UnboundedSender<Bytes>,
-) -> Result<(TempDir, String), String> {
-    let prepared = prepare_docker_run(code, files, command, build_id)?;
-    let name = container_name();
-    let mut guard = ContainerGuard::new(&name);
-    let timeout = job_timeout(command);
-
-    let mut child = tokio::process::Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "--name",
-            &name,
-            "--label",
-            SANDBOX_LABEL,
-            "--memory=2G",
-            "--cpus=2",
-            "-v",
-            &format!("{}:/workspace", prepared.tmp.path().display()),
-            "-v",
-            "cargo-cache:/mnt/cargo",
-            "-v",
-            "/tmp:/host-tmp",
-            "-e",
-            "CARGO_HOME=/mnt/cargo",
-            "-e",
-            &format!("CARGO_TARGET_DIR={}", prepared.target_dir),
-            "wasm_sandbox:latest",
-        ])
-        .args(self_limited(&prepared.final_command, timeout))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to capture stdout".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Failed to capture stderr".to_string())?;
-
-    let stdout_task = tokio::spawn(stream_pipe(stdout, tx.clone()));
-    let stderr_task = tokio::spawn(stream_pipe(stderr, tx.clone()));
-
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(result) => result.map_err(|e| e.to_string())?,
-        Err(_) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(timeout_message(timeout));
-        }
-    };
-    guard.disarm();
-
-    let _ = stdout_task.await;
-    let _ = stderr_task.await;
-
-    if !status.success() {
-        return Err(format!("Docker exited with status: {}", status));
-    }
-
-    Ok((prepared.tmp, prepared.output_filename))
-}
-
 #[cfg(test)]
-mod job_limit_tests {
+mod tests {
     use super::*;
 
     #[test]
     fn scout_gets_the_longer_timeout() {
-        assert_eq!(job_timeout("cargo test"), Duration::from_secs(DEFAULT_JOB_TIMEOUT_SECS));
-        assert_eq!(
-            job_timeout("CARGO_BUILD_JOBS=1 cargo scout-audit --debug"),
-            Duration::from_secs(DEFAULT_SCOUT_TIMEOUT_SECS)
-        );
+        assert_eq!(Job::Test.timeout(), Duration::from_secs(DEFAULT_JOB_TIMEOUT_SECS));
+        assert_eq!(Job::Scout.timeout(), Duration::from_secs(DEFAULT_SCOUT_TIMEOUT_SECS));
     }
 
     #[test]
@@ -703,15 +1255,468 @@ mod job_limit_tests {
         assert!(a.starts_with("soropg-"));
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
-}
-
-#[cfg(test)]
-mod self_limit_tests {
-    use super::*;
 
     #[test]
-    fn the_container_stops_itself_after_the_server_limit() {
-        let args = self_limited("cargo test", Duration::from_secs(180));
-        assert_eq!(args, vec!["timeout", "--signal=KILL", "210", "bash", "-c", "cargo test"]);
+    fn every_container_is_isolated() {
+        let job = isolation_args("x", &JOB_LIMITS, SANDBOX_TOOLCHAIN).join(" ");
+        for expected in [
+            "--user 10001:10001",
+            "--cap-drop ALL",
+            "--security-opt no-new-privileges",
+            "--read-only",
+            "--pids-limit 512",
+            "--cpus 2",
+            "--memory 2g",
+            "--memory-swap 2g",
+            "--network none",
+        ] {
+            assert!(job.contains(expected), "missing {expected} in {job}");
+        }
+        assert!(!job.contains("/host-tmp"));
+        assert!(!job.contains("--privileged"));
+        assert!(isolation_args("x", &FETCH_LIMITS, SANDBOX_TOOLCHAIN).join(" ").contains("--network bridge"));
+    }
+
+    #[test]
+    fn containers_are_labelled_and_stop_themselves() {
+        let args = isolation_args("x", &JOB_LIMITS, SANDBOX_TOOLCHAIN).join(" ");
+        assert!(args.contains("--label soropg.sandbox=1"));
+        let limited = self_limited("cargo test".to_string(), Duration::from_secs(180));
+        assert_eq!(limited, vec!["timeout", "--signal=KILL", "210", "bash", "-c", "cargo test"]);
+    }
+
+    #[test]
+    fn every_container_pins_the_toolchain() {
+        for limits in [&JOB_LIMITS, &FETCH_LIMITS, &INTERFACE_LIMITS] {
+            let args = isolation_args("x", limits, SANDBOX_TOOLCHAIN).join(" ");
+            assert!(args.contains(&format!("--env RUSTUP_TOOLCHAIN={}", SANDBOX_TOOLCHAIN)), "{args}");
+        }
+        assert_eq!(Job::Build.toolchain(), SANDBOX_TOOLCHAIN);
+        assert_eq!(Job::Test.toolchain(), SANDBOX_TOOLCHAIN);
+        assert_eq!(Job::Scout.toolchain(), SCOUT_TOOLCHAIN);
+        assert!(FETCH_SCRIPT.contains("rustup which cargo"));
+    }
+
+    #[test]
+    fn the_pinned_toolchain_is_the_one_in_the_image() {
+        let dockerfile = include_str!("../Dockerfile.sandbox");
+        let expected = format!("ARG RUST_NIGHTLY={}", SANDBOX_TOOLCHAIN);
+        assert!(
+            dockerfile.lines().any(|line| line.trim_end() == expected),
+            "Dockerfile.sandbox must install {SANDBOX_TOOLCHAIN}"
+        );
+        assert!(SANDBOX_TOOLCHAIN.starts_with("nightly-20"), "a dated toolchain, never a bare channel");
+        let scout = format!("ARG SCOUT_NIGHTLY={}", SCOUT_TOOLCHAIN.trim_start_matches("nightly-"));
+        assert!(
+            dockerfile.lines().any(|line| line.trim_end() == scout),
+            "Dockerfile.sandbox must build Scout for {SCOUT_TOOLCHAIN}"
+        );
+    }
+
+    #[test]
+    fn toolchain_files_are_rejected_and_never_sent() {
+        for name in ["rust-toolchain", "rust-toolchain.toml", "sub/rust-toolchain.toml"] {
+            let mut files = HashMap::new();
+            files.insert("Cargo.toml".to_string(), "[package]\nname = \"project\"\n".to_string());
+            files.insert("src/lib.rs".to_string(), "#[contract]\npub struct A;".to_string());
+            files.insert(name.to_string(), "[toolchain]\nchannel = \"stable\"\n".to_string());
+            let error = Project::prepare("#[contract]\npub struct A;", Some(files)).unwrap_err();
+            assert!(error.contains("toolchain"), "{error}");
+        }
+        let project = Project::unchecked(
+            vec![
+                ("Cargo.toml".into(), "m".into()),
+                ("rust-toolchain.toml".into(), "t".into()),
+            ],
+            "A",
+        );
+        for tar in [project.tar().unwrap(), project.manifests_tar().unwrap()] {
+            let names = tar_entries(&tar).into_iter().map(|(n, _, _)| n).collect::<Vec<_>>();
+            assert_eq!(names, vec!["Cargo.toml"]);
+        }
+    }
+
+    #[test]
+    fn the_fetch_step_gets_manifests_and_empty_stubs_only() {
+        let project = Project::unchecked(
+            vec![
+                ("Cargo.toml".into(), "[package]".into()),
+                ("build.rs".into(), "fn main() { do_things() }".into()),
+                ("src/lib.rs".into(), "code".into()),
+                ("member/Cargo.toml".into(), "[package] member".into()),
+            ],
+            "A",
+        );
+        let entries = tar_entries(&project.manifests_tar().unwrap());
+        assert_eq!(
+            entries.iter().map(|(n, c, _)| (n.as_str(), c.as_str())).collect::<Vec<_>>(),
+            vec![
+                ("Cargo.toml", "[package]"),
+                ("build.rs", ""),
+                ("src/lib.rs", ""),
+                ("member/Cargo.toml", "[package] member"),
+            ]
+        );
+        assert!(entries.iter().all(|(_, _, mode)| mode & 0o111 == 0), "nothing executable");
+    }
+
+    fn tar_entries(tar: &[u8]) -> Vec<(String, String, u32)> {
+        use std::io::Read;
+        let mut archive = tar::Archive::new(tar);
+        archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let name = e.path().unwrap().to_string_lossy().to_string();
+                let mode = e.header().mode().unwrap();
+                let mut content = String::new();
+                e.read_to_string(&mut content).unwrap();
+                (name, content, mode)
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_past_the_limit_stops_the_job() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let limits = OutputLimits { stdout: 1024, stderr: 1024 };
+        let result = run_process(
+            "sh",
+            vec!["-c".into(), "head -c 100000 /dev/zero >&2; sleep 30".into()],
+            Vec::new(),
+            "soropg-test-not-a-container",
+            Duration::from_secs(20),
+            Some(tx),
+            limits,
+        )
+        .await;
+        let error = result.err().expect("overflow is an error");
+        assert!(error.contains("more output than allowed"), "{error}");
+        let mut streamed = 0;
+        while let Ok(chunk) = rx.try_recv() {
+            streamed += chunk.len();
+        }
+        assert!(streamed <= 1024, "streamed {streamed} bytes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_within_the_limit_is_kept() {
+        let result = run_process(
+            "sh",
+            vec!["-c".into(), "printf out; printf err >&2".into()],
+            Vec::new(),
+            "soropg-test-not-a-container",
+            Duration::from_secs(20),
+            None,
+            OutputLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert_eq!(result.stdout, b"out");
+        assert_eq!(result.stderr, b"err");
+    }
+
+    #[test]
+    fn every_job_gets_a_fresh_target_volume() {
+        let config = SandboxConfig {
+            image: "img".into(),
+            registry_volume: "reg".into(),
+            registry_max_mb: 1,
+            registry_prune_every: Duration::ZERO,
+        };
+        let args = job_volume_args(&config).join(" ");
+        assert_eq!(
+            args,
+            "--volume reg:/cargo-registry:ro --mount type=volume,dst=/target,volume-label=soropg.sandbox=1"
+        );
+    }
+
+    #[test]
+    fn tar_entries_carry_the_time_they_are_sent() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let project = Project::unchecked(vec![("src/lib.rs".into(), "x".into())], "A");
+        for tar in [project.tar().unwrap(), project.manifests_tar().unwrap()] {
+            let mut archive = tar::Archive::new(tar.as_slice());
+            for entry in archive.entries().unwrap() {
+                let mtime = entry.unwrap().header().mtime().unwrap();
+                assert!(mtime >= before && mtime <= before + 60, "mtime {mtime}, now {before}");
+            }
+        }
+    }
+
+    fn project_files(cargo: &str) -> HashMap<String, String> {
+        let mut files = HashMap::new();
+        files.insert("Cargo.toml".to_string(), cargo.to_string());
+        files.insert("src/lib.rs".to_string(), "#[contract]\npub struct A;".to_string());
+        files
+    }
+
+    #[test]
+    fn projects_are_size_limited() {
+        let mut files = project_files("[package]\nname = \"project\"\n");
+        for i in 0..MAX_PROJECT_FILES {
+            files.insert(format!("src/m{i}.rs"), String::new());
+        }
+        let error = Project::prepare("#[contract]\npub struct A;", Some(files)).unwrap_err();
+        assert!(error.contains("at most 100 files"), "{error}");
+
+        let mut files = project_files("[package]\nname = \"project\"\n");
+        files.insert("src/big.rs".to_string(), "x".repeat(MAX_PROJECT_BYTES));
+        let error = Project::prepare("#[contract]\npub struct A;", Some(files)).unwrap_err();
+        assert!(error.contains("at most 2 MB"), "{error}");
+    }
+
+    #[test]
+    fn the_templates_pass_the_dependency_check() {
+        for cargo in [
+            include_str!("../frontend/templates/Cargo.toml"),
+            include_str!("../frontend/templates/sdk30/Cargo.toml"),
+        ] {
+            Project::prepare("#[contract]\npub struct A;", Some(project_files(cargo))).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_crates_io_dependencies_are_accepted() {
+        let rejected = [
+            ("[dependencies]\nx = { git = \"https://example.com/x\" }", "`git`"),
+            ("[dependencies]\nx = { path = \"../x\" }", "`path`"),
+            ("[dependencies]\nx = { version = \"1\", registry = \"other\" }", "`registry`"),
+            ("[dependencies]\nx = { version = \"1\", registry-index = \"sparse+https://example.com/index/\" }", "`registry-index`"),
+            ("[dev-dependencies]\nx = { git = \"https://example.com/x\" }", "dev-dependencies"),
+            ("[build-dependencies]\nx = { path = \"x\" }", "build-dependencies"),
+            ("[target.'cfg(unix)'.dependencies]\nx = { git = \"https://example.com/x\" }", "target.cfg(unix).dependencies"),
+            ("[workspace.dependencies]\nx = { git = \"https://example.com/x\" }", "workspace.dependencies"),
+            ("[patch.crates-io]\nx = { version = \"1\" }", "[patch]"),
+            ("[replace]\n\"x:1.0.0\" = { version = \"1\" }", "[replace]"),
+            ("[dependencies", "not valid TOML"),
+        ];
+        for (extra, expected) in rejected {
+            let cargo = format!("[package]\nname = \"project\"\n\n{extra}\n");
+            let error = Project::prepare("#[contract]\npub struct A;", Some(project_files(&cargo)))
+                .expect_err(extra);
+            assert!(error.contains(expected), "{extra}: {error}");
+        }
+
+        // A member manifest is checked the same way.
+        let mut files = project_files("[package]\nname = \"project\"\n");
+        files.insert("member/Cargo.toml".to_string(), "[dependencies]\nx = { git = \"https://example.com/x\" }".to_string());
+        let error = Project::prepare("#[contract]\npub struct A;", Some(files)).unwrap_err();
+        assert!(error.contains("member/Cargo.toml"), "{error}");
+
+        let accepted = "[package]\nname = \"project\"\n\n[dependencies]\na = \"1\"\nb = { version = \"2\", features = [\"x\"] }\n";
+        Project::prepare("#[contract]\npub struct A;", Some(project_files(accepted))).unwrap();
+    }
+
+    #[test]
+    fn the_fetch_clears_exec_bits_whatever_happens() {
+        let trap = FETCH_SCRIPT.find("trap strip_exec EXIT").expect("trap");
+        let fetch = FETCH_SCRIPT.find("fetch --quiet").expect("fetch");
+        assert!(trap < fetch, "the trap is set before the fetch can fail");
+        assert!(FETCH_SCRIPT.contains("strip_exec; mkdir"), "also cleared before the fetch");
+        assert!(PRUNE_SCRIPT.contains("REGISTRY_MAX_MB"));
+        assert!(PRUNE_SCRIPT.contains("/opt/registry-baseline.txt"));
+    }
+
+    #[tokio::test]
+    async fn the_registry_is_not_pruned_while_a_job_uses_it() {
+        let config = SandboxConfig {
+            // Not a real image: a prune that ran would fail, and nothing here may get that far.
+            image: "soropg-test-no-such-image".into(),
+            registry_volume: "soropg-test-no-such-volume".into(),
+            registry_max_mb: 1,
+            registry_prune_every: Duration::ZERO,
+        };
+        let job = REGISTRY_IN_USE.read().await;
+        let started = std::time::Instant::now();
+        prune_registry_if_idle(&config).await;
+        assert!(started.elapsed() < Duration::from_secs(20), "the prune must not wait for the job");
+        assert!(LAST_PRUNE_CHECK.lock().unwrap().is_none(), "the next start tries again");
+        drop(job);
+    }
+
+    /// Runs the prune script on a made-up registry: the baseline crate `base-1` (oldest,
+    /// 1000 KB) and the crates `a-1` (800 KB), `b-1` (800 KB) and `c-1` (100 KB, newest).
+    /// Returns what it printed and the crates left.
+    #[cfg(unix)]
+    fn prune_fake_registry(max_mb: u64) -> (String, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("soropg-prune-{}", uuid::Uuid::new_v4().simple()));
+        let setup = r#"set -eu
+for c in base-1:1000:2001-01-01 a-1:800:2002-01-01 b-1:800:2003-01-01 c-1:100:2004-01-01; do
+  name=${c%%:*}; rest=${c#*:}; kb=${rest%%:*}; when=${rest#*:}
+  mkdir -p "$1/registry/src/idx/$name" "$1/registry/cache/idx"
+  head -c $((kb * 1024)) /dev/zero > "$1/registry/src/idx/$name/blob"
+  printf x > "$1/registry/cache/idx/$name.crate"
+  touch -d "$when" "$1/registry/src/idx/$name"
+done
+echo base-1 > "$1/baseline.txt""#;
+        let made = std::process::Command::new("bash")
+            .args(["-c", setup, "setup"])
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let run = std::process::Command::new("bash")
+            .args(["-c", PRUNE_SCRIPT])
+            .env("REGISTRY_DIR", &dir)
+            .env("REGISTRY_BASELINE", dir.join("baseline.txt"))
+            .env("REGISTRY_MAX_MB", max_mb.to_string())
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let mut left: Vec<String> = std::fs::read_dir(dir.join("registry/src/idx"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        for name in &left {
+            assert!(dir.join(format!("registry/cache/idx/{name}.crate")).exists(), "{name}'s download stays");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        (String::from_utf8_lossy(&run.stdout).to_string(), left)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn under_the_cap_nothing_is_pruned() {
+        let (said, left) = prune_fake_registry(10);
+        assert_eq!(said, "");
+        assert_eq!(left, vec!["a-1", "b-1", "base-1", "c-1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn over_the_cap_the_oldest_go_until_80_percent() {
+        // About 2.7 MB against a 2 MB cap: a-1 and b-1 go (down to about 1.1 MB, below the
+        // 1.6 MB mark); the baseline crate and the newest crate stay.
+        let (said, left) = prune_fake_registry(2);
+        assert!(said.contains("Pruning"), "{said}");
+        assert_eq!(left, vec!["base-1", "c-1"]);
+    }
+
+    #[test]
+    fn path_segments_must_be_plain_names() {
+        for bad in [
+            "src/lib.rs/.",
+            "rust-toolchain.toml/.",
+            "Cargo.toml/.",
+            "src//lib.rs",
+            "./src/lib.rs",
+            "src/./lib.rs",
+            "src/lib.rs/",
+            "/src/lib.rs",
+            "src/../lib.rs",
+            "src\\lib.rs",
+            ".",
+        ] {
+            assert!(!is_safe_relative_path(bad), "{bad} must be rejected");
+            let mut files = project_files("[package]\nname = \"project\"\n");
+            files.insert(bad.to_string(), "x".to_string());
+            assert!(
+                Project::prepare("#[contract]\npub struct A;", Some(files)).is_err(),
+                "{bad} must be rejected by prepare"
+            );
+        }
+        for good in ["src/lib.rs", "Cargo.toml", "member/Cargo.toml", "src/a_b-c.rs"] {
+            assert!(is_safe_relative_path(good), "{good} is fine");
+        }
+    }
+
+    #[test]
+    fn prune_limits_have_no_network() {
+        assert!(isolation_args("x", &PRUNE_LIMITS, SANDBOX_TOOLCHAIN).join(" ").contains("--network none"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_job_still_returns_its_log_when_it_was_not_streamed() {
+        let error = run_process(
+            "sh",
+            vec!["-c".into(), "echo compiling-something >&2; sleep 30".into()],
+            Vec::new(),
+            "soropg-test-not-a-container",
+            Duration::from_secs(2),
+            None,
+            OutputLimits::default(),
+        )
+        .await
+        .err()
+        .expect("timeout is an error");
+        assert!(error.contains("longer than 2 seconds"), "{error}");
+        assert!(error.contains("compiling-something"), "{error}");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let error = run_process(
+            "sh",
+            vec!["-c".into(), "echo compiling-something >&2; sleep 30".into()],
+            Vec::new(),
+            "soropg-test-not-a-container",
+            Duration::from_secs(2),
+            Some(tx),
+            OutputLimits::default(),
+        )
+        .await
+        .err()
+        .expect("timeout is an error");
+        assert!(!error.contains("compiling-something"), "streamed logs are not repeated: {error}");
+    }
+
+    #[test]
+    fn project_rejects_unsafe_paths_and_normalises_legacy_names() {
+        let mut files = HashMap::new();
+        files.insert("Cargo.toml".to_string(), "[package]\nname = \"project\"\n".to_string());
+        files.insert("lib.rs".to_string(), "#[contract]\npub struct MyToken;".to_string());
+        let project = Project::prepare("#[contract]\npub struct MyToken;", Some(files.clone())).unwrap();
+        assert_eq!(project.wasm_name(), "my_token");
+        assert!(project.files.iter().any(|(p, _)| p == "src/lib.rs"));
+        assert!(project.files.iter().any(|(p, c)| p == "Cargo.toml" && c.contains("name = \"my_token\"")));
+
+        files.insert("../escape.rs".to_string(), "x".to_string());
+        assert!(Project::prepare("#[contract]\npub struct MyToken;", Some(files)).is_err());
+    }
+
+    #[test]
+    fn project_tar_contains_exactly_the_files() {
+        let project = Project::unchecked(
+            vec![
+                ("Cargo.toml".into(), "a".into()),
+                ("src/lib.rs".into(), "bb".into()),
+            ],
+            "Thing",
+        );
+        let tar = project.tar().unwrap();
+        let mut archive = tar::Archive::new(&tar[..]);
+        let names: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["Cargo.toml", "src/lib.rs"]);
+    }
+
+    #[test]
+    fn wasm_is_read_only_from_between_the_markers() {
+        use base64::Engine;
+        let bytes = vec![0u8, 97, 115, 109, 1, 0, 0, 0];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let stdout = format!("{WASM_BASE64_START}\n{encoded}\n{WASM_BASE64_END}\n");
+        assert_eq!(extract_wasm(stdout.as_bytes()), Some(bytes));
+        assert_eq!(extract_wasm(b"no markers"), None);
+    }
+
+    #[test]
+    fn build_script_keeps_stdout_for_the_wasm_only() {
+        let script = job_script(Job::Build, "my_token");
+        assert!(script.contains("{ stellar contract build; } 1>&2"));
+        assert!(script.contains("/target/wasm32v1-none/release/my_token.wasm"));
+        let test = job_script(Job::Test, "x");
+        assert!(test.ends_with("{ cargo test; } 1>&2"));
     }
 }

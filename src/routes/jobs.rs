@@ -3,13 +3,82 @@
 
 use std::time::Duration;
 
-use actix_web::HttpRequest;
+use actix_web::{HttpRequest, HttpResponse};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use tokio::{sync::mpsc, time};
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::queue::{BuildQueue, Permit};
+use crate::{
+    docker::{run_contract_job, Job, JobOutput, Project},
+    models::{extract_main_source, CompileRequest},
+    queue::{BuildQueue, Permit, BUILD_QUEUE},
+};
 
 const HEARTBEAT: Duration = Duration::from_secs(25);
+
+/// Turns a compile/test/Scout request into a validated project, or the error response to send.
+pub fn project_from_request(req: &CompileRequest) -> Result<Project, HttpResponse> {
+    let code = match &req.code {
+        Some(code) => code.clone(),
+        None => match &req.files {
+            Some(files) => extract_main_source(files).ok_or_else(|| {
+                HttpResponse::BadRequest().body("No code provided and no src/lib.rs or lib.rs file found")
+            })?,
+            None => return Err(HttpResponse::BadRequest().body("No code or files provided")),
+        },
+    };
+    Project::prepare(&code, req.files.clone()).map_err(|e| HttpResponse::BadRequest().body(e))
+}
+
+/// Runs a contract job for `client` and streams it to the browser as plain text: first the
+/// place in the build queue, then the job's own output, then whatever `finish` adds once the
+/// job is done. If the browser goes away, the job leaves the queue or its sandbox is stopped.
+///
+/// `error_prefix` starts a refusal message the way it starts a failed job's output ("Test
+/// Errors:" and so on), so the page shows a refused job as failed.
+pub fn stream_contract_job<F>(
+    client: String,
+    job: Job,
+    project: Project,
+    error_prefix: &'static str,
+    finish: F,
+) -> HttpResponse
+where
+    F: FnOnce(&mpsc::UnboundedSender<Bytes>, Result<JobOutput, String>) + Send + 'static,
+{
+    let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
+
+    tokio::spawn(async move {
+        let Some(_permit) = wait_for_slot_streaming(&BUILD_QUEUE, &client, &tx, error_prefix).await else {
+            return;
+        };
+        let mut heartbeat = time::interval(HEARTBEAT);
+        heartbeat.tick().await;
+        let run = run_contract_job(job, &project, Some(tx.clone()));
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                // The browser went away: dropping `run` stops the sandbox.
+                _ = tx.closed() => return,
+                _ = heartbeat.tick() => {
+                    if tx.send(Bytes::from_static(b" ")).is_err() {
+                        return;
+                    }
+                }
+                result = &mut run => {
+                    finish(&tx, result);
+                    return;
+                }
+            }
+        }
+    });
+
+    let stream = UnboundedReceiverStream::new(rx).map(Ok::<Bytes, actix_web::Error>);
+    HttpResponse::Ok()
+        .content_type("text/plain; charset=utf-8")
+        .streaming(stream)
+}
 
 /// Identifies who a job belongs to, for the per-client queue limits: the connection address
 /// (see `client_address`). Sign-in will replace this with the user.

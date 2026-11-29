@@ -1,79 +1,102 @@
-# Use official Rust image and install nightly
+# Sandbox image for contract jobs (build, test, Scout, contract interface).
+#
+# Jobs run as the unprivileged user 10001 on a read-only root filesystem (see src/docker.rs).
+# Everything a job needs is baked in here:
+#   /usr/local/bin          stellar, cargo-scout-audit (read-only at run time)
+#   /cargo-registry         crate registry cache, pre-filled with the template dependencies;
+#                           seeds the shared registry volume, read-only while project code runs
+#   /target                 build output with the template dependencies pre-built; seeds each
+#                           client's own target volume
+#   /opt/scout-prebuilt     Scout driver binaries
+#   /opt/dylint-drivers     dylint driver, so Scout needs no network at run time
 FROM rustlang/rust:nightly
 
-# Set build cache location
-ENV CARGO_HOME=/mnt/cargo
-ENV CARGO_TARGET_DIR=/mnt/cargo/target
-ENV PATH=/mnt/cargo/bin:/usr/local/cargo/bin:${PATH}
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends clang lld build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev git \
+    && rm -rf /var/lib/apt/lists/*
 
-# Create workspace
-WORKDIR /workspace
+# Toolchains: one dated nightly that every job uses (the server pins RUSTUP_TOOLCHAIN to
+# exactly this name, see SANDBOX_TOOLCHAIN in src/docker.rs), stable for building stellar-cli.
+# The undated "nightly" of the base image is removed so nothing can fall back to it.
+ARG RUST_NIGHTLY=nightly-2026-11-25
+RUN rustup toolchain install ${RUST_NIGHTLY} --profile minimal \
+        --component rustc-dev,llvm-tools-preview \
+        --target wasm32v1-none,wasm32-unknown-unknown \
+    && rustup toolchain install stable --profile minimal \
+    && rustup default ${RUST_NIGHTLY} \
+    && rustup toolchain uninstall nightly
+ENV RUSTUP_TOOLCHAIN=${RUST_NIGHTLY}
 
-# rustup must be reachable from CARGO_HOME/bin when CARGO_HOME is overridden.
-RUN mkdir -p /mnt/cargo/bin && ln -sf /usr/local/cargo/bin/rustup /mnt/cargo/bin/rustup
-
-# LLVM tooling
-RUN apt-get update && apt-get install -y clang lld
-
-# Ensure nightly is set as default, stable for stellar-cli
-RUN rustup toolchain install stable
-RUN rustup default nightly
-RUN rustup override set nightly
-
-# Install wasm targets
-RUN rustup target add wasm32v1-none
-RUN rustup target add wasm32-unknown-unknown
-
-# Libdbus fix / needed if not using wasm32v1-none?
-RUN apt-get update
-RUN apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev git
-
-# Needed for rustc_private / rustc_driver (scout-audit)
-RUN rustup component add rustc-dev llvm-tools-preview
-
-# Install stellar cli (pinned; bump together with the contract templates)
+# Tools go to /usr/local/bin. They are built with the image's own CARGO_HOME
+# (/usr/local/cargo, where rustup lives; Scout's build script needs it), not /cargo-registry,
+# so the registry cache below only holds what contracts use.
 ARG STELLAR_CLI_VERSION=30.0.1
-RUN cargo +stable install --locked stellar-cli --version ${STELLAR_CLI_VERSION}
-RUN install -m 0755 /mnt/cargo/bin/stellar /usr/local/bin/stellar
+RUN cargo +stable install --locked --root /usr/local stellar-cli --version ${STELLAR_CLI_VERSION} \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 
-# Install scout in the image.
-RUN CARGO_BUILD_JOBS=2 cargo install --locked --debug cargo-scout-audit --version 0.3.16
-RUN install -m 0755 /mnt/cargo/bin/cargo-scout-audit /usr/local/bin/cargo-scout-audit
-RUN git clone --depth 1 --branch release/0.3.16 https://github.com/CoinFabrik/scout-audit.git /scout-audit
-RUN test -d /scout-audit/nightly/2025-08-07/detectors/soroban
+ARG SCOUT_VERSION=0.3.16
+ARG SCOUT_NIGHTLY=2025-08-07
+RUN CARGO_BUILD_JOBS=2 cargo install --locked --debug --root /usr/local cargo-scout-audit --version ${SCOUT_VERSION} \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
+RUN git clone --depth 1 --branch release/${SCOUT_VERSION} https://github.com/CoinFabrik/scout-audit.git /scout-audit \
+    && test -d /scout-audit/nightly/${SCOUT_NIGHTLY}/detectors/soroban
 RUN set -eux; \
     cd /scout-audit/apps/cargo-scout-audit/crates/scout-driver; \
-    CARGO_BUILD_JOBS=2 cargo +nightly-2025-08-07 build --bin scout-driver --bin detector-helper; \
+    CARGO_TARGET_DIR=/tmp/scout-build CARGO_BUILD_JOBS=2 \
+        cargo +nightly-${SCOUT_NIGHTLY} build --bin scout-driver --bin detector-helper; \
     mkdir -p /opt/scout-prebuilt; \
-    cp -f /mnt/cargo/target/debug/scout-driver /opt/scout-prebuilt/scout-driver; \
-    cp -f /mnt/cargo/target/debug/detector-helper /opt/scout-prebuilt/detector-helper; \
-    mkdir -p /mnt/cargo/target/release; \
-    cp -f /mnt/cargo/target/debug/scout-driver /mnt/cargo/target/release/scout-driver; \
-    cp -f /mnt/cargo/target/debug/detector-helper /mnt/cargo/target/release/detector-helper; \
-    test -x /opt/scout-prebuilt/scout-driver; \
-    test -x /opt/scout-prebuilt/detector-helper; \
-    test -x /mnt/cargo/target/release/scout-driver; \
-    test -x /mnt/cargo/target/release/detector-helper
+    cp -f /tmp/scout-build/debug/scout-driver /tmp/scout-build/debug/detector-helper /opt/scout-prebuilt/; \
+    rm -rf /usr/local/cargo/registry /usr/local/cargo/git /tmp/scout-build
 
-# Copy Cargo.toml and lib.rs templates
-RUN mkdir src
-COPY frontend/templates/Cargo.toml ./Cargo.toml
-COPY frontend/templates/lib.rs ./src/lib.rs
-COPY frontend/templates/test.rs ./src/test.rs
+# The unprivileged user jobs run as.
+RUN groupadd --gid 10001 sandbox \
+    && useradd --uid 10001 --gid 10001 --home-dir /home/sandbox --create-home --shell /bin/bash sandbox
 
-# Prerun cargo commands
-RUN cargo fetch
-RUN cargo test
-# Scout sanity check without detector compilation.
-RUN cargo scout-audit --toolchain
-RUN CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly;
-RUN stellar contract build
+# Pre-fetch and pre-build both contract templates, and run Scout once so its detectors and
+# dylint driver are compiled into the image. This runs exactly the way a job does (the same
+# CARGO_HOME layout, project path and package name), so a job reuses these outputs instead of
+# compiling every dependency again.
+ENV CARGO_HOME=/cargo-registry \
+    CARGO_TARGET_DIR=/target \
+    DYLINT_DRIVER_PATH=/opt/dylint-drivers
+RUN mkdir -p /cargo-registry /target /opt/dylint-drivers /templates/default/src /templates/sdk30/src
+COPY frontend/templates/Cargo.toml /templates/default/Cargo.toml
+COPY frontend/templates/sdk30/Cargo.toml /templates/sdk30/Cargo.toml
+COPY frontend/templates/lib.rs /templates/default/src/lib.rs
+COPY frontend/templates/test.rs /templates/default/src/test.rs
+COPY frontend/templates/lib.rs /templates/sdk30/src/lib.rs
+COPY frontend/templates/test.rs /templates/sdk30/src/test.rs
+# The same CARGO_HOME as the job prologue (JOB_PROLOGUE in src/docker.rs); Scout looks for
+# rustup in $CARGO_HOME/bin. /opt/registry-baseline.txt lists the crates the image comes with,
+# which the fetch step never prunes.
+RUN set -eux; \
+    mkdir -p /cargo-registry/registry /cargo-registry/git /tmp/cargo-home/bin; \
+    ln -s /usr/local/cargo/bin/rustup /tmp/cargo-home/bin/rustup; \
+    ln -s /cargo-registry/registry /tmp/cargo-home/registry; \
+    ln -s /cargo-registry/git /tmp/cargo-home/git; \
+    export CARGO_HOME=/tmp/cargo-home; \
+    mkdir -p /target/release; \
+    cp -f /opt/scout-prebuilt/scout-driver /opt/scout-prebuilt/detector-helper /target/release/; \
+    use_template() { \
+        rm -rf /workspace/project; mkdir -p /workspace; cp -r /templates/$1 /workspace/project; cd /workspace/project; \
+        sed -i 's/^name = "project"$/name = "example_contract"/' Cargo.toml; \
+        grep -qx 'name = "example_contract"' Cargo.toml; \
+    }; \
+    for t in default sdk30; do \
+        use_template $t; cargo fetch; cargo test; stellar contract build; \
+    done; \
+    use_template default; \
+    export RUSTUP_TOOLCHAIN=nightly-${SCOUT_NIGHTLY}; \
+    cargo scout-audit --toolchain; \
+    CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly; \
+    cd /; rm -rf /workspace/project /tmp/cargo-home; \
+    find /cargo-registry/registry/src -mindepth 2 -maxdepth 2 -type d -printf '%f\n' | sort -u > /opt/registry-baseline.txt; \
+    test -s /opt/registry-baseline.txt
+# Everything a job may write to starts out owned by the job user; everything else stays root's.
+RUN chown -R 10001:10001 /cargo-registry /target \
+    && chmod -R a+rX /opt/scout-prebuilt /opt/dylint-drivers /opt/registry-baseline.txt /scout-audit /usr/local/bin
 
-# Warm the cache for the plain soroban-sdk 30 template as well
-RUN mkdir -p /workspace-sdk30/src
-COPY frontend/templates/sdk30/Cargo.toml /workspace-sdk30/Cargo.toml
-COPY frontend/templates/lib.rs /workspace-sdk30/src/lib.rs
-COPY frontend/templates/test.rs /workspace-sdk30/src/test.rs
-RUN cd /workspace-sdk30 && cargo fetch && cargo test && stellar contract build
-
+USER 10001:10001
+WORKDIR /workspace
 CMD ["bash"]

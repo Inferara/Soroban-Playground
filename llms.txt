@@ -116,7 +116,7 @@ Important context:
 - Deploy and Explore share the selected network and wallet state.
 - Supported network choices are TESTNET, FUTURENET, PUBLIC, and LOCAL.
 - Local/custom network settings include RPC URL, Horizon URL, and network passphrase.
-- The `/friendbot` endpoint is a localhost-only proxy for local friendbot funding.
+- The `/friendbot` endpoint funds accounts through the friendbot configured on the server (`FRIENDBOT_URL`); it is off when that is not set.
 
 When assisting users:
 - Use MCP when the user wants an AI agent to inspect or edit the active browser workspace.

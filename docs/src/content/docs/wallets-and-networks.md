@@ -36,7 +36,7 @@ The wallet menu includes funding support:
 
 - Testnet uses Stellar testnet friendbot.
 - Futurenet uses futurenet friendbot.
-- Local uses the configured local friendbot endpoint through SoroPG's `/friendbot` proxy.
+- Local uses the friendbot of the local network configured in Settings (derived from its Horizon or RPC URL).
 - Mainnet does not have friendbot funding.
 
 ## Local network configuration

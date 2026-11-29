@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    docker::run_in_docker_with_files_and_id, models::extract_main_source, queue::BUILD_QUEUE,
+    docker::{run_contract_job, Job, JobOutput, Project},
+    models::extract_main_source,
+    queue::BUILD_QUEUE,
 };
 
 const SESSION_TTL: Duration = Duration::from_secs(90);
@@ -596,10 +598,10 @@ pub(crate) async fn run_project_command_for_user(
     if command_name == "deploy" {
         return Err("Deploy is not supported by the MCP API in v1".to_string());
     }
-    let docker_command = match command_name.as_str() {
-        "build" => "stellar contract build",
-        "test" => "cargo test",
-        "audit" => "CARGO_BUILD_JOBS=1 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly",
+    let job = match command_name.as_str() {
+        "build" => Job::Build,
+        "test" => Job::Test,
+        "audit" => Job::Scout,
         _ => return Err("Unsupported command. Allowed commands: build, test, audit, deploy".to_string()),
     };
 
@@ -632,25 +634,9 @@ pub(crate) async fn run_project_command_for_user(
         .await
         .ok_or_else(|| "Server shutting down".to_string())?;
 
-    let build_id = if command_name == "build" || command_name == "audit" {
-        let mut hash = Sha256::new();
-        let mut entries: Vec<_> = files.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        for (path, content) in entries {
-            hash.update(path.as_bytes());
-            hash.update(content.as_bytes());
-        }
-        Some(hex::encode(hash.finalize()))
-    } else {
-        None
-    };
-
-    match run_in_docker_with_files_and_id(code, Some(files), docker_command, build_id).await {
-        Ok((output, _tmp, output_filename)) => {
-            let mut output = String::from_utf8_lossy(&output).to_string();
-            if command_name == "build" {
-                output.push_str(&format!("\nBuild artifact: {}\n", output_filename));
-            }
+    match run_mcp_job(job, &code, files).await {
+        Ok(output) => {
+            let output = describe_job_output(&output);
             Ok(CommandResponse {
                 ok: true,
                 command: command_name,
@@ -1145,10 +1131,10 @@ pub async fn run_command(
         );
     }
 
-    let docker_command = match command_name.as_str() {
-        "build" => "stellar contract build",
-        "test" => "cargo test",
-        "audit" => "CARGO_BUILD_JOBS=1 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly",
+    let job = match command_name.as_str() {
+        "build" => Job::Build,
+        "test" => Job::Test,
+        "audit" => Job::Scout,
         _ => {
             return error_response(
                 actix_web::http::StatusCode::BAD_REQUEST,
@@ -1189,7 +1175,8 @@ pub async fn run_command(
     };
 
     // Jobs count against the connection address, like jobs started from the page.
-    let mut ticket = match BUILD_QUEUE.enqueue(&crate::client_address::client_key(&req)) {
+    let client = crate::client_address::client_key(&req);
+    let mut ticket = match BUILD_QUEUE.enqueue(&client) {
         Ok(ticket) => ticket,
         Err(error) => {
             return error_response(
@@ -1205,25 +1192,9 @@ pub async fn run_command(
         );
     };
 
-    let build_id = if command_name == "build" || command_name == "audit" {
-        let mut hash = Sha256::new();
-        let mut entries: Vec<_> = files.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        for (path, content) in entries {
-            hash.update(path.as_bytes());
-            hash.update(content.as_bytes());
-        }
-        Some(hex::encode(hash.finalize()))
-    } else {
-        None
-    };
-
-    match run_in_docker_with_files_and_id(code, Some(files), docker_command, build_id).await {
-        Ok((output, _tmp, output_filename)) => {
-            let mut output = String::from_utf8_lossy(&output).to_string();
-            if command_name == "build" {
-                output.push_str(&format!("\nBuild artifact: {}\n", output_filename));
-            }
+    match run_mcp_job(job, &code, files).await {
+        Ok(output) => {
+            let output = describe_job_output(&output);
             HttpResponse::Ok().json(CommandResponse {
                 ok: true,
                 command: command_name,
@@ -1238,6 +1209,23 @@ pub async fn run_command(
             revision,
         }),
     }
+}
+
+async fn run_mcp_job(
+    job: Job,
+    code: &str,
+    files: HashMap<String, String>,
+) -> Result<JobOutput, String> {
+    let project = Project::prepare(code, Some(files))?;
+    run_contract_job(job, &project, None).await
+}
+
+fn describe_job_output(output: &JobOutput) -> String {
+    let mut text = String::from_utf8_lossy(&output.output).to_string();
+    if let Some(wasm) = &output.wasm {
+        text.push_str(&format!("\nBuild artifact: {} bytes of WASM\n", wasm.len()));
+    }
+    text
 }
 
 fn normalize_mcp_path(path: &str) -> Result<String, String> {

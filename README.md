@@ -70,7 +70,6 @@ cd Soroban-Playground
 sudo usermod -aG docker $USER
 sudo systemctl start docker
 exit
-docker volume create cargo-cache
 docker build --pull --no-cache -f Dockerfile.sandbox -t wasm_sandbox .
 
 # Build the docs and app, then run the binary
@@ -87,7 +86,11 @@ npm --prefix docs run build; cargo build --release; ./target/release/Soroban-Pla
 ## Production
 Additional steps to run it up on a remote server
 
-Currently setup to handle 4 concurrent sandboxed builds, using 1 cpu and 1G ram each. This is configurable and may require optimisation. App doesn't require session info so would be well suited to auto-scaling via additional instances behind a load balancer (in theory).
+Sandboxed jobs (compile, test, Scout, contract interface) go through a build queue: up to `BUILD_MAX_RUNNING` run at once (default 2), each limited to 2 CPUs and 2 GB, and up to `BUILD_MAX_WAITING` wait (default 20). Size `BUILD_MAX_RUNNING` to the CPUs you want the sandboxes to use. Jobs are stopped after `BUILD_TIMEOUT_SECS` (default 180) or `SCOUT_TIMEOUT_SECS` (default 300).
+
+The sandboxes share one Docker volume, `soropg-registry` (the crate cache), created on first use and filled from the image. When it has grown past `SANDBOX_REGISTRY_MAX_MB` (default 5120), the oldest crates the image did not come with are removed, at a moment when no job is running (checked at most every `SANDBOX_REGISTRY_PRUNE_SECS`, default 600). Once it is past 150% of the cap, new jobs wait until the running ones finish and the cache is pruned. Every job also gets a `target` volume of its own, filled from the pre-built output in the image and removed with the job's container. `SANDBOX_IMAGE` and `SANDBOX_REGISTRY_VOLUME` override the image and volume names.
+
+Projects may only use crates.io dependencies (no `git`, `path` or other registries, no `[patch]` or `[replace]`), and may have at most 100 files and 2 MB in total.
 
 ```bash
 # Enable docker after reset
@@ -103,9 +106,8 @@ sudo setcap 'cap_net_bind_service=+ep' target/release/Soroban-Playground
 # Add crontab line, change $USERNAME to your home directory
 crontab -e
 
-@reboot echo "." > /tmp/project.wasm; chmod 664 /tmp/project.wasm
 @reboot cd /home/$USERNAME/Soroban-Playground; /home/$USERNAME/Soroban-Playground/target/release/Soroban-Playground --port 80
-0 1 * * * cd /home/$USERNAME/Soroban-Playground; docker run --rm -v cargo-cache:/cache alpine sh -c "rm -rf /cache/target/debug /cache/target/tmp"
+0 1 * * * docker volume ls -q --filter name=soropg-target- | xargs -r docker volume rm
 ```
 
 Replace $USERNAME in the crontab with the user account that has access
@@ -128,13 +130,11 @@ git pull origin main
 git fetch origin
 git reset --hard origin/main
 
-# Rebuild the sandbox image. Remove the cargo-cache volume first: Docker only fills a
-# volume from the image when the volume is empty, so an old volume would keep the old
-# stellar-cli and Scout on the PATH ahead of the versions pinned in the new image.
+# Rebuild the sandbox image, then remove the sandbox volumes so they are filled again from
+# the new image (Docker only fills a volume from the image when the volume is new).
 docker system prune -a
-docker volume rm cargo-cache
-docker volume create cargo-cache
 docker build --pull --no-cache -f Dockerfile.sandbox -t wasm_sandbox .
+docker volume ls -q --filter name=soropg- | xargs -r docker volume rm
 
 # Build the docs and release binary
 npm --prefix docs run build
@@ -172,16 +172,14 @@ After messing with different docker builds it can use a lot of HD
 
 ```bash
 docker system prune -a
-docker volume rm cargo-cache
-docker volume create cargo-cache
+docker volume ls -q --filter name=soropg- | xargs -r docker volume rm
 docker build --pull --no-cache -f Dockerfile.sandbox -t wasm_sandbox .
 ```
 ## Crontab -e
 
 ```bash
-@reboot echo "." > /tmp/project.wasm; chmod 666 /tmp/project.wasm
 @reboot cd ~/Soroban-Playground; ~/Soroban-Playground/target/release/Soroban-Playground --port 80
-0 1 * * * cd ~/Soroban-Playground; docker run --rm -v cargo-cache:/cache alpine sh -c "rm -rf /cache/target/debug /cache/target/tmp"
+0 1 * * * docker volume ls -q --filter name=soropg-target- | xargs -r docker volume rm
 ```
 
 ## Building pre-release js-stellar-sdk

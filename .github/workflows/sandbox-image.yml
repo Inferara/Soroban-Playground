@@ -7,12 +7,16 @@ on:
     paths:
       - Dockerfile.sandbox
       - frontend/templates/**
+      - src/docker.rs
+      - src/sandbox_tests.rs
       - .github/workflows/sandbox-image.yml
   push:
     branches: [main]
     paths:
       - Dockerfile.sandbox
       - frontend/templates/**
+      - src/docker.rs
+      - src/sandbox_tests.rs
       - .github/workflows/sandbox-image.yml
   workflow_dispatch:
 
@@ -25,7 +29,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build wasm_sandbox
+    name: Build wasm_sandbox and test its isolation
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -43,5 +47,12 @@ jobs:
           file: Dockerfile.sandbox
           tags: wasm_sandbox:ci
           push: false
+          load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Sandbox isolation tests
+        env:
+          SANDBOX_IMAGE: wasm_sandbox:ci
+        run: cargo test -- --ignored --test-threads=1 --nocapture sandbox_

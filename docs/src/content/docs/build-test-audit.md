@@ -43,7 +43,7 @@ Compilation succeeds only when the WASM payload is returned. Tests and Scout aud
 
 ## Caching
 
-The server uses a shared Docker volume named `cargo-cache` to speed up repeated builds. If builds behave unexpectedly after dependency changes, the server operator may need to clear the cache volume.
+The server keeps a shared crate cache and a build-output cache for each user, so repeated builds are faster. If builds behave unexpectedly after dependency changes, the server operator can clear the `soropg-*` Docker volumes.
 
 ## Main source file
 
