@@ -805,20 +805,48 @@ async fn run_process(
     })
 }
 
+/// This start's turn to check the registry cache size, taken from `LAST_PRUNE_CHECK`. Unless
+/// it is kept, it is handed back when dropped, so a job that goes away while waiting for the
+/// registry (or in the middle of a prune) doesn't put off the next check.
+struct PruneCheckClaim {
+    keep: bool,
+}
+
+impl PruneCheckClaim {
+    /// Claims the check if it is due; None if another start checked less than `every` ago.
+    fn take(every: Duration) -> Option<Self> {
+        let mut last = LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < every) {
+            return None;
+        }
+        // Claimed now, so concurrent starts don't all check.
+        *last = Some(std::time::Instant::now());
+        Some(Self { keep: false })
+    }
+
+    /// The check is done: the next one is due after the interval.
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PruneCheckClaim {
+    fn drop(&mut self) {
+        if !self.keep {
+            *LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
 /// Prunes the registry cache if it is due and no job is using the registry. While other jobs
 /// run it does not wait, and the next start tries again, unless the cache is more than
 /// `REGISTRY_FORCE_PRUNE_PERCENT` of its cap: then this job waits for the running jobs to
 /// finish (new jobs wait behind it), prunes, and the queue goes on. A failed prune only leaves
 /// the cache larger.
 async fn prune_registry_if_idle(config: &SandboxConfig) {
-    {
-        let mut last = LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|at| at.elapsed() < config.registry_prune_every) {
-            return;
-        }
-        // Claimed now, so concurrent starts don't all check.
-        *last = Some(std::time::Instant::now());
-    }
+    let Some(mut claim) = PruneCheckClaim::take(config.registry_prune_every) else {
+        return;
+    };
     let _exclusive = match REGISTRY_IN_USE.try_write() {
         Ok(exclusive) => exclusive,
         Err(_) => {
@@ -831,12 +859,12 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
                     REGISTRY_IN_USE.write().await
                 }
                 // Within the cap: nothing to do until the next check.
-                Some(kb) if kb <= cap_kb => return,
-                // Over the cap, or unknown: the next start tries again.
-                _ => {
-                    *LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Some(kb) if kb <= cap_kb => {
+                    claim.keep();
                     return;
                 }
+                // Over the cap, or unknown: the next start tries again (the claim is released).
+                _ => return,
             }
         }
     };
@@ -864,6 +892,7 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
         Ok(run) => tracing::warn!(status = %run.status, stderr = %String::from_utf8_lossy(&run.stderr), "registry prune failed"),
         Err(error) => tracing::warn!(%error, "registry prune failed"),
     }
+    claim.keep();
 }
 
 /// The registry cache's size in KB, read in a container that only looks at it.
@@ -1525,8 +1554,12 @@ mod tests {
         assert!(PRUNE_SCRIPT.contains("/opt/registry-baseline.txt"));
     }
 
+    /// Tests that use the process-wide registry lock and prune claim take turns.
+    static PRUNE_TEST_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn the_registry_is_not_pruned_while_a_job_uses_it() {
+        let _turn = PRUNE_TEST_TURN.lock().await;
         let config = SandboxConfig {
             // Not a real image: a prune that ran would fail, and nothing here may get that far.
             image: "soropg-test-no-such-image".into(),
@@ -1539,6 +1572,31 @@ mod tests {
         prune_registry_if_idle(&config).await;
         assert!(started.elapsed() < Duration::from_secs(20), "the prune must not wait for the job");
         assert!(LAST_PRUNE_CHECK.lock().unwrap().is_none(), "the next start tries again");
+        drop(job);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_goes_away_while_waiting_to_prune_hands_the_check_back() {
+        let _turn = PRUNE_TEST_TURN.lock().await;
+        *LAST_PRUNE_CHECK.lock().unwrap() = None;
+        let job = REGISTRY_IN_USE.read().await;
+
+        // What a start does when the cache is far past its cap: claim the check, then wait
+        // for the running jobs. Here it is given up while it waits.
+        let waiting = async {
+            let claim = PruneCheckClaim::take(Duration::from_secs(600)).expect("the check is due");
+            let _exclusive = REGISTRY_IN_USE.write().await;
+            drop(claim);
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(200), waiting).await.is_err(), "it waited");
+        assert!(LAST_PRUNE_CHECK.lock().unwrap().is_none(), "the next start can check right away");
+
+        // A finished check is kept for the interval.
+        let mut claim = PruneCheckClaim::take(Duration::from_secs(600)).expect("the check is due");
+        claim.keep();
+        drop(claim);
+        assert!(PruneCheckClaim::take(Duration::from_secs(600)).is_none(), "not due again yet");
+        *LAST_PRUNE_CHECK.lock().unwrap() = None;
         drop(job);
     }
 
