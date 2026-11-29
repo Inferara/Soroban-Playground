@@ -10,13 +10,13 @@
 #           --docker-gate. The only part that talks to Docker. It takes typed job requests
 #           (build/test/Scout this project, look up this interface) on a socket of its own and
 #           builds every docker command itself, with its own limits.
-#   puller  Pulls the sandbox image by digest into dind with the registry credential, then
-#           exits. The only part that sees the credential.
+#   puller  Pulls the sandbox image by digest into dind, then exits.
 #   server  The IDE server. Sends its sandbox work to the gate and never talks to Docker. No
 #           credential, read-only root, unprivileged, no capabilities.
 #
 # Image digests come from the publish runs on main (sha-<commit> tags on ghcr.io). The gate is
-# the server binary, so both use the server digest.
+# the server binary, so both use the server digest. The images are public, so nothing here
+# needs a registry credential.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -38,8 +38,6 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      imagePullSecrets:
-        - name: ghcr-pull
       terminationGracePeriodSeconds: 30
       initContainers:
         - name: dind
@@ -159,8 +157,6 @@ spec:
           env:
             - name: DOCKER_HOST
               value: unix:///var/run/docker/docker.sock
-            - name: DOCKER_CONFIG
-              value: /etc/docker-auth
             - name: SANDBOX_IMAGE
               value: ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb
           securityContext:
@@ -185,9 +181,6 @@ spec:
           volumeMounts:
             - name: docker-socket
               mountPath: /var/run/docker
-            - name: registry-auth
-              mountPath: /etc/docker-auth
-              readOnly: true
       containers:
         - name: server
           image: ghcr.io/inferara/soropg-server@sha256:82d9790adfef0efbc97201394524c7c73795ef06cbedd00cb349703f5f48aff9
@@ -266,12 +259,6 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
-        - name: registry-auth
-          secret:
-            secretName: ghcr-pull
-            items:
-              - key: .dockerconfigjson
-                path: config.json
 ---
 apiVersion: v1
 kind: Service

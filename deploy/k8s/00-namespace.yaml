@@ -1,6 +1,4 @@
-# Namespace and its limits. Applied first; the registry pull secret `ghcr-pull`
-# (kubernetes.io/dockerconfigjson, read:packages only) is created in it by hand and is never
-# part of these files.
+# Namespace and its limits. Applied first.
 apiVersion: v1
 kind: Namespace
 metadata:

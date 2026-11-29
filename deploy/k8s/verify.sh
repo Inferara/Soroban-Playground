@@ -67,13 +67,21 @@ else
     fail "no user namespace remap (uid_map: $map)"
 fi
 
-# --- The server container holds no registry credential: nothing mounted from the secret,
-# no docker config in the environment or the usual places.
+# --- The server container holds no registry credential: the pod refers to no secret (pull
+# secrets, also ones its ServiceAccount adds; volumes; env), and there is no docker config in
+# the server's environment or the usual places.
 server_mounts=$(spec '{.spec.containers[?(@.name=="server")].volumeMounts[*].name}')
-case " $server_mounts " in
-    *" registry-auth "*) fail "the server mounts the registry secret" ;;
-    *) pass "the server mounts no registry secret (mounts: $server_mounts)" ;;
-esac
+secret_refs='{.spec.imagePullSecrets[*].name} {.spec.volumes[?(@.secret)].name}'
+secret_refs+=' {.spec.volumes[*].projected.sources[*].secret.name} {.spec.volumes[*].csi.nodePublishSecretRef.name}'
+secret_refs+=' {.spec.initContainers[*].env[*].valueFrom.secretKeyRef.name} {.spec.containers[*].env[*].valueFrom.secretKeyRef.name}'
+secret_refs+=' {.spec.initContainers[*].envFrom[*].secretRef.name} {.spec.containers[*].envFrom[*].secretRef.name}'
+if ! refs=$(spec "$secret_refs"); then
+    fail "couldn't read the pod's secret references"
+elif [ -z "${refs// /}" ]; then
+    pass "the pod refers to no secret"
+else
+    fail "the pod refers to secrets: $refs"
+fi
 found=$(in_server sh -c 'env | grep -E "^DOCKER_(CONFIG|AUTH)" ; for d in /etc/docker-auth /tmp/.docker /root/.docker /home/*/.docker; do [ -e "$d" ] && echo "$d"; done; true' 2>&1)
 if [ -z "$found" ]; then pass "no docker config or credential path in the server container"; else fail "credential traces in the server container: $found"; fi
 
