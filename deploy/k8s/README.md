@@ -25,8 +25,17 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
    first 12 characters of the sandbox digest in `SANDBOX_REGISTRY_VOLUME`, which names its
    registry cache volume. When the gate's limits change, also raise `min_server_commit` in
    `images.sh` to the commit that changed them.
-4. `deploy/k8s/apply.sh` (`--dry-run` first). It refuses a manifest with a placeholder or
-   unpinned image, mismatched sandbox settings, or no `min_server_commit`.
+4. `KUBECONFIG=<the cluster's kubeconfig> DEPLOY_API_SERVER=<its API server URL> deploy/k8s/apply.sh`
+   runs a server-side dry run; add `--apply` (as the only argument) to apply. Both variables
+   are required; there are no defaults.
+   `kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'` prints the URL.
+   It refuses:
+   - a manifest with a placeholder or unpinned image, mismatched sandbox settings, no
+     `min_server_commit`, or a namespace other than `stellar-ide`;
+   - a kubeconfig named for production, or one whose API server isn't `DEPLOY_API_SERVER`;
+   - a cluster without the `stellar-ide` namespace and quota.
+
+   With `--apply` it still runs the dry run first, and applies only if that passes.
 5. `deploy/k8s/verify.sh` (it also checks that the server image was built from a commit on main
    no older than `min_server_commit`; the image records its commit), then `deploy/k8s/load-check.sh client-address` from outside the
    cluster.

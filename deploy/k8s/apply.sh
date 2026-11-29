@@ -1,18 +1,37 @@
 #!/usr/bin/env bash
-# Applies the IDE's network policies and pod, after checking that 10-soropg.yaml is ready to
-# deploy: every image pinned by a real digest, the gate and the puller on the same sandbox
-# image, the registry volume named after it, and a minimum server commit set in images.sh.
-# The namespace (00-namespace.yaml) and the pull secret are set up once, by hand.
+# Applies the IDE's network policies and pod to the cluster it is meant for, after checking
+# that 10-soropg.yaml is ready to deploy: every image pinned by a real digest, the gate and the
+# puller on the same sandbox image, the registry volume named after it, and a minimum server
+# commit set in images.sh. The namespace (00-namespace.yaml) and the pull secret are set up
+# once, by hand.
 #
-#   KUBECONFIG=... deploy/k8s/apply.sh [--dry-run]
+# It only runs against an explicit kubeconfig (KUBECONFIG, one file, never one named for
+# production) whose API server is the one named in DEPLOY_API_SERVER, and only into the
+# stellar-ide namespace set up by 00-namespace.yaml. It always runs a server-side dry run
+# first. Without --apply it stops there; with --apply it applies if the dry run passed.
+#
+#   KUBECONFIG=<dev kubeconfig> DEPLOY_API_SERVER=<its API server URL> deploy/k8s/apply.sh [--dry-run | --apply]
 set -euo pipefail
+
+# No argument or --dry-run: a dry run only. A real apply needs --apply, alone.
+usage="usage: KUBECONFIG=... DEPLOY_API_SERVER=... deploy/k8s/apply.sh [--dry-run | --apply]"
+mode=dry-run
+case "$#:${1-}" in
+    0: | 1:--dry-run) ;;
+    1:--apply) mode=apply ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/images.sh"
+ns=stellar-ide
 manifest=$here/10-soropg.yaml
+policies=$here/20-network-policies.yaml
 bad=0
 refuse() { echo "refused: $*" >&2; bad=1; }
+stop() { echo "refused: $*" >&2; exit 1; }
 
+# --- The manifest is ready to deploy.
 images=$(awk '$1 == "image:" {print $2}' "$manifest")
 sandboxes=$(awk '/name: SANDBOX_IMAGE$/ {getline; print $2}' "$manifest" | sort -u)
 for image in $images $sandboxes; do
@@ -23,11 +42,26 @@ volume=$(awk '/name: SANDBOX_REGISTRY_VOLUME$/ {getline; print $2}' "$manifest")
 digest=${sandboxes##*@sha256:}
 [ "$volume" = "soropg-registry-${digest:0:12}" ] || refuse "SANDBOX_REGISTRY_VOLUME $volume doesn't match the sandbox digest"
 [[ "$min_server_commit" =~ ^[0-9a-f]{40}$ ]] || refuse "min_server_commit in images.sh is not set"
+others=$(awk '$1 == "namespace:" && $2 != "'"$ns"'" {print $2}' "$manifest" "$policies")
+[ -z "$others" ] || refuse "the manifests name other namespaces: $others"
 [ "$bad" -eq 0 ] || exit 1
 
-if [ "${1:-}" = "--dry-run" ]; then
-    kubectl apply --dry-run=server -f "$here/20-network-policies.yaml" -f "$manifest"
-else
-    kubectl apply -f "$here/20-network-policies.yaml" -f "$manifest"
-    echo "applied; now run deploy/k8s/verify.sh"
+# --- The target is the cluster it is meant for.
+[ -n "${KUBECONFIG:-}" ] || stop "set KUBECONFIG to the kubeconfig of the cluster to deploy to (there is no default)"
+case "$KUBECONFIG" in *";"*) stop "KUBECONFIG must name one file" ;; esac
+[ -f "$KUBECONFIG" ] || stop "no kubeconfig at $KUBECONFIG"
+case "$(basename "$KUBECONFIG")" in *prod*) stop "$KUBECONFIG is a production kubeconfig" ;; esac
+[ -n "${DEPLOY_API_SERVER:-}" ] || stop "set DEPLOY_API_SERVER to the API server URL of the cluster to deploy to"
+server=$(kubectl -n "$ns" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+[ "$server" = "$DEPLOY_API_SERVER" ] || stop "KUBECONFIG points at $server, not $DEPLOY_API_SERVER"
+kubectl -n "$ns" get namespace "$ns" -o name >/dev/null || stop "no namespace $ns on $server (apply 00-namespace.yaml first)"
+kubectl -n "$ns" get resourcequota "$ns" -o name >/dev/null || stop "namespace $ns on $server has no quota from 00-namespace.yaml"
+
+# --- A server-side dry run first; apply only if it passes.
+kubectl -n "$ns" apply --dry-run=server -f "$policies" -f "$manifest" || stop "the server-side dry run failed; nothing applied"
+if [ "$mode" != apply ]; then
+    echo "dry run passed against $server; nothing applied"
+    exit 0
 fi
+kubectl -n "$ns" apply -f "$policies" -f "$manifest"
+echo "applied to $server; now run deploy/k8s/verify.sh"
