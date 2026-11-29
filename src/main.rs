@@ -14,6 +14,7 @@
 */
 mod client_address;
 mod docker;
+mod egress_proxy;
 mod gate;
 mod models;
 mod queue;
@@ -59,6 +60,15 @@ async fn main() -> std::io::Result<()> {
             .cloned()
             .unwrap_or_else(|| "/var/run/gate/gate.sock".to_string());
         return gate::run(&socket).await;
+    }
+
+    // The egress proxy: how sandbox containers with network reach their hosts (see egress_proxy.rs).
+    if let Some(i) = args.iter().position(|a| a == "--egress-proxy") {
+        let listen = args
+            .get(i + 1)
+            .cloned()
+            .unwrap_or_else(|| egress_proxy::DEFAULT_LISTEN.to_string());
+        return egress_proxy::run(&listen).await;
     }
 
     // Containers left over from a previous run (crash, restart) would keep using CPU outside

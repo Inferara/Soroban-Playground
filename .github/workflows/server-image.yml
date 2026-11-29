@@ -86,6 +86,24 @@ jobs:
           test "$(docker exec server-smoke cat /usr/local/share/soropg-source-commit)" = "$GITHUB_SHA"
           docker logs server-smoke
           docker rm -f server-smoke
+      - name: The image's egress proxy refuses a bad allow-list and starts with a good one
+        run: |
+          for bad in index.crates.io,ghcr.io api.github.com objects.githubusercontent.com registry-1.docker.io \
+              x.blob.core.windows.net index.crates.io,8.8.8.8 ""; do
+            rc=0
+            timeout 20 docker run --rm --name egress-bad --entrypoint /usr/local/bin/soroban-playground \
+              -e EGRESS_ALLOW_HOSTS="$bad" soropg-server:ci --egress-proxy || rc=$?
+            docker rm -f egress-bad >/dev/null 2>&1 || true
+            if [ "$rc" != 2 ]; then
+              echo "the egress proxy didn't refuse the allow-list \"$bad\" (exit $rc)" >&2
+              exit 1
+            fi
+          done
+          docker run -d --name egress-smoke --entrypoint /usr/local/bin/soroban-playground \
+            -e EGRESS_ALLOW_HOSTS=index.crates.io -e RUST_LOG=info soropg-server:ci --egress-proxy
+          sleep 3
+          docker logs egress-smoke 2>&1 | grep -q "egress proxy listening"
+          docker rm -f egress-smoke
       - name: The image's docker CLI fits the gate's memory budget
         run: |
           docker run --rm --entrypoint sh \

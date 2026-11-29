@@ -163,6 +163,9 @@ pub struct SandboxConfig {
     pub registry_max_mb: u64,
     /// How often at most the registry cache size is checked.
     pub registry_prune_every: Duration,
+    /// The egress proxy (`SANDBOX_EGRESS_PROXY`, a name or an IPv4 address). When set, a
+    /// container with network reaches the hosts its job needs only through it.
+    pub egress_proxy: Option<String>,
 }
 
 impl SandboxConfig {
@@ -183,8 +186,42 @@ impl SandboxConfig {
                 .filter(|mb| *mb > 0)
                 .unwrap_or(DEFAULT_REGISTRY_MAX_MB),
             registry_prune_every: env_secs("SANDBOX_REGISTRY_PRUNE_SECS", DEFAULT_REGISTRY_PRUNE_SECS),
+            egress_proxy: Some(read("SANDBOX_EGRESS_PROXY", "")).filter(|v| !v.is_empty()),
         }
     }
+}
+
+/// The hosts the fetch step downloads from: crates.io's sparse index and its crate files.
+pub const FETCH_HOSTS: &[&str] = &["index.crates.io", "static.crates.io"];
+
+/// `--add-host` arguments that send `hosts` to the egress proxy, when one is configured.
+/// Without one, the container resolves names itself.
+async fn egress_args(config: &SandboxConfig, hosts: &[&str]) -> Result<Vec<String>, String> {
+    let Some(proxy) = config.egress_proxy.as_deref() else {
+        return Ok(Vec::new());
+    };
+    Ok(add_host_args(hosts, resolve_egress_proxy(proxy).await?))
+}
+
+async fn resolve_egress_proxy(proxy: &str) -> Result<std::net::Ipv4Addr, String> {
+    if let Ok(ip) = proxy.parse::<std::net::Ipv4Addr>() {
+        return Ok(ip);
+    }
+    let found = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((proxy, 0)))
+        .await
+        .map_err(|_| "the egress proxy's address didn't resolve in time".to_string())?
+        .map_err(|e| format!("the egress proxy's address didn't resolve: {e}"))?;
+    found
+        .filter_map(|a| match a.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .next()
+        .ok_or_else(|| "the egress proxy has no IPv4 address".to_string())
+}
+
+fn add_host_args(hosts: &[&str], ip: std::net::Ipv4Addr) -> Vec<String> {
+    hosts.iter().flat_map(|host| ["--add-host".to_string(), format!("{host}:{ip}")]).collect()
 }
 
 fn env_secs(name: &str, default: u64) -> Duration {
@@ -1077,6 +1114,7 @@ async fn fetch_dependencies(
 ) -> Result<(), String> {
     let name = container_name();
     let mut args = isolation_args(&name, &FETCH_LIMITS, SANDBOX_TOOLCHAIN);
+    args.extend(egress_args(config, FETCH_HOSTS).await?);
     args.extend(
         [
             "--volume".to_string(),
@@ -1234,6 +1272,15 @@ impl InterfaceNetwork {
         }
     }
 
+    /// The RPC host a lookup on this network connects to (for testnet, the CLI's default).
+    fn rpc_host(self) -> &'static str {
+        match self {
+            Self::Testnet => "soroban-testnet.stellar.org",
+            Self::Futurenet => "rpc-futurenet.stellar.org",
+            Self::Mainnet => "mainnet.sorobanrpc.com",
+        }
+    }
+
     fn cli_args(self) -> &'static str {
         match self {
             Self::Testnet => "testnet",
@@ -1269,6 +1316,7 @@ pub async fn run_contract_interface_locally(network: InterfaceNetwork, contract_
     let config = SandboxConfig::from_env();
     let name = container_name();
     let mut args = isolation_args(&name, &INTERFACE_LIMITS, SANDBOX_TOOLCHAIN);
+    args.extend(egress_args(&config, &[network.rpc_host()]).await?);
     args.extend(
         [
             "--env".to_string(),
@@ -1677,6 +1725,38 @@ mod tests {
         assert_eq!(result.stderr, b"err");
     }
 
+    #[tokio::test]
+    async fn containers_with_network_reach_only_their_hosts_through_the_egress_proxy() {
+        let mut config = SandboxConfig {
+            image: "img".into(),
+            registry_volume: "reg".into(),
+            registry_max_mb: 1,
+            registry_prune_every: Duration::ZERO,
+            egress_proxy: None,
+        };
+        assert!(egress_args(&config, FETCH_HOSTS).await.unwrap().is_empty());
+        config.egress_proxy = Some("10.43.7.8".into());
+        assert_eq!(
+            egress_args(&config, FETCH_HOSTS).await.unwrap().join(" "),
+            "--add-host index.crates.io:10.43.7.8 --add-host static.crates.io:10.43.7.8"
+        );
+        assert_eq!(
+            egress_args(&config, &[InterfaceNetwork::Testnet.rpc_host()]).await.unwrap().join(" "),
+            "--add-host soroban-testnet.stellar.org:10.43.7.8"
+        );
+        config.egress_proxy = Some("no-such-egress-proxy.invalid".into());
+        assert!(egress_args(&config, FETCH_HOSTS).await.is_err(), "a proxy that doesn't resolve fails the job");
+    }
+
+    #[test]
+    fn interface_lookups_connect_to_their_networks_rpc_host() {
+        for network in [InterfaceNetwork::Futurenet, InterfaceNetwork::Mainnet] {
+            assert!(network.cli_args().contains(&format!("https://{}", network.rpc_host())), "{network:?}");
+        }
+        // Testnet uses the CLI's default RPC URL, https://soroban-testnet.stellar.org/.
+        assert_eq!(InterfaceNetwork::Testnet.cli_args(), "testnet");
+    }
+
     #[test]
     fn every_job_gets_a_fresh_target_volume() {
         let config = SandboxConfig {
@@ -1684,6 +1764,7 @@ mod tests {
             registry_volume: "reg".into(),
             registry_max_mb: 1,
             registry_prune_every: Duration::ZERO,
+            egress_proxy: None,
         };
         let args = job_volume_args(&config).join(" ");
         assert_eq!(
@@ -1824,6 +1905,7 @@ mod tests {
             registry_volume: "soropg-test-no-such-volume".into(),
             registry_max_mb: 1,
             registry_prune_every: Duration::ZERO,
+            egress_proxy: None,
         };
         let job = REGISTRY_IN_USE.read().await;
         let started = std::time::Instant::now();

@@ -25,6 +25,7 @@ fn config() -> SandboxConfig {
         registry_volume: format!("soropg-it-registry-{}", &run[..8]),
         registry_max_mb: 5120,
         registry_prune_every: Duration::ZERO,
+        egress_proxy: None,
     }
 }
 
