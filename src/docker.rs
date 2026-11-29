@@ -68,10 +68,12 @@ const MAX_PROJECT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_REGISTRY_MAX_MB: u64 = 5120;
 const DEFAULT_REGISTRY_PRUNE_SECS: u64 = 600;
 const PRUNE_TIMEOUT_SECS: u64 = 120;
+/// Past this share of its cap, the registry cache is pruned even if jobs must wait for it.
+const REGISTRY_FORCE_PRUNE_PERCENT: u64 = 150;
 
 /// Jobs hold this shared from their fetch to the end of the job; pruning the registry cache
-/// needs it exclusively. Pruning never waits for it: it is skipped while any job runs and
-/// done by the next job that starts with nothing else running.
+/// needs it exclusively. While jobs run, pruning is left to the next job that starts with
+/// nothing else running, unless the cache is far past its cap (see `prune_registry_if_idle`).
 static REGISTRY_IN_USE: once_cell::sync::Lazy<tokio::sync::RwLock<()>> =
     once_cell::sync::Lazy::new(|| tokio::sync::RwLock::new(()));
 static LAST_PRUNE_CHECK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -803,8 +805,11 @@ async fn run_process(
     })
 }
 
-/// Prunes the registry cache if it is due and no job is using the registry. Never waits: when
-/// another job runs, the next idle start does it. A failed prune only leaves the cache larger.
+/// Prunes the registry cache if it is due and no job is using the registry. While other jobs
+/// run it does not wait, and the next start tries again, unless the cache is more than
+/// `REGISTRY_FORCE_PRUNE_PERCENT` of its cap: then this job waits for the running jobs to
+/// finish (new jobs wait behind it), prunes, and the queue goes on. A failed prune only leaves
+/// the cache larger.
 async fn prune_registry_if_idle(config: &SandboxConfig) {
     {
         let mut last = LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner());
@@ -814,10 +819,26 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
         // Claimed now, so concurrent starts don't all check.
         *last = Some(std::time::Instant::now());
     }
-    let Ok(_exclusive) = REGISTRY_IN_USE.try_write() else {
-        // Busy: let the next start try again.
-        *LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        return;
+    let _exclusive = match REGISTRY_IN_USE.try_write() {
+        Ok(exclusive) => exclusive,
+        Err(_) => {
+            let size_kb = registry_size_kb(config).await;
+            let cap_kb = config.registry_max_mb * 1024;
+            match size_kb {
+                Some(kb) if kb > cap_kb * REGISTRY_FORCE_PRUNE_PERCENT / 100 => {
+                    tracing::info!(size_mb = kb / 1024, "registry cache far past its cap; pruning once running jobs finish");
+                    // Fair lock: jobs that start from now on wait behind this.
+                    REGISTRY_IN_USE.write().await
+                }
+                // Within the cap: nothing to do until the next check.
+                Some(kb) if kb <= cap_kb => return,
+                // Over the cap, or unknown: the next start tries again.
+                _ => {
+                    *LAST_PRUNE_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return;
+                }
+            }
+        }
     };
     let name = container_name();
     let mut args = isolation_args(&name, &PRUNE_LIMITS, SANDBOX_TOOLCHAIN);
@@ -843,6 +864,30 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
         Ok(run) => tracing::warn!(status = %run.status, stderr = %String::from_utf8_lossy(&run.stderr), "registry prune failed"),
         Err(error) => tracing::warn!(%error, "registry prune failed"),
     }
+}
+
+/// The registry cache's size in KB, read in a container that only looks at it.
+async fn registry_size_kb(config: &SandboxConfig) -> Option<u64> {
+    let name = container_name();
+    let mut args = isolation_args(&name, &PRUNE_LIMITS, SANDBOX_TOOLCHAIN);
+    args.extend(
+        [
+            // Only ever the image that is already there.
+            "--pull".to_string(),
+            "never".to_string(),
+            "--volume".to_string(),
+            format!("{}:/cargo-registry:ro", config.registry_volume),
+            config.image.clone(),
+        ]
+        .into_iter(),
+    );
+    let timeout = Duration::from_secs(PRUNE_TIMEOUT_SECS);
+    args.extend(self_limited("du -sk /cargo-registry 2>/dev/null | cut -f1".to_string(), timeout));
+    let run = run_container(args, Vec::new(), &name, timeout, None).await.ok()?;
+    if !run.success {
+        return None;
+    }
+    String::from_utf8_lossy(&run.stdout).trim().parse().ok()
 }
 
 /// Downloads the project's dependencies into the shared registry cache. Runs with network but
@@ -1074,6 +1119,14 @@ fn check_dependency_sources(path: &str, manifest: &str) -> Result<(), String> {
 
 fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty() {
+        return false;
+    }
+    // Every segment must be a plain name: `Path::components` would quietly drop "." and empty
+    // segments, so check the text itself.
+    if path
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == ".." || segment.contains('\\'))
+    {
         return false;
     }
 
@@ -1484,7 +1537,7 @@ mod tests {
         let job = REGISTRY_IN_USE.read().await;
         let started = std::time::Instant::now();
         prune_registry_if_idle(&config).await;
-        assert!(started.elapsed() < Duration::from_secs(1), "the prune must not wait for the job");
+        assert!(started.elapsed() < Duration::from_secs(20), "the prune must not wait for the job");
         assert!(LAST_PRUNE_CHECK.lock().unwrap().is_none(), "the next start tries again");
         drop(job);
     }
@@ -1546,6 +1599,34 @@ echo base-1 > "$1/baseline.txt""#;
         let (said, left) = prune_fake_registry(2);
         assert!(said.contains("Pruning"), "{said}");
         assert_eq!(left, vec!["base-1", "c-1"]);
+    }
+
+    #[test]
+    fn path_segments_must_be_plain_names() {
+        for bad in [
+            "src/lib.rs/.",
+            "rust-toolchain.toml/.",
+            "Cargo.toml/.",
+            "src//lib.rs",
+            "./src/lib.rs",
+            "src/./lib.rs",
+            "src/lib.rs/",
+            "/src/lib.rs",
+            "src/../lib.rs",
+            "src\\lib.rs",
+            ".",
+        ] {
+            assert!(!is_safe_relative_path(bad), "{bad} must be rejected");
+            let mut files = project_files("[package]\nname = \"project\"\n");
+            files.insert(bad.to_string(), "x".to_string());
+            assert!(
+                Project::prepare("#[contract]\npub struct A;", Some(files)).is_err(),
+                "{bad} must be rejected by prepare"
+            );
+        }
+        for good in ["src/lib.rs", "Cargo.toml", "member/Cargo.toml", "src/a_b-c.rs"] {
+            assert!(is_safe_relative_path(good), "{good} is fine");
+        }
     }
 
     #[test]

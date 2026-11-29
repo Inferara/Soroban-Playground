@@ -388,37 +388,42 @@ async fn sandbox_fetch_leaves_nothing_executable_even_when_it_fails() {
     cleanup(&config).await;
 }
 
-#[tokio::test]
-#[ignore = "needs Docker and the sandbox image"]
-async fn sandbox_registry_cache_is_kept_under_its_cap() {
-    let mut config = config();
-    // A cap the image's crates alone are over: everything else goes.
-    config.registry_max_mb = 1;
-    let plant = "index=$(ls -d /cargo-registry/registry/src/*/ | head -n 1); \
-         mkdir -p \"$index/zz-planted-0.0.1\" && head -c 2000000 /dev/zero > \"$index/zz-planted-0.0.1/blob\" \
-         && touch -d '2000-01-01' \"$index/zz-planted-0.0.1\"";
-    let planted = || {
-        in_registry(
-            &config,
-            "ls -d /cargo-registry/registry/src/*/zz-planted-0.0.1 2>/dev/null || true; \
-             ls -d /cargo-registry/registry/src/*/soroban-sdk-28.* | head -n 1",
-        )
-    };
+const PLANT_CRATE: &str = "index=$(ls -d /cargo-registry/registry/src/*/ | head -n 1); \
+     mkdir -p \"$index/zz-planted-0.0.1\" && head -c 2000000 /dev/zero > \"$index/zz-planted-0.0.1/blob\" \
+     && touch -d '2000-01-01' \"$index/zz-planted-0.0.1\"";
+const LIST_PLANTED: &str = "ls -d /cargo-registry/registry/src/*/zz-planted-0.0.1 2>/dev/null || true; \
+     ls -d /cargo-registry/registry/src/*/soroban-sdk-28.* | head -n 1";
 
-    // While another job runs, a starting job does not prune. The slow job starts with nothing
-    // else running (and may prune then); the crate is planted once it is under way.
+/// Starts a job that runs for about a minute, and waits until it is under way.
+async fn start_slow_job(config: &SandboxConfig) -> tokio::task::JoinHandle<Result<JobOutput, String>> {
     let slow = probing_project(r#"std::thread::sleep(std::time::Duration::from_secs(60));"#);
     let running = tokio::spawn({
         let config = config.clone();
         async move { run_contract_job_with(&config, Job::Build, &slow, None).await }
     });
+    // It starts with nothing else running (and may prune then); everything after this
+    // happens while it runs.
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert!(!running.is_finished(), "the slow job is still running");
-    in_registry(&config, plant).await;
+    running
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_registry_cache_is_kept_under_its_cap() {
+    let mut config = config();
+    let running = start_slow_job(&config).await;
+    in_registry(&config, PLANT_CRATE).await;
+    // A cap the cache is just past: worth pruning, but not worth making anyone wait.
+    let used_kb: u64 = in_registry(&config, "du -sk /cargo-registry | cut -f1").await.parse().unwrap();
+    config.registry_max_mb = (used_kb / 1024).max(2) - 1;
+
+    // While another job runs, a starting job does not prune.
     timed(&config, Job::Build, &template(TEMPLATE_CARGO), "build while another runs")
         .await
         .expect("the template builds");
-    let left = planted().await;
+    assert!(!running.is_finished(), "that build did not wait for the slow job");
+    let left = in_registry(&config, LIST_PLANTED).await;
     assert!(left.contains("zz-planted"), "nothing is pruned while a job runs: {left}");
     running.await.expect("join").expect("the slow job builds");
 
@@ -426,7 +431,28 @@ async fn sandbox_registry_cache_is_kept_under_its_cap() {
     timed(&config, Job::Build, &template(TEMPLATE_CARGO), "build after pruning")
         .await
         .expect("the template still builds after pruning");
-    let left = planted().await;
+    let left = in_registry(&config, LIST_PLANTED).await;
+    assert!(!left.contains("zz-planted"), "the unused crate is pruned: {left}");
+    assert!(left.contains("soroban-sdk-28."), "the image's crates stay: {left}");
+    cleanup(&config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_a_cache_far_past_its_cap_is_pruned_even_when_busy() {
+    let mut config = config();
+    // The image's crates alone are far past this.
+    config.registry_max_mb = 1;
+    let running = start_slow_job(&config).await;
+    in_registry(&config, PLANT_CRATE).await;
+
+    // This job waits for the slow one, prunes, then builds.
+    timed(&config, Job::Build, &template(TEMPLATE_CARGO), "build that waits for a prune")
+        .await
+        .expect("the template builds after the prune");
+    assert!(running.is_finished(), "the job waited for the running one before pruning");
+    running.await.expect("join").expect("the slow job builds");
+    let left = in_registry(&config, LIST_PLANTED).await;
     assert!(!left.contains("zz-planted"), "the unused crate is pruned: {left}");
     assert!(left.contains("soroban-sdk-28."), "the image's crates stay: {left}");
     cleanup(&config).await;
