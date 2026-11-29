@@ -55,7 +55,7 @@ where
         };
         let mut heartbeat = time::interval(HEARTBEAT);
         heartbeat.tick().await;
-        let run = run_contract_job(job, &project, &client, Some(tx.clone()));
+        let run = run_contract_job(job, &project, Some(tx.clone()));
         tokio::pin!(run);
         loop {
             tokio::select! {

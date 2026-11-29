@@ -54,7 +54,9 @@ RUN groupadd --gid 10001 sandbox \
     && useradd --uid 10001 --gid 10001 --home-dir /home/sandbox --create-home --shell /bin/bash sandbox
 
 # Pre-fetch and pre-build both contract templates, and run Scout once so its detectors and
-# dylint driver are compiled into the image.
+# dylint driver are compiled into the image. This runs exactly the way a job does (the same
+# CARGO_HOME layout, project path and package name), so a job reuses these outputs instead of
+# compiling every dependency again.
 ENV CARGO_HOME=/cargo-registry \
     CARGO_TARGET_DIR=/target \
     DYLINT_DRIVER_PATH=/opt/dylint-drivers
@@ -65,23 +67,35 @@ COPY frontend/templates/lib.rs /templates/default/src/lib.rs
 COPY frontend/templates/test.rs /templates/default/src/test.rs
 COPY frontend/templates/lib.rs /templates/sdk30/src/lib.rs
 COPY frontend/templates/test.rs /templates/sdk30/src/test.rs
-# Scout looks for rustup in $CARGO_HOME/bin; that link is removed again at the end.
+# The same CARGO_HOME as the job prologue (JOB_PROLOGUE in src/docker.rs); Scout looks for
+# rustup in $CARGO_HOME/bin. /opt/registry-baseline.txt lists the crates the image comes with,
+# which the fetch step never prunes.
 RUN set -eux; \
-    mkdir -p /cargo-registry/bin; \
-    ln -sf /usr/local/cargo/bin/rustup /cargo-registry/bin/rustup; \
+    mkdir -p /cargo-registry/registry /cargo-registry/git /tmp/cargo-home/bin; \
+    ln -s /usr/local/cargo/bin/rustup /tmp/cargo-home/bin/rustup; \
+    ln -s /cargo-registry/registry /tmp/cargo-home/registry; \
+    ln -s /cargo-registry/git /tmp/cargo-home/git; \
+    export CARGO_HOME=/tmp/cargo-home; \
     mkdir -p /target/release; \
     cp -f /opt/scout-prebuilt/scout-driver /opt/scout-prebuilt/detector-helper /target/release/; \
+    use_template() { \
+        rm -rf /workspace/project; cp -r /templates/$1 /workspace/project; cd /workspace/project; \
+        sed -i 's/^name = "project"$/name = "example_contract"/' Cargo.toml; \
+        grep -qx 'name = "example_contract"' Cargo.toml; \
+    }; \
     for t in default sdk30; do \
-        cd /templates/$t; cargo fetch; cargo test; stellar contract build; \
+        use_template $t; cargo fetch; cargo test; stellar contract build; \
     done; \
-    cd /templates/default; \
+    use_template default; \
     export RUSTUP_TOOLCHAIN=nightly-${SCOUT_NIGHTLY}; \
     cargo scout-audit --toolchain; \
     CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly; \
-    rm -rf /cargo-registry/bin
+    cd /; rm -rf /workspace/project /tmp/cargo-home; \
+    find /cargo-registry/registry/src -mindepth 2 -maxdepth 2 -type d -printf '%f\n' | sort -u > /opt/registry-baseline.txt; \
+    test -s /opt/registry-baseline.txt
 # Everything a job may write to starts out owned by the job user; everything else stays root's.
 RUN chown -R 10001:10001 /cargo-registry /target \
-    && chmod -R a+rX /opt/scout-prebuilt /opt/dylint-drivers /scout-audit /usr/local/bin
+    && chmod -R a+rX /opt/scout-prebuilt /opt/dylint-drivers /opt/registry-baseline.txt /scout-audit /usr/local/bin
 
 USER 10001:10001
 WORKDIR /workspace

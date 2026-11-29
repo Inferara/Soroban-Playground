@@ -634,7 +634,7 @@ pub(crate) async fn run_project_command_for_user(
         .await
         .ok_or_else(|| "Server shutting down".to_string())?;
 
-    match run_mcp_job(job, &code, files, client).await {
+    match run_mcp_job(job, &code, files).await {
         Ok(output) => {
             let output = describe_job_output(&output);
             Ok(CommandResponse {
@@ -1192,7 +1192,7 @@ pub async fn run_command(
         );
     };
 
-    match run_mcp_job(job, &code, files, &client).await {
+    match run_mcp_job(job, &code, files).await {
         Ok(output) => {
             let output = describe_job_output(&output);
             HttpResponse::Ok().json(CommandResponse {
@@ -1215,10 +1215,9 @@ async fn run_mcp_job(
     job: Job,
     code: &str,
     files: HashMap<String, String>,
-    client: &str,
 ) -> Result<JobOutput, String> {
     let project = Project::prepare(code, Some(files))?;
-    run_contract_job(job, &project, client, None).await
+    run_contract_job(job, &project, None).await
 }
 
 fn describe_job_output(output: &JobOutput) -> String {

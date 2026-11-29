@@ -88,7 +88,9 @@ Additional steps to run it up on a remote server
 
 Sandboxed jobs (compile, test, Scout, contract interface) go through a build queue: up to `BUILD_MAX_RUNNING` run at once (default 2), each limited to 2 CPUs and 2 GB, and up to `BUILD_MAX_WAITING` wait (default 20). Size `BUILD_MAX_RUNNING` to the CPUs you want the sandboxes to use. Jobs are stopped after `BUILD_TIMEOUT_SECS` (default 180) or `SCOUT_TIMEOUT_SECS` (default 300).
 
-The sandboxes use two kinds of Docker volumes, created on first use and filled from the image: `soropg-registry` (the shared crate cache) and one `soropg-target-<id>` per client (build output). `SANDBOX_IMAGE`, `SANDBOX_REGISTRY_VOLUME` and `SANDBOX_TARGET_VOLUME_PREFIX` override the names.
+The sandboxes share one Docker volume, `soropg-registry` (the crate cache), created on first use and filled from the image. When a fetch takes it past `SANDBOX_REGISTRY_MAX_MB` (default 5120), the oldest crates that neither the image nor that project needs are removed. Every job also gets a `target` volume of its own, filled from the pre-built output in the image and removed with the job's container. `SANDBOX_IMAGE` and `SANDBOX_REGISTRY_VOLUME` override the image and volume names.
+
+Projects may only use crates.io dependencies (no `git`, `path` or other registries, no `[patch]` or `[replace]`), and may have at most 100 files and 2 MB in total.
 
 ```bash
 # Enable docker after reset

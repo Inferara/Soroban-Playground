@@ -55,4 +55,4 @@ jobs:
       - name: Sandbox isolation tests
         env:
           SANDBOX_IMAGE: wasm_sandbox:ci
-        run: cargo test -- --ignored --test-threads=1 sandbox_
+        run: cargo test -- --ignored --test-threads=1 --nocapture sandbox_

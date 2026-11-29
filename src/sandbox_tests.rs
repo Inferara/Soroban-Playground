@@ -1,14 +1,17 @@
 //! Integration tests for the sandbox isolation, run against the real sandbox image:
 //!
-//!     SANDBOX_IMAGE=wasm_sandbox:ci cargo test -- --ignored --test-threads=1 sandbox_
+//!     SANDBOX_IMAGE=wasm_sandbox:ci cargo test -- --ignored --test-threads=1 --nocapture sandbox_
 //!
 //! They submit projects whose build scripts probe the container from the inside and report
 //! what they could do through `cargo:warning=PROBE <name> <result>` lines. The projects skip
 //! the content checks on purpose: the isolation has to hold for any code.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
-use crate::docker::{run_contract_job_with, Job, Project, SandboxConfig};
+use crate::docker::{run_contract_job_with, Job, JobOutput, Project, SandboxConfig};
 
 const TEMPLATE_CARGO: &str = include_str!("../frontend/templates/Cargo.toml");
 const TEMPLATE_SDK30_CARGO: &str = include_str!("../frontend/templates/sdk30/Cargo.toml");
@@ -20,23 +23,24 @@ fn config() -> SandboxConfig {
     SandboxConfig {
         image: std::env::var("SANDBOX_IMAGE").unwrap_or_else(|_| "wasm_sandbox:ci".to_string()),
         registry_volume: format!("soropg-it-registry-{}", &run[..8]),
-        target_volume_prefix: format!("soropg-it-target-{}-", &run[..8]),
+        registry_max_mb: 5120,
     }
 }
 
-fn template(cargo: &str) -> Project {
-    Project::unchecked(
-        vec![
-            ("Cargo.toml".into(), cargo.replace("name = \"project\"", "name = \"example_contract\"")),
-            ("src/lib.rs".into(), TEMPLATE_LIB.into()),
-            ("src/test.rs".into(), TEMPLATE_TEST.into()),
-        ],
-        "ExampleContract",
-    )
+fn files(cargo: &str, lib: &str, test: &str) -> Vec<(String, String)> {
+    vec![
+        ("Cargo.toml".into(), cargo.replace("name = \"project\"", "name = \"example_contract\"")),
+        ("src/lib.rs".into(), lib.into()),
+        ("src/test.rs".into(), test.into()),
+    ]
 }
 
-/// The plain template plus a build script that runs `probe_body` and reports through warnings.
-fn probing_project(probe_body: &str) -> Project {
+fn template(cargo: &str) -> Project {
+    Project::unchecked(files(cargo, TEMPLATE_LIB, TEMPLATE_TEST), "ExampleContract")
+}
+
+/// The sdk30 template plus a build script that runs `probe_body` and reports through warnings.
+fn probing_files(probe_body: &str) -> Vec<(String, String)> {
     let cargo = TEMPLATE_SDK30_CARGO
         .replace("name = \"project\"", "name = \"example_contract\"")
         .replace("[lib]", "build = \"build.rs\"\n\n[lib]");
@@ -51,20 +55,20 @@ fn can_write(path: &str) -> bool {{
 }}
 fn main() {{
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=PROBE_RUN");
     {probe_body}
 }}
 "#
     );
-    Project::unchecked(
-        vec![
-            ("Cargo.toml".into(), cargo),
-            ("build.rs".into(), build_rs),
-            ("src/lib.rs".into(), TEMPLATE_LIB.into()),
-            ("src/test.rs".into(), TEMPLATE_TEST.into()),
-        ],
-        "ExampleContract",
-    )
+    vec![
+        ("Cargo.toml".into(), cargo),
+        ("build.rs".into(), build_rs),
+        ("src/lib.rs".into(), TEMPLATE_LIB.into()),
+        ("src/test.rs".into(), TEMPLATE_TEST.into()),
+    ]
+}
+
+fn probing_project(probe_body: &str) -> Project {
+    Project::unchecked(probing_files(probe_body), "ExampleContract")
 }
 
 fn probes(output: &[u8]) -> HashMap<String, String> {
@@ -78,14 +82,68 @@ fn probes(output: &[u8]) -> HashMap<String, String> {
         .collect()
 }
 
-async fn cleanup(config: &SandboxConfig, clients: &[&str]) {
-    let mut volumes = vec![config.registry_volume.clone()];
-    volumes.extend(clients.iter().map(|c| config.target_volume(c)));
+/// Asserts one probe result, showing the end of the job's output when it is missing.
+fn expect_probe(output: &JobOutput, name: &str, want: &str) {
+    let found = probes(&output.output);
+    if found.get(name).map(String::as_str) != Some(want) {
+        let text = String::from_utf8_lossy(&output.output);
+        let tail: String = text.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
+        panic!("probe {name}: wanted {want}, got {:?}; all probes: {found:?}\n--- output ---\n{tail}", found.get(name));
+    }
+}
+
+/// Crates a job compiled (or checked) itself rather than taking from the pre-built target.
+fn compiled_crates(output: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(output)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            line.strip_prefix("Compiling ")
+                .or_else(|| line.strip_prefix("Checking "))
+                .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
+        })
+        .collect()
+}
+
+/// Runs a job, printing how long it took and how many crates it compiled itself.
+async fn timed(config: &SandboxConfig, job: Job, project: &Project, what: &str) -> Result<JobOutput, String> {
+    let started = Instant::now();
+    let result = run_contract_job_with(config, job, project, None).await;
+    let compiled = result.as_ref().map(|o| compiled_crates(&o.output).len()).unwrap_or(0);
+    eprintln!(
+        "timing: {what}: {:.0} s, {} ({compiled} crates compiled)",
+        started.elapsed().as_secs_f64(),
+        if result.is_ok() { "ok" } else { "failed" }
+    );
+    result
+}
+
+/// Runs `script` in a throwaway container with the test's registry volume mounted.
+async fn in_registry(config: &SandboxConfig, script: &str) -> String {
+    let output = tokio::process::Command::new("docker")
+        .args(["run", "--rm", "--user", "10001:10001", "--network", "none", "--volume"])
+        .arg(format!("{}:/cargo-registry", config.registry_volume))
+        .arg(&config.image)
+        .args(["bash", "-c", script])
+        .output()
+        .await
+        .expect("docker run");
+    assert!(output.status.success(), "{script}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+async fn leftover_volumes() -> String {
+    let output = tokio::process::Command::new("docker")
+        .args(["volume", "ls", "--quiet", "--filter", "label=soropg.sandbox=1"])
+        .output()
+        .await
+        .expect("docker volume ls");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+async fn cleanup(config: &SandboxConfig) {
     let _ = tokio::process::Command::new("docker")
-        .arg("volume")
-        .arg("rm")
-        .arg("-f")
-        .args(&volumes)
+        .args(["volume", "rm", "-f", &config.registry_volume])
         .output()
         .await;
 }
@@ -94,23 +152,62 @@ async fn cleanup(config: &SandboxConfig, clients: &[&str]) {
 #[ignore = "needs Docker and the sandbox image"]
 async fn sandbox_builds_tests_and_audits_both_templates() {
     let config = config();
-    let build = run_contract_job_with(&config, Job::Build, &template(TEMPLATE_CARGO), "it-a", None)
+    let build = timed(&config, Job::Build, &template(TEMPLATE_CARGO), "default build")
         .await
         .expect("default template builds");
-    let wasm = build.wasm.expect("wasm returned");
+    let wasm = build.wasm.as_ref().expect("wasm returned");
     assert!(wasm.starts_with(b"\0asm"), "not a wasm module");
+    // The template's dependencies are pre-built in the image; only the contract itself is not.
+    let compiled = compiled_crates(&build.output);
+    assert!(compiled.len() <= 3, "the build should reuse the pre-built dependencies, compiled {compiled:?}");
 
-    run_contract_job_with(&config, Job::Test, &template(TEMPLATE_CARGO), "it-a", None)
+    timed(&config, Job::Test, &template(TEMPLATE_CARGO), "default test")
         .await
         .expect("default template tests pass");
-    run_contract_job_with(&config, Job::Build, &template(TEMPLATE_SDK30_CARGO), "it-a", None)
+    timed(&config, Job::Build, &template(TEMPLATE_SDK30_CARGO), "sdk30 build")
         .await
         .expect("sdk30 template builds");
-    let scout = run_contract_job_with(&config, Job::Scout, &template(TEMPLATE_CARGO), "it-a", None)
+    let scout = timed(&config, Job::Scout, &template(TEMPLATE_CARGO), "default scout")
         .await
         .expect("scout runs");
     assert!(!scout.output.is_empty());
-    cleanup(&config, &["it-a"]).await;
+    cleanup(&config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_an_edited_project_is_built_and_tested_again() {
+    let config = config();
+    let original = timed(&config, Job::Build, &template(TEMPLATE_CARGO), "template build")
+        .await
+        .expect("template builds")
+        .wasm
+        .expect("wasm returned");
+
+    let lib = TEMPLATE_LIB.replace(
+        "        a + b\n    }",
+        "        a + b\n    }\n\n    pub fn edited_function(_env: Env) -> u32 {\n        7\n    }",
+    );
+    assert_ne!(lib, TEMPLATE_LIB, "the edit applies");
+    let edited = Project::unchecked(files(TEMPLATE_CARGO, &lib, TEMPLATE_TEST), "ExampleContract");
+    let rebuilt = timed(&config, Job::Build, &edited, "edited build")
+        .await
+        .expect("edited project builds")
+        .wasm
+        .expect("wasm returned");
+    assert_ne!(rebuilt, original, "the edited project must not get the earlier WASM");
+    assert!(
+        rebuilt.windows(b"edited_function".len()).any(|w| w == b"edited_function"),
+        "the new function is in the WASM"
+    );
+
+    let failing_test = format!("{TEMPLATE_TEST}\n#[test]\nfn edited_test_fails() {{\n    panic!(\"edited test\");\n}}\n");
+    let edited = Project::unchecked(files(TEMPLATE_CARGO, TEMPLATE_LIB, &failing_test), "ExampleContract");
+    let error = timed(&config, Job::Test, &edited, "edited test")
+        .await
+        .expect_err("the edited test fails");
+    assert!(error.contains("edited_test_fails"), "{error}");
+    cleanup(&config).await;
 }
 
 #[tokio::test]
@@ -138,74 +235,70 @@ async fn sandbox_build_scripts_cannot_reach_outside_their_workspace() {
     report("has_capabilities", caps.trim_start_matches('0') != "");
     let net = std::net::TcpStream::connect_timeout(&"1.1.1.1:443".parse().unwrap(), std::time::Duration::from_secs(3)).is_ok();
     report("network", net);
-    let mut threads = Vec::new();
-    for _ in 0..2000 {
-        match std::thread::Builder::new().spawn(|| std::thread::sleep(std::time::Duration::from_secs(2))) {
-            Ok(t) => threads.push(t),
-            Err(_) => break,
-        }
-    }
-    report("unlimited_processes", threads.len() >= 2000);
-    for t in threads { let _ = t.join(); }
+    // Read the process limit rather than use it up: the build itself needs the processes.
+    let pids_max = ["/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids/pids.max"].iter()
+        .find_map(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let pids_max = pids_max.trim();
+    report("unlimited_processes", pids_max.is_empty() || pids_max == "max");
+    println!("cargo:warning=PROBE pids_max {}", if pids_max.is_empty() { "unknown" } else { pids_max });
 "#,
     );
 
-    let output = run_contract_job_with(&config, Job::Build, &project, "it-probe", None)
+    let output = timed(&config, Job::Build, &project, "probe build")
         .await
         .expect("the probing project still builds");
-    let found = probes(&output.output);
-    let expect = |name: &str, want: &str| {
-        assert_eq!(found.get(name).map(String::as_str), Some(want), "probe {name}; all probes: {found:?}");
-    };
-    expect("write_workspace", "allowed");
-    expect("write_tmp", "allowed");
-    expect("write_own_target", "allowed");
-    expect("write_registry", "blocked");
-    expect("write_registry_src", "blocked");
-    expect("write_tools", "blocked");
-    expect("write_root", "blocked");
-    expect("write_scout", "blocked");
-    expect("host_tmp_visible", "blocked");
-    expect("docker_socket_visible", "blocked");
-    expect("runs_as_root", "blocked");
-    expect("has_capabilities", "blocked");
-    expect("network", "blocked");
-    expect("unlimited_processes", "blocked");
-    cleanup(&config, &["it-probe"]).await;
+    for (name, want) in [
+        ("write_workspace", "allowed"),
+        ("write_tmp", "allowed"),
+        ("write_own_target", "allowed"),
+        ("write_registry", "blocked"),
+        ("write_registry_src", "blocked"),
+        ("write_tools", "blocked"),
+        ("write_root", "blocked"),
+        ("write_scout", "blocked"),
+        ("host_tmp_visible", "blocked"),
+        ("docker_socket_visible", "blocked"),
+        ("runs_as_root", "blocked"),
+        ("has_capabilities", "blocked"),
+        ("network", "blocked"),
+        ("unlimited_processes", "blocked"),
+        ("pids_max", "512"),
+    ] {
+        expect_probe(&output, name, want);
+    }
+    cleanup(&config).await;
 }
 
 #[tokio::test]
 #[ignore = "needs Docker and the sandbox image"]
-async fn sandbox_clients_do_not_see_each_others_builds() {
+async fn sandbox_jobs_do_not_see_files_from_earlier_jobs() {
     let config = config();
     let leave_marker = probing_project(
         r#"
-    report("left_marker", can_write("/target/marker-from-alice"));
-    report("sees_marker", std::path::Path::new("/target/marker-from-alice").exists());
+    report("left_marker", can_write("/target/marker-from-first-job"));
+    report("sees_marker", std::path::Path::new("/target/marker-from-first-job").exists());
 "#,
     );
-
-    let alice = run_contract_job_with(&config, Job::Build, &leave_marker, "it-alice", None)
+    let first = timed(&config, Job::Build, &leave_marker, "marker build")
         .await
-        .expect("alice builds");
-    assert_eq!(probes(&alice.output).get("left_marker").map(String::as_str), Some("allowed"));
+        .expect("the first job builds");
+    expect_probe(&first, "left_marker", "allowed");
+    // Positive control: the probe does see a file that is there.
+    expect_probe(&first, "sees_marker", "allowed");
 
-    let bob = run_contract_job_with(&config, Job::Build, &marker_probe(), "it-bob", None)
-        .await
-        .expect("bob builds");
-    let bob_probes = probes(&bob.output);
-    assert_eq!(
-        bob_probes.get("sees_alice").map(String::as_str),
-        Some("blocked"),
-        "bob must not see alice's files: {bob_probes:?}"
+    let look = probing_project(
+        r#"
+    report("sees_marker", std::path::Path::new("/target/marker-from-first-job").exists());
+"#,
     );
-
-    // Positive control: alice's own next build does see her file.
-    let again = run_contract_job_with(&config, Job::Build, &marker_probe(), "it-alice", None)
+    let second = timed(&config, Job::Build, &look, "second build")
         .await
-        .expect("alice builds again");
-    assert_eq!(probes(&again.output).get("sees_alice").map(String::as_str), Some("allowed"));
-    cleanup(&config, &["it-alice", "it-bob"]).await;
+        .expect("the second job builds");
+    expect_probe(&second, "sees_marker", "blocked");
+
+    // Each job's target volume went away with its container.
+    assert_eq!(leftover_volumes().await, "", "job volumes left behind");
+    cleanup(&config).await;
 }
 
 #[tokio::test]
@@ -213,7 +306,7 @@ async fn sandbox_clients_do_not_see_each_others_builds() {
 async fn sandbox_container_is_stopped_when_the_job_is_dropped() {
     let config = config();
     let slow = probing_project(r#"std::thread::sleep(std::time::Duration::from_secs(120));"#);
-    let job = run_contract_job_with(&config, Job::Build, &slow, "it-slow", None);
+    let job = run_contract_job_with(&config, Job::Build, &slow, None);
     // Long enough for the fetch to finish and the build container to start.
     let _ = tokio::time::timeout(Duration::from_secs(60), job).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -228,35 +321,96 @@ async fn sandbox_container_is_stopped_when_the_job_is_dropped() {
         "sandbox containers left running: {}",
         String::from_utf8_lossy(&ps.stdout)
     );
-    cleanup(&config, &["it-slow"]).await;
+    // The stopped container's target volume goes with it.
+    let mut volumes = leftover_volumes().await;
+    for _ in 0..10 {
+        if volumes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        volumes = leftover_volumes().await;
+    }
+    assert_eq!(volumes, "", "job volumes left behind");
+    cleanup(&config).await;
 }
 
 #[tokio::test]
 #[ignore = "needs Docker and the sandbox image"]
 async fn sandbox_toolchain_files_in_a_project_have_no_effect() {
     let config = config();
-    // Both toolchain file forms name a channel that is not installed in the image. Every job
-    // must still build with the sandbox's own toolchain.
+    // Both toolchain file forms name a channel that is not installed in the image. They are
+    // sent into the container here (a real project never gets that far), and every job must
+    // still build with the sandbox's own toolchain.
     for (file, content) in [
         ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.60.0\"\n"),
         ("rust-toolchain", "1.60.0\n"),
     ] {
-        let mut files = template(TEMPLATE_SDK30_CARGO).into_files();
+        let mut files = probing_files(&format!(
+            r#"report("toolchain_file_present", std::path::Path::new("{file}").exists());"#
+        ));
         files.push((file.into(), content.into()));
-        let project = Project::unchecked(files, "ExampleContract");
-        let output = run_contract_job_with(&config, Job::Build, &project, "it-toolchain", None)
+        let project = Project::unchecked_with_toolchain_files(files, "ExampleContract");
+        let output = timed(&config, Job::Build, &project, file)
             .await
             .unwrap_or_else(|e| panic!("{file} must not change the toolchain: {e}"));
+        expect_probe(&output, "toolchain_file_present", "allowed");
         assert!(output.wasm.is_some());
     }
-    cleanup(&config, &["it-toolchain"]).await;
+    cleanup(&config).await;
 }
 
-/// A project whose build script only checks for the marker the "alice" client leaves.
-fn marker_probe() -> Project {
-    probing_project(
-        r#"
-    report("sees_alice", std::path::Path::new("/target/marker-from-alice").exists());
-"#,
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_fetch_leaves_nothing_executable_even_when_it_fails() {
+    let config = config();
+    in_registry(
+        &config,
+        "mkdir -p /cargo-registry/registry/src/planted && printf x > /cargo-registry/registry/src/planted/tool \
+         && chmod +x /cargo-registry/registry/src/planted/tool",
     )
+    .await;
+
+    let cargo = TEMPLATE_CARGO.replacen(
+        "[dependencies]\n",
+        "[dependencies]\nsoropg-no-such-crate-for-tests = \"999.0.0\"\n",
+        1,
+    );
+    assert_ne!(cargo, TEMPLATE_CARGO);
+    let missing = Project::unchecked(files(&cargo, TEMPLATE_LIB, TEMPLATE_TEST), "ExampleContract");
+    let error = timed(&config, Job::Build, &missing, "failing fetch")
+        .await
+        .expect_err("the fetch fails");
+    assert!(error.contains("Fetching dependencies failed"), "{error}");
+
+    let executable = in_registry(&config, "find /cargo-registry/registry -type f -perm /111").await;
+    assert_eq!(executable, "", "executable files left in the registry");
+    cleanup(&config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_registry_cache_is_kept_under_its_cap() {
+    let mut config = config();
+    // A cap the template alone is over: everything the project and the image do not need goes.
+    config.registry_max_mb = 1;
+    in_registry(
+        &config,
+        "index=$(ls -d /cargo-registry/registry/src/*/ | head -n 1); \
+         mkdir -p \"$index/zz-planted-0.0.1\" && head -c 2000000 /dev/zero > \"$index/zz-planted-0.0.1/blob\" \
+         && touch -d '2000-01-01' \"$index/zz-planted-0.0.1\"",
+    )
+    .await;
+
+    timed(&config, Job::Build, &template(TEMPLATE_CARGO), "build after pruning")
+        .await
+        .expect("the template still builds after pruning");
+    let left = in_registry(
+        &config,
+        "ls -d /cargo-registry/registry/src/*/zz-planted-0.0.1 2>/dev/null || true; \
+         ls -d /cargo-registry/registry/src/*/soroban-sdk-28.* | head -n 1",
+    )
+    .await;
+    assert!(!left.contains("zz-planted"), "the unused crate is pruned: {left}");
+    assert!(left.contains("soroban-sdk-28."), "the template's crates stay: {left}");
+    cleanup(&config).await;
 }

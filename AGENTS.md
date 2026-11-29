@@ -10,7 +10,7 @@
 - `cargo build --release` builds the production binary.
 - `sudo setcap 'cap_net_bind_service=+ep' target/release/Soroban-Playground` allows binding to port 80 without running as root.
 - `./target/release/Soroban-Playground --port 80` runs the server (omit `--port` for default 80).
-- Sandbox volumes (`soropg-registry`, `soropg-target-<id>`) are created on first use and filled from the image; remove them after rebuilding the image.
+- The sandbox registry volume (`soropg-registry`) is created on first use and filled from the image; remove it after rebuilding the image. Each job's `target` volume is anonymous and goes away with its container.
 - `docker build -f Dockerfile.sandbox -t wasm_sandbox .` builds the sandbox image.
 - `docker system prune -a` cleans Docker images/containers when the cache gets bloated.
 

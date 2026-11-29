@@ -11,9 +11,11 @@
 //!   first in a separate container that does have network but runs no project code
 //!   (`cargo fetch` does not run build scripts or macros);
 //! - the crate registry cache is shared, but mounted read-only wherever project code runs;
-//! - each client gets its own `target` volume, so one client's build can neither read nor
-//!   change another client's build output. A new volume starts as a copy of the template
-//!   dependencies pre-built in the image.
+//! - every job gets a fresh `target` volume that is removed with its container, so no job sees
+//!   the build output of an earlier one. It starts as a copy of the template dependencies
+//!   pre-built in the image;
+//! - projects may only use crates.io dependencies, projects are size-limited, and the shared
+//!   registry cache is pruned when it grows past its cap.
 //!
 //! The content checks below (`is_safe_file_content`) only reject obviously unsuitable files;
 //! the container isolation is what keeps jobs apart.
@@ -27,7 +29,6 @@ use std::{
 
 use bytes::Bytes;
 use regex::Regex;
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
@@ -58,6 +59,26 @@ const SCOUT_TOOLCHAIN: &str = "nightly-2025-08-07";
 const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 2 * 1024 * 1024;
 
+/// The most files, and the most bytes in all files together, a project may have.
+const MAX_PROJECT_FILES: usize = 100;
+const MAX_PROJECT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default size cap of the shared registry cache, in MB (`SANDBOX_REGISTRY_MAX_MB`).
+const DEFAULT_REGISTRY_MAX_MB: u64 = 5120;
+
+/// How much of the log a stopped job still returns when its output was not streamed.
+const STOPPED_JOB_LOG_TAIL_BYTES: usize = 32 * 1024;
+
+/// Manifest keys that would take a dependency from anywhere but crates.io.
+const NON_CRATES_IO_KEYS: &[&str] = &["git", "path", "registry", "registry-index", "branch", "tag", "rev"];
+const DEPENDENCY_TABLES: &[&str] = &[
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+];
+
 /// File names a project may not contain: they would choose the toolchain the sandbox runs.
 const FORBIDDEN_FILE_NAMES: &[&str] = &["rust-toolchain", "rust-toolchain.toml"];
 
@@ -73,7 +94,7 @@ impl Job {
         match self {
             Job::Build => "stellar contract build",
             Job::Test => "cargo test",
-            Job::Scout => "CARGO_BUILD_JOBS=1 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly",
+            Job::Scout => "CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly",
         }
     }
 
@@ -106,7 +127,8 @@ pub struct JobOutput {
 pub struct SandboxConfig {
     pub image: String,
     pub registry_volume: String,
-    pub target_volume_prefix: String,
+    /// The registry cache is pruned back below this size (MB) when a fetch takes it past it.
+    pub registry_max_mb: u64,
 }
 
 impl SandboxConfig {
@@ -121,14 +143,12 @@ impl SandboxConfig {
         Self {
             image: read("SANDBOX_IMAGE", "wasm_sandbox:latest"),
             registry_volume: read("SANDBOX_REGISTRY_VOLUME", "soropg-registry"),
-            target_volume_prefix: read("SANDBOX_TARGET_VOLUME_PREFIX", "soropg-target-"),
+            registry_max_mb: read("SANDBOX_REGISTRY_MAX_MB", "")
+                .parse()
+                .ok()
+                .filter(|mb| *mb > 0)
+                .unwrap_or(DEFAULT_REGISTRY_MAX_MB),
         }
-    }
-
-    /// The per-client build output volume. Clients are hashed so the name says nothing about them.
-    pub fn target_volume(&self, client: &str) -> String {
-        let digest = Sha256::digest(client.as_bytes());
-        format!("{}{}", self.target_volume_prefix, &hex::encode(digest)[..16])
     }
 }
 
@@ -185,7 +205,7 @@ impl Drop for ContainerGuard {
             }
             Err(_) => {
                 let _ = std::process::Command::new("docker")
-                    .args(["rm", "--force", &name])
+                    .args(["rm", "--force", "--volumes", &name])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
@@ -218,7 +238,7 @@ async fn remove_container_until_gone(name: &str) {
     let mut gone_checks = 0;
     for _ in 0..REMOVE_ATTEMPTS {
         let _ = tokio::process::Command::new("docker")
-            .args(["rm", "--force", name])
+            .args(["rm", "--force", "--volumes", name])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -239,8 +259,18 @@ async fn remove_container_until_gone(name: &str) {
 }
 
 /// Removes sandbox containers left over from an earlier run of the server (a crash or a
-/// restart), which would otherwise keep using CPU outside the build queue.
+/// restart), which would otherwise keep using CPU outside the build queue, and their volumes.
 pub async fn remove_leftover_sandboxes() {
+    remove_leftover_containers().await;
+    let _ = tokio::process::Command::new("docker")
+        .args(["volume", "prune", "--force", "--filter", &format!("label={}", SANDBOX_LABEL)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+async fn remove_leftover_containers() {
     let output = match tokio::process::Command::new("docker")
         .args(["ps", "--all", "--quiet", "--filter", &format!("label={}", SANDBOX_LABEL)])
         .output()
@@ -261,7 +291,7 @@ pub async fn remove_leftover_sandboxes() {
     }
     tracing::info!(count = ids.len(), "removing leftover sandbox containers");
     let _ = tokio::process::Command::new("docker")
-        .args(["rm", "--force"])
+        .args(["rm", "--force", "--volumes"])
         .args(&ids)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -395,13 +425,33 @@ fn job_script(job: Job, wasm_name: &str) -> String {
 
 const FETCH_SCRIPT: &str = concat!(
     "set -eu; ",
+    // Nothing in the shared registry needs to be executable: cleared before the fetch and again
+    // on the way out, whether or not the fetch succeeded.
+    "strip_exec() { find /cargo-registry/registry /cargo-registry/git -type f -perm /111 -exec chmod a-x {} + 2>/dev/null || true; }; ",
+    "trap strip_exec EXIT; ",
+    "strip_exec; ",
     "mkdir -p /workspace/project; ",
     "tar -x -C /workspace/project; ",
     "cd /workspace/project; ",
     // Call the pinned toolchain's cargo directly rather than through the rustup proxy.
     "\"$(rustup which cargo)\" fetch --quiet 1>&2; ",
-    // Nothing in the shared registry needs to be executable.
-    "find /cargo-registry/registry /cargo-registry/git -type f -perm /111 -exec chmod a-x {} + 2>/dev/null || true"
+    // Keep the shared cache under REGISTRY_MAX_MB: remove the oldest unpacked crates (and their
+    // downloads) until it is below 80% of the cap, except the crates this project uses and the
+    // ones the image came with.
+    r#"used=$(du -sk /cargo-registry 2>/dev/null | cut -f1); max=$((REGISTRY_MAX_MB * 1024)); "#,
+    r#"if [ "$used" -gt "$max" ]; then "#,
+    r#"echo "Pruning the crate cache ($((used / 1024)) MB)" >&2; "#,
+    r#"keep=$({ awk -F'"' '/^name = /{n=$2} /^version = /{print n "-" $2}' Cargo.lock; cat /opt/registry-baseline.txt; } 2>/dev/null || true); "#,
+    r#"find /cargo-registry/registry/src -mindepth 2 -maxdepth 2 -type d -printf '%T@ %p\n' | sort -n | "#,
+    r#"while read -r _ dir; do "#,
+    r#"[ "$used" -le $((max * 8 / 10)) ] && break; "#,
+    r#"crate=${dir##*/}; "#,
+    r#"if printf '%s\n' "$keep" | grep -qxF -- "$crate"; then continue; fi; "#,
+    r#"index=${dir%/*}; index=${index##*/}; "#,
+    r#"file=/cargo-registry/registry/cache/$index/$crate.crate; "#,
+    r#"size=$(du -skc "$dir" "$file" 2>/dev/null | tail -n 1 | cut -f1); "#,
+    r#"rm -rf "$dir" "$file"; used=$((used - size)); "#,
+    r#"done; fi"#
 );
 
 /// A validated project, ready to be sent into a container.
@@ -410,6 +460,10 @@ pub struct Project {
     /// Relative path -> content, already normalised (e.g. lib.rs -> src/lib.rs).
     files: Vec<(String, String)>,
     contract_name: String,
+    /// Tests only: send toolchain files into the container instead of dropping them, to show
+    /// that they have no effect there either.
+    #[cfg(test)]
+    send_toolchain_files: bool,
 }
 
 impl Project {
@@ -421,12 +475,23 @@ impl Project {
         let contract_name = extract_contract_name(code).unwrap_or_else(|| "project".to_string());
 
         let files_map = files.ok_or_else(|| "Files are required but not provided".to_string())?;
+        if files_map.len() > MAX_PROJECT_FILES {
+            return Err(format!("A project may have at most {} files.", MAX_PROJECT_FILES));
+        }
+        let total_bytes: usize = files_map.iter().map(|(path, content)| path.len() + content.len()).sum();
+        if total_bytes > MAX_PROJECT_BYTES {
+            return Err(format!(
+                "A project may be at most {} MB in total.",
+                MAX_PROJECT_BYTES / (1024 * 1024)
+            ));
+        }
         let custom_cargo = files_map
             .get("Cargo.toml")
             .ok_or_else(|| "Cargo.toml file is required but not provided".to_string())?;
         if !is_safe_file_content(custom_cargo) {
             return Err("Unsafe content detected in Cargo.toml".to_string());
         }
+        check_dependency_sources("Cargo.toml", custom_cargo)?;
 
         let package_name = to_snake_case(&contract_name);
         let updated_cargo =
@@ -453,12 +518,17 @@ impl Project {
                     target_path
                 ));
             }
+            if is_manifest(&target_path) {
+                check_dependency_sources(&target_path, content)?;
+            }
             out.push((target_path, content.clone()));
         }
 
         Ok(Self {
             files: out,
             contract_name,
+            #[cfg(test)]
+            send_toolchain_files: false,
         })
     }
 
@@ -469,12 +539,27 @@ impl Project {
         Self {
             files,
             contract_name: contract_name.to_string(),
+            send_toolchain_files: false,
+        }
+    }
+
+    /// Like `unchecked`, and toolchain files are sent into the container as well.
+    #[cfg(test)]
+    pub fn unchecked_with_toolchain_files(files: Vec<(String, String)>, contract_name: &str) -> Self {
+        Self {
+            send_toolchain_files: true,
+            ..Self::unchecked(files, contract_name)
         }
     }
 
     #[cfg(test)]
-    pub fn into_files(self) -> Vec<(String, String)> {
-        self.files
+    fn sends_toolchain_files(&self) -> bool {
+        self.send_toolchain_files
+    }
+
+    #[cfg(not(test))]
+    fn sends_toolchain_files(&self) -> bool {
+        false
     }
 
     pub fn wasm_name(&self) -> String {
@@ -492,17 +577,28 @@ impl Project {
     }
 
     fn tar_with<'a>(&'a self, content_for: impl Fn(&str, &'a str) -> &'a str) -> Result<Vec<u8>, String> {
+        // Files carry the time they are sent, so Cargo always sees them as newer than any build
+        // output the job starts with.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let mut builder = tar::Builder::new(Vec::new());
         for (path, content) in &self.files {
             if !is_safe_relative_path(path) {
                 return Err(format!("Invalid filename: {}", path));
             }
-            if is_forbidden_file(path) {
-                continue;
-            }
-            let content = content_for(path, content);
+            let content = if is_forbidden_file(path) {
+                if !self.sends_toolchain_files() {
+                    continue;
+                }
+                content.as_str()
+            } else {
+                content_for(path, content)
+            };
             let mut header = tar::Header::new_gnu();
             header.set_size(content.len() as u64);
+            header.set_mtime(now);
             // Never executable, whatever the project intends.
             header.set_mode(0o644);
             header.set_cksum();
@@ -548,33 +644,42 @@ impl Default for OutputLimits {
     }
 }
 
-/// Reads a stream up to `limit` bytes, forwarding what it reads to `tx` if given. Reports on
-/// `overflow` and stops as soon as the limit is passed.
+/// What a stream has produced so far; shared so it can still be read if the job is stopped.
+type Collected = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+fn take_collected(collected: &Collected) -> Vec<u8> {
+    std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Reads a stream into `collected` up to `limit` bytes, forwarding what it reads to `tx` if
+/// given. Reports on `overflow` and stops as soon as the limit is passed.
 async fn collect_capped<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
     tx: Option<mpsc::UnboundedSender<Bytes>>,
     overflow: mpsc::UnboundedSender<&'static str>,
     stream: &'static str,
-) -> Vec<u8> {
-    let mut collected = Vec::new();
+    collected: Collected,
+) {
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if collected.len() + n > limit {
-                    let _ = overflow.send(stream);
-                    break;
+                {
+                    let mut collected = collected.lock().unwrap_or_else(|e| e.into_inner());
+                    if collected.len() + n > limit {
+                        let _ = overflow.send(stream);
+                        break;
+                    }
+                    collected.extend_from_slice(&chunk[..n]);
                 }
-                collected.extend_from_slice(&chunk[..n]);
                 if let Some(tx) = &tx {
                     let _ = tx.send(Bytes::copy_from_slice(&chunk[..n]));
                 }
             }
         }
     }
-    collected
 }
 
 async fn run_process(
@@ -604,9 +709,26 @@ async fn run_process(
         let _ = child_stdin.write_all(&stdin).await;
         let _ = child_stdin.shutdown().await;
     });
+    let streamed = tx.is_some();
     let (overflow_tx, mut overflow_rx) = mpsc::unbounded_channel::<&'static str>();
-    let stdout_task = tokio::spawn(collect_capped(stdout, limits.stdout, None, overflow_tx.clone(), "stdout"));
-    let stderr_task = tokio::spawn(collect_capped(stderr, limits.stderr, tx, overflow_tx, "stderr"));
+    let stdout_buf = Collected::default();
+    let stderr_buf = Collected::default();
+    let stdout_task = tokio::spawn(collect_capped(
+        stdout,
+        limits.stdout,
+        None,
+        overflow_tx.clone(),
+        "stdout",
+        stdout_buf.clone(),
+    ));
+    let stderr_task = tokio::spawn(collect_capped(
+        stderr,
+        limits.stderr,
+        tx,
+        overflow_tx,
+        "stderr",
+        stderr_buf.clone(),
+    ));
 
     let status = tokio::select! {
         waited = tokio::time::timeout(timeout, child.wait()) => match waited {
@@ -615,7 +737,17 @@ async fn run_process(
                 feed.abort();
                 stdout_task.abort();
                 stderr_task.abort();
-                return Err(timeout_message(timeout));
+                if streamed {
+                    // The user has already seen the log.
+                    return Err(timeout_message(timeout));
+                }
+                let log = take_collected(&stderr_buf);
+                let tail = &log[log.len().saturating_sub(STOPPED_JOB_LOG_TAIL_BYTES)..];
+                return Err(format!(
+                    "{}\nLast output before it was stopped:\n{}",
+                    timeout_message(timeout),
+                    String::from_utf8_lossy(tail)
+                ));
             }
         },
         Some(stream) = overflow_rx.recv() => {
@@ -631,8 +763,10 @@ async fn run_process(
     };
     guard.disarm();
     let _ = feed.await;
-    let stdout = stdout_task.await.unwrap_or_default();
-    let stderr = stderr_task.await.unwrap_or_default();
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+    let stdout = take_collected(&stdout_buf);
+    let stderr = take_collected(&stderr_buf);
 
     Ok(ContainerRun {
         success: status.success(),
@@ -658,6 +792,8 @@ async fn fetch_dependencies(
             "--env".to_string(),
             "CARGO_HOME=/cargo-registry".to_string(),
             "--env".to_string(),
+            format!("REGISTRY_MAX_MB={}", config.registry_max_mb),
+            "--env".to_string(),
             "HOME=/tmp".to_string(),
             config.image.clone(),
         ]
@@ -680,22 +816,32 @@ async fn fetch_dependencies(
     }
 }
 
-/// Runs a build, test or Scout job for `client`. Streams the job's output to `tx` while it
-/// runs (if given) and returns everything it printed plus, for builds, the WASM.
+/// Runs a build, test or Scout job. Streams the job's output to `tx` while it runs (if given)
+/// and returns everything it printed plus, for builds, the WASM.
 pub async fn run_contract_job(
     job: Job,
     project: &Project,
-    client: &str,
     tx: Option<mpsc::UnboundedSender<Bytes>>,
 ) -> Result<JobOutput, String> {
-    run_contract_job_with(&SandboxConfig::from_env(), job, project, client, tx).await
+    run_contract_job_with(&SandboxConfig::from_env(), job, project, tx).await
+}
+
+/// The volumes a job container gets: the shared registry cache, read-only, and a `target`
+/// volume of its own. That one is anonymous: Docker fills it from the image's pre-built
+/// `/target` and removes it with the container.
+fn job_volume_args(config: &SandboxConfig) -> Vec<String> {
+    vec![
+        "--volume".to_string(),
+        format!("{}:/cargo-registry:ro", config.registry_volume),
+        "--mount".to_string(),
+        format!("type=volume,dst=/target,volume-label={}", SANDBOX_LABEL),
+    ]
 }
 
 pub async fn run_contract_job_with(
     config: &SandboxConfig,
     job: Job,
     project: &Project,
-    client: &str,
     tx: Option<mpsc::UnboundedSender<Bytes>>,
 ) -> Result<JobOutput, String> {
     let tar = project.tar()?;
@@ -703,12 +849,9 @@ pub async fn run_contract_job_with(
 
     let name = container_name();
     let mut args = isolation_args(&name, &JOB_LIMITS, job.toolchain());
+    args.extend(job_volume_args(config));
     args.extend(
         [
-            "--volume".to_string(),
-            format!("{}:/cargo-registry:ro", config.registry_volume),
-            "--volume".to_string(),
-            format!("{}:/target", config.target_volume(client)),
             "--env".to_string(),
             "CARGO_HOME=/tmp/cargo-home".to_string(),
             "--env".to_string(),
@@ -803,6 +946,60 @@ fn is_forbidden_file(path: &str) -> bool {
 
 fn is_manifest(path: &str) -> bool {
     file_name(path) == "Cargo.toml"
+}
+
+/// Accepts a manifest only if every dependency it declares comes from crates.io: the fetch step
+/// downloads exactly those, and nothing else.
+fn check_dependency_sources(path: &str, manifest: &str) -> Result<(), String> {
+    let manifest: toml::Table = manifest
+        .parse()
+        .map_err(|e| format!("{} is not valid TOML: {}", path, e))?;
+    for key in ["patch", "replace"] {
+        if manifest.contains_key(key) {
+            return Err(format!(
+                "{}: [{}] is not supported here; only crates.io dependencies are.",
+                path, key
+            ));
+        }
+    }
+
+    let mut tables: Vec<(String, &toml::Value)> = Vec::new();
+    for key in DEPENDENCY_TABLES {
+        if let Some(deps) = manifest.get(*key) {
+            tables.push((key.to_string(), deps));
+        }
+    }
+    if let Some(targets) = manifest.get("target") {
+        let targets = targets
+            .as_table()
+            .ok_or_else(|| format!("{}: [target] must be a table.", path))?;
+        for (cfg, target) in targets {
+            for key in DEPENDENCY_TABLES {
+                if let Some(deps) = target.get(*key) {
+                    tables.push((format!("target.{}.{}", cfg, key), deps));
+                }
+            }
+        }
+    }
+    if let Some(deps) = manifest.get("workspace").and_then(|w| w.get("dependencies")) {
+        tables.push(("workspace.dependencies".to_string(), deps));
+    }
+
+    for (table, deps) in tables {
+        let deps = deps
+            .as_table()
+            .ok_or_else(|| format!("{}: [{}] must be a table.", path, table))?;
+        for (name, spec) in deps {
+            let Some(spec) = spec.as_table() else { continue };
+            if let Some(key) = NON_CRATES_IO_KEYS.iter().find(|key| spec.contains_key(**key)) {
+                return Err(format!(
+                    "{}: dependency `{}` in [{}] uses `{}`; only crates.io dependencies are supported here.",
+                    path, name, table, key
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_safe_relative_path(path: &str) -> bool {
@@ -1101,17 +1298,141 @@ mod tests {
     }
 
     #[test]
-    fn target_volumes_are_per_client_and_opaque() {
+    fn every_job_gets_a_fresh_target_volume() {
         let config = SandboxConfig {
             image: "img".into(),
             registry_volume: "reg".into(),
-            target_volume_prefix: "t-".into(),
+            registry_max_mb: 1,
         };
-        let a = config.target_volume("203.0.113.7");
-        assert_ne!(a, config.target_volume("203.0.113.8"));
-        assert_eq!(a, config.target_volume("203.0.113.7"));
-        assert!(!a.contains("203"));
-        assert_eq!(a.len(), "t-".len() + 16);
+        let args = job_volume_args(&config).join(" ");
+        assert_eq!(
+            args,
+            "--volume reg:/cargo-registry:ro --mount type=volume,dst=/target,volume-label=soropg.sandbox=1"
+        );
+    }
+
+    #[test]
+    fn tar_entries_carry_the_time_they_are_sent() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let project = Project::unchecked(vec![("src/lib.rs".into(), "x".into())], "A");
+        for tar in [project.tar().unwrap(), project.manifests_tar().unwrap()] {
+            let mut archive = tar::Archive::new(tar.as_slice());
+            for entry in archive.entries().unwrap() {
+                let mtime = entry.unwrap().header().mtime().unwrap();
+                assert!(mtime >= before && mtime <= before + 60, "mtime {mtime}, now {before}");
+            }
+        }
+    }
+
+    fn project_files(cargo: &str) -> HashMap<String, String> {
+        let mut files = HashMap::new();
+        files.insert("Cargo.toml".to_string(), cargo.to_string());
+        files.insert("src/lib.rs".to_string(), "#[contract]\npub struct A;".to_string());
+        files
+    }
+
+    #[test]
+    fn projects_are_size_limited() {
+        let mut files = project_files("[package]\nname = \"project\"\n");
+        for i in 0..MAX_PROJECT_FILES {
+            files.insert(format!("src/m{i}.rs"), String::new());
+        }
+        let error = Project::prepare("#[contract]\npub struct A;", Some(files)).unwrap_err();
+        assert!(error.contains("at most 100 files"), "{error}");
+
+        let mut files = project_files("[package]\nname = \"project\"\n");
+        files.insert("src/big.rs".to_string(), "x".repeat(MAX_PROJECT_BYTES));
+        let error = Project::prepare("#[contract]\npub struct A;", Some(files)).unwrap_err();
+        assert!(error.contains("at most 2 MB"), "{error}");
+    }
+
+    #[test]
+    fn the_templates_pass_the_dependency_check() {
+        for cargo in [
+            include_str!("../frontend/templates/Cargo.toml"),
+            include_str!("../frontend/templates/sdk30/Cargo.toml"),
+        ] {
+            Project::prepare("#[contract]\npub struct A;", Some(project_files(cargo))).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_crates_io_dependencies_are_accepted() {
+        let rejected = [
+            ("[dependencies]\nx = { git = \"https://example.com/x\" }", "`git`"),
+            ("[dependencies]\nx = { path = \"../x\" }", "`path`"),
+            ("[dependencies]\nx = { version = \"1\", registry = \"other\" }", "`registry`"),
+            ("[dependencies]\nx = { version = \"1\", registry-index = \"sparse+https://example.com/index/\" }", "`registry-index`"),
+            ("[dev-dependencies]\nx = { git = \"https://example.com/x\" }", "dev-dependencies"),
+            ("[build-dependencies]\nx = { path = \"x\" }", "build-dependencies"),
+            ("[target.'cfg(unix)'.dependencies]\nx = { git = \"https://example.com/x\" }", "target.cfg(unix).dependencies"),
+            ("[workspace.dependencies]\nx = { git = \"https://example.com/x\" }", "workspace.dependencies"),
+            ("[patch.crates-io]\nx = { version = \"1\" }", "[patch]"),
+            ("[replace]\n\"x:1.0.0\" = { version = \"1\" }", "[replace]"),
+            ("[dependencies", "not valid TOML"),
+        ];
+        for (extra, expected) in rejected {
+            let cargo = format!("[package]\nname = \"project\"\n\n{extra}\n");
+            let error = Project::prepare("#[contract]\npub struct A;", Some(project_files(&cargo)))
+                .expect_err(extra);
+            assert!(error.contains(expected), "{extra}: {error}");
+        }
+
+        // A member manifest is checked the same way.
+        let mut files = project_files("[package]\nname = \"project\"\n");
+        files.insert("member/Cargo.toml".to_string(), "[dependencies]\nx = { git = \"https://example.com/x\" }".to_string());
+        let error = Project::prepare("#[contract]\npub struct A;", Some(files)).unwrap_err();
+        assert!(error.contains("member/Cargo.toml"), "{error}");
+
+        let accepted = "[package]\nname = \"project\"\n\n[dependencies]\na = \"1\"\nb = { version = \"2\", features = [\"x\"] }\n";
+        Project::prepare("#[contract]\npub struct A;", Some(project_files(accepted))).unwrap();
+    }
+
+    #[test]
+    fn the_fetch_clears_exec_bits_whatever_happens_and_keeps_the_cache_capped() {
+        let trap = FETCH_SCRIPT.find("trap strip_exec EXIT").expect("trap");
+        let fetch = FETCH_SCRIPT.find("fetch --quiet").expect("fetch");
+        assert!(trap < fetch, "the trap is set before the fetch can fail");
+        assert!(FETCH_SCRIPT.contains("strip_exec; mkdir"), "also cleared before the fetch");
+        assert!(FETCH_SCRIPT.contains("REGISTRY_MAX_MB"));
+        assert!(FETCH_SCRIPT.contains("/opt/registry-baseline.txt"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_job_still_returns_its_log_when_it_was_not_streamed() {
+        let error = run_process(
+            "sh",
+            vec!["-c".into(), "echo compiling-something >&2; sleep 30".into()],
+            Vec::new(),
+            "soropg-test-not-a-container",
+            Duration::from_secs(2),
+            None,
+            OutputLimits::default(),
+        )
+        .await
+        .err()
+        .expect("timeout is an error");
+        assert!(error.contains("longer than 2 seconds"), "{error}");
+        assert!(error.contains("compiling-something"), "{error}");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let error = run_process(
+            "sh",
+            vec!["-c".into(), "echo compiling-something >&2; sleep 30".into()],
+            Vec::new(),
+            "soropg-test-not-a-container",
+            Duration::from_secs(2),
+            Some(tx),
+            OutputLimits::default(),
+        )
+        .await
+        .err()
+        .expect("timeout is an error");
+        assert!(!error.contains("compiling-something"), "streamed logs are not repeated: {error}");
     }
 
     #[test]
