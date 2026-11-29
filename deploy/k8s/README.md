@@ -11,6 +11,8 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | `images.sh` | where images come from, the oldest server commit that may be deployed, and the pinned sandbox image |
 | `apply.sh` | checks that `10-soropg.yaml` is ready to deploy and runs a server-side dry run; with `--apply`, then applies it and the network policies |
 | `verify.sh` | checks a running deployment |
+| `policy-check.sh` | the exact network policies `verify.sh` requires; `--self-test` checks that check offline |
+| `prune-loader-images.sh` | lists (or, with `--prune`, removes) loader images on the node that the deployment no longer uses |
 | `load-check.sh` | checks from outside that client addresses can't be claimed and that real clients are told apart, and puts the node under load |
 | `CHECKS.md` | what `verify.sh` and `load-check.sh` reported on the deployed IDE |
 
@@ -46,6 +48,9 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
      `min_server_commit` (the image records its commit);
    - that dind's sandbox image is the pinned build;
    - what a sandbox container can reach, directly and through the egress proxy.
+6. After an apply that changed the loader image, `deploy/k8s/prune-loader-images.sh` lists the
+   node's older loader images, and `--prune` removes them. Each one takes about 21 GB on the
+   node, and kubelet's own image garbage collection only starts when the disk is 85% full.
 
 ## How the pod is put together
 
@@ -97,7 +102,9 @@ out for the two kinds of sandbox container that have network: the dependency fet
 interface lookup. The gate starts each of them with `--add-host` entries that point the hosts
 its job needs at the proxy's Service:
 - the fetch: `index.crates.io` and `static.crates.io`;
-- the interface lookup: the network's RPC host.
+- the interface lookup: the network's RPC host. Testnet and mainnet are on the allow-list;
+  Futurenet isn't, so the gate refuses Futurenet lookups ("Futurenet isn't available on this
+  server").
 
 The proxy reads the TLS server name and forwards the connection only to a name on
 `EGRESS_ALLOW_HOSTS`. It resolves the name itself, refuses it if any of its addresses is private
