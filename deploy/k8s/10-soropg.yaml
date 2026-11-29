@@ -92,7 +92,7 @@ spec:
             - name: docker-data
               mountPath: /var/lib/docker
         - name: gate
-          image: ghcr.io/inferara/soropg-server@sha256:SERVER_DIGEST
+          image: ghcr.io/inferara/soropg-server@sha256:82d9790adfef0efbc97201394524c7c73795ef06cbedd00cb349703f5f48aff9
           restartPolicy: Always
           command: ["/usr/local/bin/soroban-playground", "--docker-gate", "/var/run/gate/gate.sock"]
           env:
@@ -190,7 +190,7 @@ spec:
               readOnly: true
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:SERVER_DIGEST
+          image: ghcr.io/inferara/soropg-server@sha256:82d9790adfef0efbc97201394524c7c73795ef06cbedd00cb349703f5f48aff9
           ports:
             - name: http
               containerPort: 8080

@@ -7,6 +7,11 @@
 #   KUBECONFIG=... deploy/k8s/apply.sh [--dry-run]
 set -euo pipefail
 
+case "${1:-}" in
+    "" | --dry-run) ;;
+    *) echo "usage: deploy/k8s/apply.sh [--dry-run]" >&2; exit 2 ;;
+esac
+
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/images.sh"
 manifest=$here/10-soropg.yaml
