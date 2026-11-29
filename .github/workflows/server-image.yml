@@ -88,7 +88,8 @@ jobs:
           docker rm -f server-smoke
       - name: The image's egress proxy refuses a bad allow-list and starts with a good one
         run: |
-          for bad in index.crates.io,ghcr.io api.github.com objects.githubusercontent.com index.crates.io,8.8.8.8 ""; do
+          for bad in index.crates.io,ghcr.io api.github.com objects.githubusercontent.com registry-1.docker.io \
+              x.blob.core.windows.net index.crates.io,8.8.8.8 ""; do
             rc=0
             timeout 20 docker run --rm --name egress-bad --entrypoint /usr/local/bin/soroban-playground \
               -e EGRESS_ALLOW_HOSTS="$bad" soropg-server:ci --egress-proxy || rc=$?

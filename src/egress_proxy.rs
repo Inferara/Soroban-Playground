@@ -15,7 +15,8 @@
 //! runs end to end between the container and the real host. Anything else is refused and
 //! logged (client address, name, reason), without the client's data.
 //!
-//! The allow-list never takes GitHub's names: nothing a job does needs them.
+//! The allow-list never takes the names in `REFUSED_SUFFIXES` (GitHub's, Docker's, Azure blob
+//! storage): nothing a job does needs them.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -40,7 +41,8 @@ const UPSTREAM_PORT: u16 = 443;
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
 const MAX_CONNECTIONS_CEILING: usize = 256;
 
-/// Names (and their subdomains) the allow-list refuses at startup.
+/// Names (and their subdomains) the allow-list refuses at startup. Keep this list in step with
+/// the domains the dev node's network sends out directly: update both together.
 pub const REFUSED_SUFFIXES: &[&str] = &[
     "github.com",
     "ghcr.io",
@@ -48,6 +50,9 @@ pub const REFUSED_SUFFIXES: &[&str] = &[
     "githubassets.com",
     "github.io",
     "githubapp.com",
+    "blob.core.windows.net",
+    "docker.io",
+    "docker.com",
 ];
 
 /// A host name as the proxy compares it: lowercase, without a trailing dot. Refuses IP
@@ -551,16 +556,18 @@ mod tests {
     }
 
     #[test]
-    fn the_allow_list_refuses_github_names() {
+    fn the_allow_list_refuses_github_docker_and_blob_storage_names() {
         for bad in [
             "github.com", "api.github.com", "GHCR.IO.", "ghcr.io", "objects.githubusercontent.com",
-            "pkg-containers.githubusercontent.com", "github.githubassets.com", "x.github.io", "githubapp.com",
+            "pkg-containers.githubusercontent.com", "actions.githubusercontent.com", "github.githubassets.com",
+            "x.github.io", "githubapp.com", "blob.core.windows.net", "someaccount.blob.core.windows.net",
+            "docker.io", "registry-1.docker.io", "docker.com", "download.docker.com",
         ] {
             let list = format!("index.crates.io,{bad}");
             assert!(AllowList::parse(&list).is_err(), "{bad} was allowed");
         }
         // Only the names and their subdomains, not lookalikes.
-        assert!(AllowList::parse("notgithub.com").is_ok());
+        assert!(AllowList::parse("notgithub.com, mydocker.io, core.windows.net").is_ok());
     }
 
     #[test]
