@@ -82,7 +82,9 @@ spec:
               ephemeral-storage: 2Gi
             limits:
               cpu: "4"
-              memory: 10Gi
+              # Three jobs of at most 2g each (a fetch takes 1g), a prune of 256m, and the
+              # daemon itself.
+              memory: 9728Mi
               ephemeral-storage: 42Gi
           volumeMounts:
             - name: docker-socket
@@ -97,19 +99,21 @@ spec:
             - name: DOCKER_HOST
               value: unix:///var/run/docker/docker.sock
             - name: SANDBOX_IMAGE
-              value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
+              value: ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb
             # One registry cache per sandbox image, so an image upgrade starts from that
             # image's crates.
             - name: SANDBOX_REGISTRY_VOLUME
-              value: soropg-registry-c524aedcd315
+              value: soropg-registry-e3cbc1255936
             - name: SANDBOX_REGISTRY_MAX_MB
               value: "5120"
             # The gate's own limits, whatever the server's queue does: two builds and an
-            # interface lookup at once, and no more than 24 requests open.
+            # interface lookup at once, and no more than 12 requests open. These are also the
+            # gate's ceilings: with them, its requests, results and docker CLI processes stay
+            # within 3/4 of its 768Mi (a unit test checks the sum).
             - name: GATE_MAX_JOBS
               value: "3"
             - name: GATE_MAX_CONNECTIONS
-              value: "24"
+              value: "12"
             - name: RUST_LOG
               value: info
           startupProbe:
@@ -134,7 +138,7 @@ spec:
               ephemeral-storage: 64Mi
             limits:
               cpu: 200m
-              memory: 256Mi
+              memory: 768Mi
               ephemeral-storage: 256Mi
           volumeMounts:
             - name: docker-socket
@@ -158,7 +162,7 @@ spec:
             - name: DOCKER_CONFIG
               value: /etc/docker-auth
             - name: SANDBOX_IMAGE
-              value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
+              value: ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb
           securityContext:
             runAsUser: 10001
             runAsGroup: 10001

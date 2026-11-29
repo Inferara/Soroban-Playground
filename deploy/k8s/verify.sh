@@ -29,6 +29,27 @@ for image in $(spec '{.spec.initContainers[*].image} {.spec.containers[*].image}
     case "$image" in *@sha256:*) pass "pinned: $image" ;; *) fail "not pinned by digest: $image" ;; esac
 done
 
+# --- The server and the gate run an image built from a commit on main, no older than
+# min_server_commit (images.sh). The image records its commit when it is built.
+. "$(dirname "$0")/images.sh"
+server_commit=$(in_server cat /usr/local/share/soropg-source-commit 2>/dev/null)
+gate_commit=$(kubectl -n "$ns" exec "$pod" -c gate -- cat /usr/local/share/soropg-source-commit 2>/dev/null)
+if ! [[ "$min_server_commit" =~ ^[0-9a-f]{40}$ ]]; then
+    fail "min_server_commit in images.sh is not set"
+elif ! [[ "$server_commit" =~ ^[0-9a-f]{40}$ ]]; then
+    fail "the server image doesn't say which commit it was built from (${server_commit:-nothing})"
+elif [ "$gate_commit" != "$server_commit" ]; then
+    fail "the gate runs commit ${gate_commit:-unknown}, the server $server_commit"
+elif ! git -C "$(dirname "$0")" fetch -q "$source_repo" "$source_branch" 2>/dev/null; then
+    fail "could not fetch $source_branch from $source_repo to check the server commit"
+elif ! git -C "$(dirname "$0")" merge-base --is-ancestor "$server_commit" FETCH_HEAD 2>/dev/null; then
+    fail "server commit $server_commit is not on $source_branch"
+elif ! git -C "$(dirname "$0")" merge-base --is-ancestor "$min_server_commit" "$server_commit"; then
+    fail "server commit $server_commit is older than $min_server_commit"
+else
+    pass "server and gate run commit $server_commit, on $source_branch and no older than ${min_server_commit:0:12}"
+fi
+
 # --- The Docker daemon listens on its unix socket only.
 if listening=$(in_dind netstat -ltn 2>&1); then
     tcp=$(printf '%s\n' "$listening" | awk '$1 ~ /^tcp/ {print $4}')

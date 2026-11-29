@@ -36,6 +36,10 @@ COPY --from=docs /src/docs/dist ./docs/dist
 RUN chmod 0755 /usr/local/bin/soropg-start \
     && groupadd --gid 10001 soropg \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin soropg
+# The commit the image was built from (the publish workflow passes it), so a running deployment
+# can be checked against it. Last, so a new commit only changes this one small layer.
+ARG SOURCE_COMMIT=unknown
+RUN echo "$SOURCE_COMMIT" > /usr/local/share/soropg-source-commit
 USER 10001:10001
 ENV HOME=/tmp \
     PORT=8080

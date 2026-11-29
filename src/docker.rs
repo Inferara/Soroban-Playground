@@ -56,8 +56,8 @@ const SCOUT_TOOLCHAIN: &str = "nightly-2025-08-07";
 /// Most output a sandbox job may produce. Beyond this the job is stopped. The stdout limit
 /// is for the base64 WASM; the stderr limit is for the build log, which is also all that is
 /// streamed to the page.
-const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
-const MAX_STDERR_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_STDERR_BYTES: usize = 2 * 1024 * 1024;
 
 /// The most files, and the most bytes in all files together, a project may have.
 const MAX_PROJECT_FILES: usize = 100;
@@ -123,7 +123,27 @@ impl Job {
             _ => env_secs("BUILD_TIMEOUT_SECS", DEFAULT_JOB_TIMEOUT_SECS),
         }
     }
+
+    /// The longest a job request can take within its own limits. The worst order: this job
+    /// checks the registry cache's size, finds it far past its cap, waits for the longest job
+    /// running to finish, prunes (and removes the prune container if that failed), then
+    /// fetches and runs. A job that waits behind another job's prune waits for less.
+    pub fn longest_run(self) -> Duration {
+        let size_check = Duration::from_secs(PRUNE_TIMEOUT_SECS);
+        let prune = Duration::from_secs(PRUNE_TIMEOUT_SECS) + REMOVE_INTERVAL * REMOVE_ATTEMPTS;
+        let fetch = Duration::from_secs(FETCH_TIMEOUT_SECS);
+        let longest_other = fetch + Job::Build.timeout().max(Job::Scout.timeout());
+        size_check + longest_other + prune + fetch + self.timeout()
+    }
 }
+
+/// The longest an interface lookup can take within its own limits.
+pub const INTERFACE_LONGEST_RUN: Duration = Duration::from_secs(INTERFACE_TIMEOUT_SECS);
+
+/// Docker CLI processes that remove containers of dropped jobs may run at once, so cancelled
+/// jobs can't start an unbounded number of them.
+pub(crate) const MAX_CLEANUP_PROCESSES: usize = 2;
+static CLEANUP_PROCESSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CLEANUP_PROCESSES);
 
 /// What a finished job produced. `output` is everything the job printed; `wasm` is the built
 /// contract for `Job::Build`.
@@ -190,9 +210,25 @@ fn container_name() -> String {
 /// Stops the named sandbox container if the job ends any way other than normally: a timeout,
 /// or the request being dropped because the user went away. Without this the container would
 /// keep using CPU after its build-queue slot was handed to the next job.
+/// What a job holds until every container it started is gone, removal included. The gate
+/// puts the job's slot here, so a cancelled job's containers count against the job limit
+/// until they are removed.
+pub type JobHold = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+tokio::task_local! {
+    pub static JOB_HOLD: JobHold;
+}
+
+/// The hold of the job this task runs, if any.
+pub fn current_job_hold() -> Option<JobHold> {
+    JOB_HOLD.try_with(|hold| hold.clone()).ok()
+}
+
 struct ContainerGuard {
     name: String,
     armed: bool,
+    /// Kept until the container is gone.
+    hold: Option<JobHold>,
 }
 
 impl ContainerGuard {
@@ -200,11 +236,18 @@ impl ContainerGuard {
         Self {
             name: name.to_string(),
             armed: true,
+            hold: current_job_hold(),
         }
     }
 
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    #[cfg(test)]
+    fn disarmed(mut self) -> Self {
+        self.disarm();
+        self
     }
 }
 
@@ -214,9 +257,13 @@ impl Drop for ContainerGuard {
             return;
         }
         let name = self.name.clone();
+        let hold = self.hold.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(async move { remove_container_until_gone(&name).await });
+                handle.spawn(async move {
+                    remove_container_until_gone(&name).await;
+                    drop(hold);
+                });
             }
             Err(_) => {
                 let _ = blocking_docker_command()
@@ -260,14 +307,21 @@ async fn container_exists(name: &str) -> Option<bool> {
 async fn remove_container_until_gone(name: &str) {
     let mut gone_checks = 0;
     for _ in 0..REMOVE_ATTEMPTS {
-        let _ = docker_command()
-            .args(["rm", "--force", "--volumes", name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        {
+            let _process = CLEANUP_PROCESSES.acquire().await;
+            let _ = docker_command()
+                .args(["rm", "--force", "--volumes", name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
         tokio::time::sleep(REMOVE_INTERVAL).await;
-        match container_exists(name).await {
+        let exists = {
+            let _process = CLEANUP_PROCESSES.acquire().await;
+            container_exists(name).await
+        };
+        match exists {
             // Gone twice in a row: the daemon is not still creating it.
             Some(false) => {
                 gone_checks += 1;
@@ -600,8 +654,8 @@ impl Project {
     }
 
     /// A project as the gate receives it from the server: already prepared, checked again here
-    /// for everything that matters to the sandbox (paths, toolchain files, sizes, dependency
-    /// sources, the contract name, which ends up in the job's script).
+    /// for everything that matters to the sandbox (paths, toolchain files, sizes, file contents,
+    /// dependency sources, the contract name, which ends up in the job's script).
     pub fn from_gate_request(files: Vec<(String, String)>, contract_name: &str) -> Result<Self, String> {
         let name_ok = !contract_name.is_empty()
             && contract_name.len() <= 64
@@ -616,6 +670,7 @@ impl Project {
         if total > MAX_PROJECT_BYTES {
             return Err(format!("A project may be at most {} MB in total.", MAX_PROJECT_BYTES / (1024 * 1024)));
         }
+        let package_name_line = format!("name = \"{}\"", to_snake_case(contract_name));
         let mut seen = std::collections::HashSet::new();
         for (path, content) in &files {
             if !is_safe_relative_path(path) {
@@ -626,6 +681,16 @@ impl Project {
             }
             if is_forbidden_file(path) {
                 return Err(format!("{} is not supported here.", path));
+            }
+            // The same text the server checked: its Cargo.toml as it was before `prepare` filled
+            // in the package name.
+            let checked = if path == "Cargo.toml" {
+                std::borrow::Cow::Owned(content.replace(&package_name_line, "name = \"project\""))
+            } else {
+                std::borrow::Cow::Borrowed(content.as_str())
+            };
+            if !is_safe_file_content(&checked) {
+                return Err(format!("Unsafe content detected in file: {}", path));
             }
             if is_manifest(path) {
                 check_dependency_sources(path, content)?;
@@ -1648,6 +1713,36 @@ mod tests {
         files.insert("Cargo.toml".to_string(), cargo.to_string());
         files.insert("src/lib.rs".to_string(), "#[contract]\npub struct A;".to_string());
         files
+    }
+
+    #[tokio::test]
+    async fn containers_keep_the_hold_of_the_job_that_started_them() {
+        assert!(ContainerGuard::new("soropg-none").disarmed().hold.is_none());
+        let hold: JobHold = std::sync::Arc::new(());
+        let guard = JOB_HOLD.scope(hold.clone(), async { ContainerGuard::new("soropg-none").disarmed() }).await;
+        assert!(guard.hold.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, &hold)));
+        drop(guard);
+        assert_eq!(std::sync::Arc::strong_count(&hold), 1, "a finished container lets go of it");
+    }
+
+    #[test]
+    fn the_gate_accepts_what_the_server_prepared() {
+        // UnsafeVault becomes the package name unsafe_vault, which the content check would
+        // refuse if it ran on the filled-in Cargo.toml.
+        for code in ["#[contract]\npub struct UnsafeVault;", "#[contract]\npub struct Vault;"] {
+            let mut files = HashMap::new();
+            files.insert("Cargo.toml".to_string(), include_str!("../frontend/templates/Cargo.toml").to_string());
+            files.insert("src/lib.rs".to_string(), code.to_string());
+            let project = Project::prepare(code, Some(files)).unwrap();
+            let again = Project::from_gate_request(project.files.clone(), &project.contract_name).unwrap();
+            assert_eq!(again.wasm_name(), project.wasm_name());
+        }
+        // Content the server refuses is still refused by the gate.
+        let mut files = HashMap::new();
+        files.insert("Cargo.toml".to_string(), include_str!("../frontend/templates/Cargo.toml").to_string());
+        files.insert("src/lib.rs".to_string(), "fn f() { std::process::exit(0) }".to_string());
+        let files: Vec<(String, String)> = files.into_iter().collect();
+        assert!(Project::from_gate_request(files, "A").is_err());
     }
 
     #[test]
