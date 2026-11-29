@@ -67,13 +67,11 @@ else
     fail "no user namespace remap (uid_map: $map)"
 fi
 
-# --- The server container holds no registry credential: nothing mounted from the secret,
-# no docker config in the environment or the usual places.
+# --- The server container holds no registry credential: the pod mounts no secret, and there
+# is no docker config in the server's environment or the usual places.
 server_mounts=$(spec '{.spec.containers[?(@.name=="server")].volumeMounts[*].name}')
-case " $server_mounts " in
-    *" registry-auth "*) fail "the server mounts the registry secret" ;;
-    *) pass "the server mounts no registry secret (mounts: $server_mounts)" ;;
-esac
+secret_volumes=$(spec '{.spec.volumes[?(@.secret)].name}')
+if [ -z "$secret_volumes" ]; then pass "the pod mounts no secret"; else fail "the pod mounts secrets: $secret_volumes"; fi
 found=$(in_server sh -c 'env | grep -E "^DOCKER_(CONFIG|AUTH)" ; for d in /etc/docker-auth /tmp/.docker /root/.docker /home/*/.docker; do [ -e "$d" ] && echo "$d"; done; true' 2>&1)
 if [ -z "$found" ]; then pass "no docker config or credential path in the server container"; else fail "credential traces in the server container: $found"; fi
 

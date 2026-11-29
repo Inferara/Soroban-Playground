@@ -17,10 +17,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 ## Deploying
 
 1. `kubectl apply -f deploy/k8s/00-namespace.yaml`
-2. Create the registry pull secret by hand. It's never kept in these files. It must be a
-   `kubernetes.io/dockerconfigjson` secret named `ghcr-pull`, holding a token with
-   `read:packages` only. Only the `puller` init container mounts it, and kubelet uses it to
-   pull the server image.
+2. The images on ghcr.io are public, so there is no pull secret to create.
 3. `10-soropg.yaml` pins the image digests the publish runs on main reported ("Published
    ghcr.io/...@sha256:..." in the run summary). To upgrade, replace both digests, and the
    first 12 characters of the sandbox digest in `SANDBOX_REGISTRY_VOLUME`, which names its
@@ -65,8 +62,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
   Closing a connection, not reading the output for 30 seconds, or not taking all of it by the
   request's deadline (the longest its job can run, plus a minute) stops that job's container.
   The job's slot stays taken until its containers are removed.
-- **puller** pulls the sandbox image by digest into dind, using the registry secret, then
-  exits.
+- **puller** pulls the sandbox image by digest into dind, then exits.
 - **server** starts once the puller is done.
   - No credential and no Docker socket: it sends its sandbox work to the gate
     (`SANDBOX_GATE_SOCKET`) and never talks to Docker. It runs as uid 10001 with a read-only

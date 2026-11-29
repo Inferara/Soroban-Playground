@@ -2,8 +2,7 @@
 # Applies the IDE's network policies and pod to the cluster it is meant for, after checking
 # that 10-soropg.yaml is ready to deploy: every image pinned by a real digest, the gate and the
 # puller on the same sandbox image, the registry volume named after it, and a minimum server
-# commit set in images.sh. The namespace (00-namespace.yaml) and the pull secret are set up
-# once, by hand.
+# commit set in images.sh. The namespace (00-namespace.yaml) is set up once, by hand.
 #
 # It only runs against an explicit kubeconfig (KUBECONFIG, one file, never one named for
 # production) whose API server is the one named in DEPLOY_API_SERVER, and only into the
