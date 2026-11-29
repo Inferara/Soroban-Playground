@@ -79,7 +79,7 @@ RUN set -eux; \
     mkdir -p /target/release; \
     cp -f /opt/scout-prebuilt/scout-driver /opt/scout-prebuilt/detector-helper /target/release/; \
     use_template() { \
-        rm -rf /workspace/project; cp -r /templates/$1 /workspace/project; cd /workspace/project; \
+        rm -rf /workspace/project; mkdir -p /workspace; cp -r /templates/$1 /workspace/project; cd /workspace/project; \
         sed -i 's/^name = "project"$/name = "example_contract"/' Cargo.toml; \
         grep -qx 'name = "example_contract"' Cargo.toml; \
     }; \

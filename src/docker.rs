@@ -457,22 +457,25 @@ const FETCH_SCRIPT: &str = concat!(
     "\"$(rustup which cargo)\" fetch --quiet 1>&2"
 );
 
-/// Keeps the shared cache under REGISTRY_MAX_MB: removes the oldest unpacked crates (and their
-/// downloads) until it is below 80% of the cap, except the ones the image came with. Runs only
-/// while no job uses the registry; a crate a later project needs is fetched again.
+/// Keeps the shared cache under REGISTRY_MAX_MB. Does nothing while the cache is within the cap;
+/// past it, removes the oldest unpacked crates (and their downloads) until the cache is below
+/// 80% of the cap, except the ones the image came with. Runs only while no job uses the
+/// registry; a crate a later project needs is fetched again. REGISTRY_DIR and
+/// REGISTRY_BASELINE are only set by tests.
 const PRUNE_SCRIPT: &str = concat!(
     "set -eu; ",
-    r#"used=$(du -sk /cargo-registry 2>/dev/null | cut -f1); max=$((REGISTRY_MAX_MB * 1024)); "#,
+    r#"reg=${REGISTRY_DIR:-/cargo-registry}; baseline=${REGISTRY_BASELINE:-/opt/registry-baseline.txt}; "#,
+    r#"used=$(du -sk "$reg" 2>/dev/null | cut -f1); max=$((REGISTRY_MAX_MB * 1024)); "#,
     r#"if [ "$used" -gt "$max" ]; then "#,
     r#"echo "Pruning the crate cache ($((used / 1024)) MB)"; "#,
-    r#"keep=$(cat /opt/registry-baseline.txt 2>/dev/null || true); "#,
-    r#"find /cargo-registry/registry/src -mindepth 2 -maxdepth 2 -type d -printf '%T@ %p\n' | sort -n | "#,
+    r#"keep=$(cat "$baseline" 2>/dev/null || true); "#,
+    r#"find "$reg/registry/src" -mindepth 2 -maxdepth 2 -type d -printf '%T@ %p\n' | sort -n | "#,
     r#"while read -r _ dir; do "#,
     r#"[ "$used" -le $((max * 8 / 10)) ] && break; "#,
     r#"crate=${dir##*/}; "#,
     r#"if printf '%s\n' "$keep" | grep -qxF -- "$crate"; then continue; fi; "#,
     r#"index=${dir%/*}; index=${index##*/}; "#,
-    r#"file=/cargo-registry/registry/cache/$index/$crate.crate; "#,
+    r#"file=$reg/registry/cache/$index/$crate.crate; "#,
     r#"size=$(du -skc "$dir" "$file" 2>/dev/null | tail -n 1 | cut -f1); "#,
     r#"rm -rf "$dir" "$file"; used=$((used - size)); "#,
     r#"done; fi"#
@@ -1484,6 +1487,65 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1), "the prune must not wait for the job");
         assert!(LAST_PRUNE_CHECK.lock().unwrap().is_none(), "the next start tries again");
         drop(job);
+    }
+
+    /// Runs the prune script on a made-up registry: the baseline crate `base-1` (oldest,
+    /// 1000 KB) and the crates `a-1` (800 KB), `b-1` (800 KB) and `c-1` (100 KB, newest).
+    /// Returns what it printed and the crates left.
+    #[cfg(unix)]
+    fn prune_fake_registry(max_mb: u64) -> (String, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("soropg-prune-{}", uuid::Uuid::new_v4().simple()));
+        let setup = r#"set -eu
+for c in base-1:1000:2001-01-01 a-1:800:2002-01-01 b-1:800:2003-01-01 c-1:100:2004-01-01; do
+  name=${c%%:*}; rest=${c#*:}; kb=${rest%%:*}; when=${rest#*:}
+  mkdir -p "$1/registry/src/idx/$name" "$1/registry/cache/idx"
+  head -c $((kb * 1024)) /dev/zero > "$1/registry/src/idx/$name/blob"
+  printf x > "$1/registry/cache/idx/$name.crate"
+  touch -d "$when" "$1/registry/src/idx/$name"
+done
+echo base-1 > "$1/baseline.txt""#;
+        let made = std::process::Command::new("bash")
+            .args(["-c", setup, "setup"])
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let run = std::process::Command::new("bash")
+            .args(["-c", PRUNE_SCRIPT])
+            .env("REGISTRY_DIR", &dir)
+            .env("REGISTRY_BASELINE", dir.join("baseline.txt"))
+            .env("REGISTRY_MAX_MB", max_mb.to_string())
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let mut left: Vec<String> = std::fs::read_dir(dir.join("registry/src/idx"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        for name in &left {
+            assert!(dir.join(format!("registry/cache/idx/{name}.crate")).exists(), "{name}'s download stays");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        (String::from_utf8_lossy(&run.stdout).to_string(), left)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn under_the_cap_nothing_is_pruned() {
+        let (said, left) = prune_fake_registry(10);
+        assert_eq!(said, "");
+        assert_eq!(left, vec!["a-1", "b-1", "base-1", "c-1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn over_the_cap_the_oldest_go_until_80_percent() {
+        // About 2.7 MB against a 2 MB cap: a-1 and b-1 go (down to about 1.1 MB, below the
+        // 1.6 MB mark); the baseline crate and the newest crate stay.
+        let (said, left) = prune_fake_registry(2);
+        assert!(said.contains("Pruning"), "{said}");
+        assert_eq!(left, vec!["base-1", "c-1"]);
     }
 
     #[test]
