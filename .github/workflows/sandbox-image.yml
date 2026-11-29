@@ -40,6 +40,8 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/inferara/soropg-sandbox
+  # What the loader image (below) starts from: the docker CLI, pinned.
+  LOADER_BASE: docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d
 
 jobs:
   build:
@@ -109,7 +111,7 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       packages: write
     steps:
@@ -140,3 +142,38 @@ jobs:
           digest=$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/push.log" | tail -n 1 | cut -d' ' -f2)
           test -n "$digest"
           echo "Published $IMAGE@$digest (sha-$GITHUB_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build and check the loader image
+        # The same image saved as files inside an image (tag load-sha-<commit>), for a cluster
+        # whose IDE pod loads the sandbox image from a file instead of pulling it:
+        #   tar -cf - -C /sandbox . | docker load
+        # One layer per saved blob. The check loads it back through this runner's Docker and
+        # compares the image ID.
+        env:
+          TESTED: ${{ needs.build.outputs.image-id }}
+        run: |
+          df -h / /mnt
+          work=/mnt/sandbox-load
+          sudo mkdir -p "$work/oci" && sudo chown -R "$USER" "$work"
+          docker save "$IMAGE:sha-$GITHUB_SHA" | tar -x -C "$work/oci"
+          config=$(jq -r '.[0].Config' "$work/oci/manifest.json")
+          echo "The loader loads image config sha256:${config##*/}" | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "FROM $LOADER_BASE"
+            for f in "$work"/oci/*; do [ -f "$f" ] && echo "COPY oci/${f##*/} /sandbox/"; done
+            for blob in "$work"/oci/blobs/sha256/*; do echo "COPY oci/blobs/sha256/${blob##*/} /sandbox/blobs/sha256/"; done
+          } > "$work/Dockerfile"
+          docker build --quiet --tag "$IMAGE:load-sha-$GITHUB_SHA" "$work"
+          rm -rf "$work"
+          docker image rm "$IMAGE:sha-$GITHUB_SHA" wasm_sandbox:ci
+          docker image inspect "$TESTED" >/dev/null 2>&1 && docker image rm "$TESTED"
+          docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock --entrypoint sh \
+            "$IMAGE:load-sha-$GITHUB_SHA" -c 'tar -cf - -C /sandbox . | docker load --quiet'
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE:sha-$GITHUB_SHA")" = "$TESTED"
+          docker image rm "$IMAGE:sha-$GITHUB_SHA"
+          df -h / /mnt
+      - name: Push the loader image
+        run: |
+          docker push "$IMAGE:load-sha-$GITHUB_SHA" | tee "$RUNNER_TEMP/push-load.log"
+          digest=$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/push-load.log" | tail -n 1 | cut -d' ' -f2)
+          test -n "$digest"
+          echo "Published loader $IMAGE@$digest (load-sha-$GITHUB_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"
