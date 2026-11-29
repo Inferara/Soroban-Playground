@@ -9,9 +9,10 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | `10-soropg.yaml` | the IDE pod (dind and Docker gate sidecars, image puller, server), its Service and Ingress |
 | `20-network-policies.yaml` | who may reach the pod (Traefik only) and where it may connect (DNS, public HTTPS) |
 | `images.sh` | where images come from, and the oldest server commit that may be deployed |
-| `apply.sh` | checks that `10-soropg.yaml` is ready to deploy, then applies it and the network policies |
+| `apply.sh` | checks that `10-soropg.yaml` is ready to deploy and runs a server-side dry run; with `--apply`, then applies it and the network policies |
 | `verify.sh` | checks a running deployment |
 | `load-check.sh` | checks from outside that client addresses can't be claimed and that real clients are told apart, and puts the node under load |
+| `CHECKS.md` | what `verify.sh` and `load-check.sh` reported on the deployed IDE |
 
 ## Deploying
 
