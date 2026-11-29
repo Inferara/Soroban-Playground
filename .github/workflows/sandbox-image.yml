@@ -31,7 +31,9 @@ permissions:
 
 concurrency:
   group: sandbox-image-${{ github.ref }}
-  cancel-in-progress: true
+  # Only pull request runs are cancelled by a newer push; a run on main always finishes, so
+  # its publish can't be cut short.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/inferara/soropg-sandbox

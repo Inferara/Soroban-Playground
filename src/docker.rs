@@ -847,7 +847,7 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
     let Some(mut claim) = PruneCheckClaim::take(config.registry_prune_every) else {
         return;
     };
-    let _exclusive = match REGISTRY_IN_USE.try_write() {
+    let exclusive = match REGISTRY_IN_USE.try_write() {
         Ok(exclusive) => exclusive,
         Err(_) => {
             let size_kb = registry_size_kb(config).await;
@@ -868,6 +868,31 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
             }
         }
     };
+    let config = config.clone();
+    hold_until_done(exclusive, claim, async move { prune_registry(&config).await }).await;
+}
+
+/// Runs `work` holding the registry exclusively, in a task of its own: if the job that started
+/// it goes away, the work still runs to its end and the lock is released only then. The check
+/// counts as done once the work has finished.
+async fn hold_until_done<F>(
+    exclusive: tokio::sync::RwLockWriteGuard<'static, ()>,
+    mut claim: PruneCheckClaim,
+    work: F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let task = tokio::spawn(async move {
+        work.await;
+        claim.keep();
+        drop(exclusive);
+    });
+    let _ = task.await;
+}
+
+/// Prunes the registry cache in a container of its own, and makes sure that container is gone
+/// before returning.
+async fn prune_registry(config: &SandboxConfig) {
     let name = container_name();
     let mut args = isolation_args(&name, &PRUNE_LIMITS, SANDBOX_TOOLCHAIN);
     args.extend(
@@ -890,9 +915,12 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
             }
         }
         Ok(run) => tracing::warn!(status = %run.status, stderr = %String::from_utf8_lossy(&run.stderr), "registry prune failed"),
-        Err(error) => tracing::warn!(%error, "registry prune failed"),
+        Err(error) => {
+            tracing::warn!(%error, "registry prune failed");
+            // Stopped (timeout or output limit): wait until the container is really gone.
+            remove_container_until_gone(&name).await;
+        }
     }
-    claim.keep();
 }
 
 /// The registry cache's size in KB, read in a container that only looks at it.
@@ -1598,6 +1626,30 @@ mod tests {
         assert!(PruneCheckClaim::take(Duration::from_secs(600)).is_none(), "not due again yet");
         *LAST_PRUNE_CHECK.lock().unwrap() = None;
         drop(job);
+    }
+
+    #[tokio::test]
+    async fn a_prune_keeps_the_registry_until_it_is_done_even_if_its_job_goes_away() {
+        let _turn = PRUNE_TEST_TURN.lock().await;
+        *LAST_PRUNE_CHECK.lock().unwrap() = None;
+        let claim = PruneCheckClaim::take(Duration::from_secs(600)).expect("the check is due");
+        let exclusive = REGISTRY_IN_USE.try_write().expect("nothing else uses the registry");
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let pruning = hold_until_done(exclusive, claim, async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = done_tx.send(());
+        });
+
+        // The job that started the prune goes away early.
+        assert!(tokio::time::timeout(Duration::from_millis(50), pruning).await.is_err());
+        assert!(REGISTRY_IN_USE.try_read().is_err(), "the prune still holds the registry");
+
+        done_rx.await.expect("the prune ran to its end");
+        let _job = tokio::time::timeout(Duration::from_secs(2), REGISTRY_IN_USE.read())
+            .await
+            .expect("the registry is free once the prune is done");
+        assert!(LAST_PRUNE_CHECK.lock().unwrap().is_some(), "the finished check is kept");
+        *LAST_PRUNE_CHECK.lock().unwrap() = None;
     }
 
     /// Runs the prune script on a made-up registry: the baseline crate `base-1` (oldest,

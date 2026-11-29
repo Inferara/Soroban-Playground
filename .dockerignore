@@ -8,5 +8,5 @@ mcp
 .env
 **/.env
 **/.env.*
-*.pem
-*.key
+**/*.pem
+**/*.key
