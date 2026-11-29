@@ -1,5 +1,7 @@
 # Server image: the Rust server, the frontend and the built docs, plus the docker CLI the server
-# uses to start sandbox containers on the daemon that DOCKER_HOST points at.
+# uses to start sandbox containers on the daemon that DOCKER_HOST points at. The same binary,
+# started with --docker-gate, is the Docker gate that runs next to the server (see src/gate.rs
+# and deploy/k8s).
 #
 # Nothing secret goes into this image: keys come from the environment at run time. The publish
 # workflow scans every image for secrets before pushing it.

@@ -13,6 +13,7 @@ on:
       - frontend/templates/**
       - src/docker.rs
       - src/sandbox_tests.rs
+      - src/gate.rs
       - scripts/scan-image-secrets.sh
       - .github/workflows/sandbox-image.yml
   push:
@@ -22,6 +23,7 @@ on:
       - frontend/templates/**
       - src/docker.rs
       - src/sandbox_tests.rs
+      - src/gate.rs
       - scripts/scan-image-secrets.sh
       - .github/workflows/sandbox-image.yml
   workflow_dispatch:
@@ -30,8 +32,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: sandbox-image-${{ github.ref }}
-  cancel-in-progress: true
+  # On main each commit gets its own group, so a queued publish is never dropped for a newer one.
+  group: sandbox-image-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # Only pull request runs are cancelled by a newer push; a run on main always finishes, so
+  # its publish can't be cut short.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/inferara/soropg-sandbox
@@ -66,7 +71,7 @@ jobs:
           cache-to: type=gha,mode=max
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Sandbox isolation tests
+      - name: Sandbox isolation tests (and a job through the Docker gate)
         env:
           SANDBOX_IMAGE: wasm_sandbox:ci
         run: cargo test -- --ignored --test-threads=1 --nocapture sandbox_
@@ -131,6 +136,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
         run: |
-          docker push "$IMAGE:sha-$GITHUB_SHA"
-          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GITHUB_SHA")
-          echo "Published $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker push "$IMAGE:sha-$GITHUB_SHA" | tee "$RUNNER_TEMP/push.log"
+          digest=$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/push.log" | tail -n 1 | cut -d' ' -f2)
+          test -n "$digest"
+          echo "Published $IMAGE@$digest (sha-$GITHUB_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"

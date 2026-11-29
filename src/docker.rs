@@ -219,7 +219,7 @@ impl Drop for ContainerGuard {
                 handle.spawn(async move { remove_container_until_gone(&name).await });
             }
             Err(_) => {
-                let _ = std::process::Command::new("docker")
+                let _ = blocking_docker_command()
                     .args(["rm", "--force", "--volumes", &name])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -227,6 +227,14 @@ impl Drop for ContainerGuard {
             }
         }
     }
+}
+
+fn docker_command() -> tokio::process::Command {
+    tokio::process::Command::new("docker")
+}
+
+fn blocking_docker_command() -> std::process::Command {
+    std::process::Command::new("docker")
 }
 
 /// Label on every sandbox container, so leftovers can be found after a restart.
@@ -238,7 +246,7 @@ const REMOVE_ATTEMPTS: u32 = 15;
 const REMOVE_INTERVAL: Duration = Duration::from_secs(2);
 
 async fn container_exists(name: &str) -> Option<bool> {
-    let output = tokio::process::Command::new("docker")
+    let output = docker_command()
         .args(["ps", "--all", "--quiet", "--filter", &format!("name=^{}$", name)])
         .output()
         .await
@@ -252,7 +260,7 @@ async fn container_exists(name: &str) -> Option<bool> {
 async fn remove_container_until_gone(name: &str) {
     let mut gone_checks = 0;
     for _ in 0..REMOVE_ATTEMPTS {
-        let _ = tokio::process::Command::new("docker")
+        let _ = docker_command()
             .args(["rm", "--force", "--volumes", name])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -277,7 +285,7 @@ async fn remove_container_until_gone(name: &str) {
 /// restart), which would otherwise keep using CPU outside the build queue, and their volumes.
 pub async fn remove_leftover_sandboxes() {
     remove_leftover_containers().await;
-    let _ = tokio::process::Command::new("docker")
+    let _ = docker_command()
         .args(["volume", "prune", "--force", "--filter", &format!("label={}", SANDBOX_LABEL)])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -286,7 +294,7 @@ pub async fn remove_leftover_sandboxes() {
 }
 
 async fn remove_leftover_containers() {
-    let output = match tokio::process::Command::new("docker")
+    let output = match docker_command()
         .args(["ps", "--all", "--quiet", "--filter", &format!("label={}", SANDBOX_LABEL)])
         .output()
         .await
@@ -305,7 +313,7 @@ async fn remove_leftover_containers() {
         return;
     }
     tracing::info!(count = ids.len(), "removing leftover sandbox containers");
-    let _ = tokio::process::Command::new("docker")
+    let _ = docker_command()
         .args(["rm", "--force", "--volumes"])
         .args(&ids)
         .stdout(Stdio::null())
@@ -591,6 +599,49 @@ impl Project {
         false
     }
 
+    /// A project as the gate receives it from the server: already prepared, checked again here
+    /// for everything that matters to the sandbox (paths, toolchain files, sizes, dependency
+    /// sources, the contract name, which ends up in the job's script).
+    pub fn from_gate_request(files: Vec<(String, String)>, contract_name: &str) -> Result<Self, String> {
+        let name_ok = !contract_name.is_empty()
+            && contract_name.len() <= 64
+            && contract_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !name_ok {
+            return Err("not a contract name".into());
+        }
+        if files.len() > MAX_PROJECT_FILES {
+            return Err(format!("A project may have at most {} files.", MAX_PROJECT_FILES));
+        }
+        let total: usize = files.iter().map(|(p, c)| p.len() + c.len()).sum();
+        if total > MAX_PROJECT_BYTES {
+            return Err(format!("A project may be at most {} MB in total.", MAX_PROJECT_BYTES / (1024 * 1024)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (path, content) in &files {
+            if !is_safe_relative_path(path) {
+                return Err(format!("Invalid filename: {}", path));
+            }
+            if !seen.insert(path.as_str()) {
+                return Err(format!("Duplicate file: {}", path));
+            }
+            if is_forbidden_file(path) {
+                return Err(format!("{} is not supported here.", path));
+            }
+            if is_manifest(path) {
+                check_dependency_sources(path, content)?;
+            }
+        }
+        if !files.iter().any(|(p, _)| p == "Cargo.toml") {
+            return Err("Cargo.toml file is required but not provided".into());
+        }
+        Ok(Self {
+            files,
+            contract_name: contract_name.to_string(),
+            #[cfg(test)]
+            send_toolchain_files: false,
+        })
+    }
+
     pub fn wasm_name(&self) -> String {
         to_snake_case(&self.contract_name)
     }
@@ -721,7 +772,12 @@ async fn run_process(
     limits: OutputLimits,
 ) -> Result<ContainerRun, String> {
     let mut guard = ContainerGuard::new(name);
-    let mut child = tokio::process::Command::new(program)
+    let mut command = if program == "docker" {
+        docker_command()
+    } else {
+        tokio::process::Command::new(program)
+    };
+    let mut child = command
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -847,7 +903,7 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
     let Some(mut claim) = PruneCheckClaim::take(config.registry_prune_every) else {
         return;
     };
-    let _exclusive = match REGISTRY_IN_USE.try_write() {
+    let exclusive = match REGISTRY_IN_USE.try_write() {
         Ok(exclusive) => exclusive,
         Err(_) => {
             let size_kb = registry_size_kb(config).await;
@@ -868,6 +924,31 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
             }
         }
     };
+    let config = config.clone();
+    hold_until_done(exclusive, claim, async move { prune_registry(&config).await }).await;
+}
+
+/// Runs `work` holding the registry exclusively, in a task of its own: if the job that started
+/// it goes away, the work still runs to its end and the lock is released only then. The check
+/// counts as done once the work has finished.
+async fn hold_until_done<F>(
+    exclusive: tokio::sync::RwLockWriteGuard<'static, ()>,
+    mut claim: PruneCheckClaim,
+    work: F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let task = tokio::spawn(async move {
+        work.await;
+        claim.keep();
+        drop(exclusive);
+    });
+    let _ = task.await;
+}
+
+/// Prunes the registry cache in a container of its own, and makes sure that container is gone
+/// before returning.
+async fn prune_registry(config: &SandboxConfig) {
     let name = container_name();
     let mut args = isolation_args(&name, &PRUNE_LIMITS, SANDBOX_TOOLCHAIN);
     args.extend(
@@ -890,9 +971,12 @@ async fn prune_registry_if_idle(config: &SandboxConfig) {
             }
         }
         Ok(run) => tracing::warn!(status = %run.status, stderr = %String::from_utf8_lossy(&run.stderr), "registry prune failed"),
-        Err(error) => tracing::warn!(%error, "registry prune failed"),
+        Err(error) => {
+            tracing::warn!(%error, "registry prune failed");
+            // Stopped (timeout or output limit): wait until the container is really gone.
+            remove_container_until_gone(&name).await;
+        }
     }
-    claim.keep();
 }
 
 /// The registry cache's size in KB, read in a container that only looks at it.
@@ -957,9 +1041,31 @@ async fn fetch_dependencies(
     }
 }
 
-/// Runs a build, test or Scout job. Streams the job's output to `tx` while it runs (if given)
-/// and returns everything it printed plus, for builds, the WASM.
+/// Runs a build, test or Scout job: through the gate when one is configured
+/// (`SANDBOX_GATE_SOCKET`), otherwise here. Streams the job's output to `tx` while it runs (if
+/// given) and returns everything it printed plus, for builds, the WASM.
 pub async fn run_contract_job(
+    job: Job,
+    project: &Project,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+) -> Result<JobOutput, String> {
+    if let Some(socket) = crate::gate::socket_from_env() {
+        let request = crate::gate::GateRequest::Job {
+            kind: job.into(),
+            contract_name: project.contract_name.clone(),
+            files: project.files.clone(),
+            stream: tx.is_some(),
+        };
+        return match crate::gate::call_socket(&socket, &request, tx).await? {
+            crate::gate::Done::Job(output) => Ok(output),
+            crate::gate::Done::Interface(_) => Err("unexpected reply from the sandbox".into()),
+        };
+    }
+    run_contract_job_locally(job, project, tx).await
+}
+
+/// Runs a job with the sandbox runner in this process (the gate, or a server with no gate).
+pub async fn run_contract_job_locally(
     job: Job,
     project: &Project,
     tx: Option<mpsc::UnboundedSender<Bytes>>,
@@ -1036,8 +1142,65 @@ pub async fn run_contract_job_with(
     Ok(JobOutput { output, wasm })
 }
 
+/// The networks a contract interface can be looked up on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterfaceNetwork {
+    Testnet,
+    Futurenet,
+    Mainnet,
+}
+
+impl InterfaceNetwork {
+    /// The page's names for the networks ("public" is mainnet).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "testnet" => Some(Self::Testnet),
+            "futurenet" => Some(Self::Futurenet),
+            "public" | "mainnet" => Some(Self::Mainnet),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Testnet => "testnet",
+            Self::Futurenet => "futurenet",
+            Self::Mainnet => "public",
+        }
+    }
+
+    fn cli_args(self) -> &'static str {
+        match self {
+            Self::Testnet => "testnet",
+            Self::Futurenet => "futurenet --rpc-url https://rpc-futurenet.stellar.org --network-passphrase \"Test SDF Future Network ; October 2022\"",
+            Self::Mainnet => "mainnet --rpc-url https://mainnet.sorobanrpc.com --network-passphrase \"Public Global Stellar Network ; September 2015\"",
+        }
+    }
+}
+
+/// Looks up a deployed contract's interface: through the gate when one is configured
+/// (`SANDBOX_GATE_SOCKET`), otherwise here.
+pub async fn run_contract_interface(network: InterfaceNetwork, contract_id: &str) -> Result<Vec<u8>, String> {
+    if let Some(socket) = crate::gate::socket_from_env() {
+        let request = crate::gate::GateRequest::Interface {
+            network: network.name().to_string(),
+            contract_id: contract_id.to_string(),
+        };
+        return match crate::gate::call_socket(&socket, &request, None).await? {
+            crate::gate::Done::Interface(output) => Ok(output),
+            crate::gate::Done::Job(_) => Err("unexpected reply from the sandbox".into()),
+        };
+    }
+    run_contract_interface_locally(network, contract_id).await
+}
+
 /// Looks up a deployed contract's interface. Needs network (Stellar RPC); runs no project code.
-pub async fn run_contract_interface(network_args: &str, contract_id: &str) -> Result<Vec<u8>, String> {
+/// The contract id must already be checked (the gate checks it; so does the interface route).
+pub async fn run_contract_interface_locally(network: InterfaceNetwork, contract_id: &str) -> Result<Vec<u8>, String> {
+    if !(contract_id.len() == 56 && contract_id.chars().all(|c| c.is_ascii_alphanumeric())) {
+        return Err("not a contract id".into());
+    }
+    let network_args = network.cli_args();
     let config = SandboxConfig::from_env();
     let name = container_name();
     let mut args = isolation_args(&name, &INTERFACE_LIMITS, SANDBOX_TOOLCHAIN);
@@ -1598,6 +1761,30 @@ mod tests {
         assert!(PruneCheckClaim::take(Duration::from_secs(600)).is_none(), "not due again yet");
         *LAST_PRUNE_CHECK.lock().unwrap() = None;
         drop(job);
+    }
+
+    #[tokio::test]
+    async fn a_prune_keeps_the_registry_until_it_is_done_even_if_its_job_goes_away() {
+        let _turn = PRUNE_TEST_TURN.lock().await;
+        *LAST_PRUNE_CHECK.lock().unwrap() = None;
+        let claim = PruneCheckClaim::take(Duration::from_secs(600)).expect("the check is due");
+        let exclusive = REGISTRY_IN_USE.try_write().expect("nothing else uses the registry");
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let pruning = hold_until_done(exclusive, claim, async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = done_tx.send(());
+        });
+
+        // The job that started the prune goes away early.
+        assert!(tokio::time::timeout(Duration::from_millis(50), pruning).await.is_err());
+        assert!(REGISTRY_IN_USE.try_read().is_err(), "the prune still holds the registry");
+
+        done_rx.await.expect("the prune ran to its end");
+        let _job = tokio::time::timeout(Duration::from_secs(2), REGISTRY_IN_USE.read())
+            .await
+            .expect("the registry is free once the prune is done");
+        assert!(LAST_PRUNE_CHECK.lock().unwrap().is_some(), "the finished check is kept");
+        *LAST_PRUNE_CHECK.lock().unwrap() = None;
     }
 
     /// Runs the prune script on a made-up registry: the baseline crate `base-1` (oldest,

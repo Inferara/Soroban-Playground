@@ -14,6 +14,7 @@
 */
 mod client_address;
 mod docker;
+mod gate;
 mod models;
 mod queue;
 mod routes;
@@ -51,9 +52,20 @@ async fn main() -> std::io::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
+    // The Docker gate: the only process that talks to the Docker daemon (see gate.rs).
+    if let Some(i) = args.iter().position(|a| a == "--docker-gate") {
+        let socket = args
+            .get(i + 1)
+            .cloned()
+            .unwrap_or_else(|| "/var/run/gate/gate.sock".to_string());
+        return gate::run(&socket).await;
+    }
+
     // Containers left over from a previous run (crash, restart) would keep using CPU outside
-    // the build queue.
-    docker::remove_leftover_sandboxes().await;
+    // the build queue. With a gate, the gate does this.
+    if gate::socket_from_env().is_none() {
+        docker::remove_leftover_sandboxes().await;
+    }
 
     let mcp_state = web::Data::new(routes::mcp::McpState::default());
     let ai_state = web::Data::new(routes::ai::AiState::default());

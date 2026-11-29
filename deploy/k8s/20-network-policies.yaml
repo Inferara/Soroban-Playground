@@ -1,0 +1,69 @@
+# Traffic rules for the IDE pod. The sandbox containers run inside its dind and leave through
+# the pod's own address, so the egress rule covers every container a job starts.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: soropg-ingress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: soropg
+  policyTypes: ["Ingress"]
+  ingress:
+    # Only Traefik, on the server port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: soropg-egress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: soropg
+  policyTypes: ["Egress"]
+  egress:
+    # DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # HTTPS to public addresses only: crates.io, ghcr.io, Stellar RPC and friendbot. No
+    # private, cluster, node, link-local or loopback ranges, and none of our own public
+    # addresses.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              # Our own public addresses: the home line the IDE's DNS name points at
+              # (verify.sh checks that it still does) and the VPN exit.
+              - 88.201.225.137/32
+              - 95.182.119.3/32
+      ports:
+        - protocol: TCP
+          port: 443

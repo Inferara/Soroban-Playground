@@ -472,3 +472,47 @@ async fn sandbox_a_cache_far_past_its_cap_is_pruned_even_when_busy() {
     assert!(left.contains("soroban-sdk-28."), "the image's crates stay: {left}");
     cleanup(&config).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_a_job_through_the_gate_builds() {
+    use crate::gate::{call_socket, sandbox_runner, Done, Gate, GateLimits, GateRequest, JobKind};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("soropg-gate-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("gate.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let gate = Arc::new(Gate::new(sandbox_runner(), GateLimits { max_jobs: 2, max_connections: 4 }));
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.serve_connection(stream).await });
+        }
+    });
+    let socket = socket.to_str().unwrap().to_string();
+
+    let request = GateRequest::Job {
+        kind: JobKind::Build,
+        contract_name: "ExampleContract".into(),
+        files: files(TEMPLATE_CARGO, TEMPLATE_LIB, TEMPLATE_TEST),
+        stream: true,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let started = Instant::now();
+    let done = call_socket(&socket, &request, Some(tx)).await.expect("the template builds through the gate");
+    eprintln!("timing: build through the gate: {:.0} s", started.elapsed().as_secs_f64());
+    let Done::Job(output) = done else { panic!("a job result") };
+    assert!(output.wasm.expect("wasm returned").starts_with(b"\0asm"));
+    assert!(rx.try_recv().is_ok(), "the build output was streamed");
+
+    let mut with_toolchain = files(TEMPLATE_CARGO, TEMPLATE_LIB, TEMPLATE_TEST);
+    with_toolchain.push(("rust-toolchain.toml".into(), "[toolchain]\nchannel = \"1.60.0\"\n".into()));
+    let refused = GateRequest::Job { kind: JobKind::Build, contract_name: "ExampleContract".into(), files: with_toolchain, stream: false };
+    assert!(call_socket(&socket, &refused, None).await.is_err(), "the gate checks the project itself");
+
+    let _ = tokio::process::Command::new("docker").args(["volume", "rm", "-f", "soropg-registry"]).output().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
