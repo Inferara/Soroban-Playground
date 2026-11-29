@@ -219,7 +219,7 @@ impl Drop for ContainerGuard {
                 handle.spawn(async move { remove_container_until_gone(&name).await });
             }
             Err(_) => {
-                let _ = std::process::Command::new("docker")
+                let _ = blocking_docker_command()
                     .args(["rm", "--force", "--volumes", &name])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -227,6 +227,29 @@ impl Drop for ContainerGuard {
             }
         }
     }
+}
+
+/// The daemon the server's docker calls go to, when it isn't DOCKER_HOST's:
+/// `SANDBOX_DOCKER_HOST`. The isolation tests use it to send only the server's calls through
+/// the Docker API gate, while their own setup talks to the daemon directly.
+fn docker_host_override() -> Option<String> {
+    std::env::var("SANDBOX_DOCKER_HOST").ok().filter(|v| !v.trim().is_empty())
+}
+
+fn docker_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("docker");
+    if let Some(host) = docker_host_override() {
+        command.env("DOCKER_HOST", host);
+    }
+    command
+}
+
+fn blocking_docker_command() -> std::process::Command {
+    let mut command = std::process::Command::new("docker");
+    if let Some(host) = docker_host_override() {
+        command.env("DOCKER_HOST", host);
+    }
+    command
 }
 
 /// Label on every sandbox container, so leftovers can be found after a restart.
@@ -238,7 +261,7 @@ const REMOVE_ATTEMPTS: u32 = 15;
 const REMOVE_INTERVAL: Duration = Duration::from_secs(2);
 
 async fn container_exists(name: &str) -> Option<bool> {
-    let output = tokio::process::Command::new("docker")
+    let output = docker_command()
         .args(["ps", "--all", "--quiet", "--filter", &format!("name=^{}$", name)])
         .output()
         .await
@@ -252,7 +275,7 @@ async fn container_exists(name: &str) -> Option<bool> {
 async fn remove_container_until_gone(name: &str) {
     let mut gone_checks = 0;
     for _ in 0..REMOVE_ATTEMPTS {
-        let _ = tokio::process::Command::new("docker")
+        let _ = docker_command()
             .args(["rm", "--force", "--volumes", name])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -277,7 +300,7 @@ async fn remove_container_until_gone(name: &str) {
 /// restart), which would otherwise keep using CPU outside the build queue, and their volumes.
 pub async fn remove_leftover_sandboxes() {
     remove_leftover_containers().await;
-    let _ = tokio::process::Command::new("docker")
+    let _ = docker_command()
         .args(["volume", "prune", "--force", "--filter", &format!("label={}", SANDBOX_LABEL)])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -286,7 +309,7 @@ pub async fn remove_leftover_sandboxes() {
 }
 
 async fn remove_leftover_containers() {
-    let output = match tokio::process::Command::new("docker")
+    let output = match docker_command()
         .args(["ps", "--all", "--quiet", "--filter", &format!("label={}", SANDBOX_LABEL)])
         .output()
         .await
@@ -305,7 +328,7 @@ async fn remove_leftover_containers() {
         return;
     }
     tracing::info!(count = ids.len(), "removing leftover sandbox containers");
-    let _ = tokio::process::Command::new("docker")
+    let _ = docker_command()
         .args(["rm", "--force", "--volumes"])
         .args(&ids)
         .stdout(Stdio::null())
@@ -721,7 +744,12 @@ async fn run_process(
     limits: OutputLimits,
 ) -> Result<ContainerRun, String> {
     let mut guard = ContainerGuard::new(name);
-    let mut child = tokio::process::Command::new(program)
+    let mut command = if program == "docker" {
+        docker_command()
+    } else {
+        tokio::process::Command::new(program)
+    };
+    let mut child = command
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

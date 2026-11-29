@@ -13,6 +13,7 @@ dependencies = [
  "dotenvy",
  "futures-util",
  "hex",
+ "httparse",
  "once_cell",
  "regex",
  "reqwest",

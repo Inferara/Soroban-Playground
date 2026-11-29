@@ -60,6 +60,8 @@ spec:
               - 100.64.0.0/10
               - 169.254.0.0/16
               - 127.0.0.0/8
+              # Our own public addresses: the home line the IDE's DNS name points at
+              # (verify.sh checks that it still does) and the VPN exit.
               - 88.201.225.137/32
               - 95.182.119.3/32
       ports:

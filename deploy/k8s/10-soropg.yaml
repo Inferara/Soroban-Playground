@@ -1,15 +1,20 @@
-# The IDE: one pod with three parts, started in this order.
+# The IDE: one pod with four parts, started in this order.
 #
 #   dind    Docker daemon for the sandbox containers (a native sidecar: an init container with
 #           restartPolicy Always). Privileged, which dind needs; its containers are mapped to
-#           unprivileged host users (--userns-remap). Listens only on a unix socket in a shared
-#           emptyDir. /var/lib/docker is an emptyDir with a size limit, so a full disk evicts
-#           this pod and never fills the node.
+#           unprivileged host users (--userns-remap). Listens only on a unix socket in an
+#           emptyDir that the gate and the puller mount, the server doesn't. /var/lib/docker is
+#           an emptyDir with a size limit, so a full disk evicts this pod and never fills the
+#           node. Containers it starts can't reach the server's port inside the pod.
+#   gate    soropg-docker-gate (also a native sidecar): a Docker API proxy that lets through
+#           only the calls the server makes, on a socket of its own.
 #   puller  Pulls the sandbox image by digest into dind with the registry credential, then
 #           exits. The only part that sees the credential.
-#   server  The IDE server. No credential, read-only root, unprivileged, no capabilities.
+#   server  The IDE server. Talks to Docker only through the gate. No credential, read-only
+#           root, unprivileged, no capabilities.
 #
-# Image digests come from the publish runs on main (sha-<commit> tags on ghcr.io).
+# Image digests come from the publish runs on main (sha-<commit> tags on ghcr.io). The gate is
+# in the server image, so both use the server digest.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -39,13 +44,19 @@ spec:
           image: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
           restartPolicy: Always
           command:
-            - dind
-            - dockerd
-            - --host=unix:///var/run/docker/docker.sock
-            # The server and the puller run as group 10001.
-            - --group=10001
-            - --userns-remap=default
-            - --mtu=1400
+            - sh
+            - -c
+            - |
+              set -eu
+              # Containers dind starts (bridge addresses) must not reach the server's port in
+              # this pod; only Traefik should.
+              iptables -C INPUT -s 172.16.0.0/12 -p tcp --dport 8080 -j DROP 2>/dev/null \
+                || iptables -I INPUT -s 172.16.0.0/12 -p tcp --dport 8080 -j DROP
+              exec dind dockerd \
+                --host=unix:///var/run/docker/docker.sock \
+                --group=10001 \
+                --userns-remap=default \
+                --mtu=1400
           env:
             - name: DOCKER_HOST
               value: unix:///var/run/docker/docker.sock
@@ -76,6 +87,48 @@ spec:
               mountPath: /var/run/docker
             - name: docker-data
               mountPath: /var/lib/docker
+        - name: gate
+          image: ghcr.io/inferara/soropg-server@sha256:SERVER_DIGEST
+          restartPolicy: Always
+          command: ["/usr/local/bin/soropg-docker-gate"]
+          env:
+            - name: SANDBOX_IMAGE
+              value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
+            - name: GATE_REGISTRY_VOLUME_PREFIX
+              value: soropg-registry-c524aedcd315
+            - name: GATE_UPSTREAM
+              value: /var/run/docker/docker.sock
+            - name: GATE_LISTEN
+              value: /var/run/gate/docker.sock
+          startupProbe:
+            exec:
+              command: ["test", "-S", "/var/run/gate/docker.sock"]
+            periodSeconds: 1
+            failureThreshold: 30
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+              ephemeral-storage: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: docker-socket
+              mountPath: /var/run/docker
+            - name: gate-socket
+              mountPath: /var/run/gate
         - name: puller
           image: docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d
           command:
@@ -100,6 +153,8 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           resources:
             requests:
               cpu: 50m
@@ -117,13 +172,14 @@ spec:
               readOnly: true
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:535789430540391903e3885d422a73c53a1e16e84e57eb53912eff7a08d4d89b
+          image: ghcr.io/inferara/soropg-server@sha256:SERVER_DIGEST
           ports:
             - name: http
               containerPort: 8080
           env:
+            # The gate, not the Docker daemon.
             - name: DOCKER_HOST
-              value: unix:///var/run/docker/docker.sock
+              value: unix:///var/run/gate/docker.sock
             - name: SANDBOX_IMAGE
               value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
             # One registry cache per sandbox image, so an image upgrade starts from that
@@ -136,10 +192,12 @@ spec:
               value: "2"
             - name: BUILD_MAX_WAITING
               value: "20"
-            # Only Traefik can reach this pod (see the ingress NetworkPolicy), so the pod
-            # network is where trusted proxies connect from.
+            # Traefik's pod address changes whenever it restarts, so it can't be pinned here.
+            # This is the node's pod range (one node, k3s gives it 10.42.0.0/24); the ingress
+            # NetworkPolicy lets only Traefik connect, so in practice only Traefik's
+            # X-Real-Ip is believed.
             - name: TRUSTED_PROXIES
-              value: 10.42.0.0/16
+              value: 10.42.0.0/24
             - name: CLIENT_IP_HEADER
               value: X-Real-Ip
             - name: FRIENDBOT_URL
@@ -154,6 +212,8 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           readinessProbe:
             httpGet:
               path: /
@@ -173,16 +233,18 @@ spec:
               memory: 512Mi
               ephemeral-storage: 256Mi
             limits:
-              cpu: 400m
+              cpu: 300m
               memory: 896Mi
               ephemeral-storage: 1Gi
           volumeMounts:
-            - name: docker-socket
-              mountPath: /var/run/docker
+            - name: gate-socket
+              mountPath: /var/run/gate
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: docker-socket
+          emptyDir: {}
+        - name: gate-socket
           emptyDir: {}
         - name: docker-data
           emptyDir:

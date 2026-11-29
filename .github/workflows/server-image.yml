@@ -36,7 +36,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: server-image-${{ github.ref }}
+  # On main each commit gets its own group, so a queued publish is never dropped for a newer one.
+  group: server-image-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   # Only pull request runs are cancelled by a newer push; a run on main always finishes, so
   # its publish can't be cut short.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
