@@ -124,13 +124,16 @@ impl Job {
         }
     }
 
-    /// The longest a job request can take within its own limits: waiting for a registry prune
-    /// (which itself may wait for the longest job running), its fetch, then the job.
+    /// The longest a job request can take within its own limits. The worst order: this job
+    /// checks the registry cache's size, finds it far past its cap, waits for the longest job
+    /// running to finish, prunes (and removes the prune container if that failed), then
+    /// fetches and runs. A job that waits behind another job's prune waits for less.
     pub fn longest_run(self) -> Duration {
-        let prune = Duration::from_secs(PRUNE_TIMEOUT_SECS);
+        let size_check = Duration::from_secs(PRUNE_TIMEOUT_SECS);
+        let prune = Duration::from_secs(PRUNE_TIMEOUT_SECS) + REMOVE_INTERVAL * REMOVE_ATTEMPTS;
         let fetch = Duration::from_secs(FETCH_TIMEOUT_SECS);
         let longest_other = fetch + Job::Build.timeout().max(Job::Scout.timeout());
-        longest_other + prune + fetch + self.timeout()
+        size_check + longest_other + prune + fetch + self.timeout()
     }
 }
 
@@ -207,9 +210,25 @@ fn container_name() -> String {
 /// Stops the named sandbox container if the job ends any way other than normally: a timeout,
 /// or the request being dropped because the user went away. Without this the container would
 /// keep using CPU after its build-queue slot was handed to the next job.
+/// What a job holds until every container it started is gone, removal included. The gate
+/// puts the job's slot here, so a cancelled job's containers count against the job limit
+/// until they are removed.
+pub type JobHold = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+tokio::task_local! {
+    pub static JOB_HOLD: JobHold;
+}
+
+/// The hold of the job this task runs, if any.
+pub fn current_job_hold() -> Option<JobHold> {
+    JOB_HOLD.try_with(|hold| hold.clone()).ok()
+}
+
 struct ContainerGuard {
     name: String,
     armed: bool,
+    /// Kept until the container is gone.
+    hold: Option<JobHold>,
 }
 
 impl ContainerGuard {
@@ -217,11 +236,18 @@ impl ContainerGuard {
         Self {
             name: name.to_string(),
             armed: true,
+            hold: current_job_hold(),
         }
     }
 
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    #[cfg(test)]
+    fn disarmed(mut self) -> Self {
+        self.disarm();
+        self
     }
 }
 
@@ -231,9 +257,13 @@ impl Drop for ContainerGuard {
             return;
         }
         let name = self.name.clone();
+        let hold = self.hold.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(async move { remove_container_until_gone(&name).await });
+                handle.spawn(async move {
+                    remove_container_until_gone(&name).await;
+                    drop(hold);
+                });
             }
             Err(_) => {
                 let _ = blocking_docker_command()
@@ -1683,6 +1713,16 @@ mod tests {
         files.insert("Cargo.toml".to_string(), cargo.to_string());
         files.insert("src/lib.rs".to_string(), "#[contract]\npub struct A;".to_string());
         files
+    }
+
+    #[tokio::test]
+    async fn containers_keep_the_hold_of_the_job_that_started_them() {
+        assert!(ContainerGuard::new("soropg-none").disarmed().hold.is_none());
+        let hold: JobHold = std::sync::Arc::new(());
+        let guard = JOB_HOLD.scope(hold.clone(), async { ContainerGuard::new("soropg-none").disarmed() }).await;
+        assert!(guard.hold.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, &hold)));
+        drop(guard);
+        assert_eq!(std::sync::Arc::strong_count(&hold), 1, "a finished container lets go of it");
     }
 
     #[test]

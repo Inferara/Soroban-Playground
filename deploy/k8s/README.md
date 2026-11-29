@@ -54,6 +54,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
   and keeps at most `GATE_MAX_CONNECTIONS` open (at most 12), so it stays within its memory.
   Closing a connection, not reading the output for 30 seconds, or not taking all of it by the
   request's deadline (the longest its job can run, plus a minute) stops that job's container.
+  The job's slot stays taken until its containers are removed.
 - **puller** pulls the sandbox image by digest into dind, using the registry secret, then
   exits.
 - **server** starts once the puller is done.

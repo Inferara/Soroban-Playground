@@ -300,7 +300,7 @@ impl Gate {
 
         // Wait for a job slot; give up if the server goes away meanwhile.
         let mut probe = [0u8; 1];
-        let _slot = tokio::select! {
+        let slot = tokio::select! {
             slot = self.jobs.clone().acquire_owned() => match slot {
                 Ok(slot) => slot,
                 Err(_) => return,
@@ -312,7 +312,10 @@ impl Gate {
         // grace period for the output. A server that reads slowly can't hold the slot past it.
         let deadline = (self.deadline)(&validated);
         let (tx, mut rx) = mpsc::unbounded_channel::<Bytes>();
-        let run = (self.runner)(validated, Some(tx));
+        // The slot goes with the job: its containers keep it until they are removed, so a
+        // cancelled job's containers can't stack up next to the jobs that follow.
+        let hold: crate::docker::JobHold = Arc::new(slot);
+        let run = crate::docker::JOB_HOLD.scope(hold, (self.runner)(validated, Some(tx)));
         let deliver = async {
             tokio::pin!(run);
             let outcome = loop {
@@ -824,5 +827,53 @@ mod tests {
             assert_eq!(validated.deadline(), job.longest_run() + OUTPUT_GRACE);
             assert!(validated.deadline() > job.longest_run());
         }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_keeps_its_slot_until_its_container_is_gone() {
+        // A job whose container takes a while to remove once the job is dropped, as the
+        // container guard in docker.rs does it: the removal holds the job's slot.
+        struct Container(Option<crate::docker::JobHold>);
+        impl Drop for Container {
+            fn drop(&mut self) {
+                let hold = self.0.take();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    drop(hold);
+                });
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner: Runner = {
+            let calls = calls.clone();
+            Arc::new(move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let container = Container(crate::docker::current_job_hold());
+                    assert!(container.0.is_some(), "the job runs with its slot as its hold");
+                    let _container = container;
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                })
+            })
+        };
+        let gate = Arc::new(Gate::new(runner, GateLimits { max_jobs: 1, max_connections: 4 }));
+
+        // Start a job and cancel it at once, then start the next.
+        let first = connect(&gate);
+        let first = tokio::spawn(async move { call(first, &job_request(), None).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        first.abort();
+        let second = connect(&gate);
+        let _second = tokio::spawn(async move { call(second, &job_request(), None).await });
+
+        // While the first job's container is being removed, the next job waits.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the next job waits for the removal");
+        assert_eq!(gate.jobs.available_permits(), 0);
+        // Once it is gone, the next job starts.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the next job started after the removal");
     }
 }
