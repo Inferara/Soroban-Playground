@@ -123,7 +123,24 @@ impl Job {
             _ => env_secs("BUILD_TIMEOUT_SECS", DEFAULT_JOB_TIMEOUT_SECS),
         }
     }
+
+    /// The longest a job request can take within its own limits: waiting for a registry prune
+    /// (which itself may wait for the longest job running), its fetch, then the job.
+    pub fn longest_run(self) -> Duration {
+        let prune = Duration::from_secs(PRUNE_TIMEOUT_SECS);
+        let fetch = Duration::from_secs(FETCH_TIMEOUT_SECS);
+        let longest_other = fetch + Job::Build.timeout().max(Job::Scout.timeout());
+        longest_other + prune + fetch + self.timeout()
+    }
 }
+
+/// The longest an interface lookup can take within its own limits.
+pub const INTERFACE_LONGEST_RUN: Duration = Duration::from_secs(INTERFACE_TIMEOUT_SECS);
+
+/// Docker CLI processes that remove containers of dropped jobs may run at once, so cancelled
+/// jobs can't start an unbounded number of them.
+pub(crate) const MAX_CLEANUP_PROCESSES: usize = 2;
+static CLEANUP_PROCESSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CLEANUP_PROCESSES);
 
 /// What a finished job produced. `output` is everything the job printed; `wasm` is the built
 /// contract for `Job::Build`.
@@ -260,14 +277,21 @@ async fn container_exists(name: &str) -> Option<bool> {
 async fn remove_container_until_gone(name: &str) {
     let mut gone_checks = 0;
     for _ in 0..REMOVE_ATTEMPTS {
-        let _ = docker_command()
-            .args(["rm", "--force", "--volumes", name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        {
+            let _process = CLEANUP_PROCESSES.acquire().await;
+            let _ = docker_command()
+                .args(["rm", "--force", "--volumes", name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
         tokio::time::sleep(REMOVE_INTERVAL).await;
-        match container_exists(name).await {
+        let exists = {
+            let _process = CLEANUP_PROCESSES.acquire().await;
+            container_exists(name).await
+        };
+        match exists {
             // Gone twice in a row: the daemon is not still creating it.
             Some(false) => {
                 gone_checks += 1;
@@ -616,6 +640,7 @@ impl Project {
         if total > MAX_PROJECT_BYTES {
             return Err(format!("A project may be at most {} MB in total.", MAX_PROJECT_BYTES / (1024 * 1024)));
         }
+        let package_name_line = format!("name = \"{}\"", to_snake_case(contract_name));
         let mut seen = std::collections::HashSet::new();
         for (path, content) in &files {
             if !is_safe_relative_path(path) {
@@ -627,7 +652,14 @@ impl Project {
             if is_forbidden_file(path) {
                 return Err(format!("{} is not supported here.", path));
             }
-            if !is_safe_file_content(content) {
+            // The same text the server checked: its Cargo.toml as it was before `prepare` filled
+            // in the package name.
+            let checked = if path == "Cargo.toml" {
+                std::borrow::Cow::Owned(content.replace(&package_name_line, "name = \"project\""))
+            } else {
+                std::borrow::Cow::Borrowed(content.as_str())
+            };
+            if !is_safe_file_content(&checked) {
                 return Err(format!("Unsafe content detected in file: {}", path));
             }
             if is_manifest(path) {
@@ -1651,6 +1683,26 @@ mod tests {
         files.insert("Cargo.toml".to_string(), cargo.to_string());
         files.insert("src/lib.rs".to_string(), "#[contract]\npub struct A;".to_string());
         files
+    }
+
+    #[test]
+    fn the_gate_accepts_what_the_server_prepared() {
+        // UnsafeVault becomes the package name unsafe_vault, which the content check would
+        // refuse if it ran on the filled-in Cargo.toml.
+        for code in ["#[contract]\npub struct UnsafeVault;", "#[contract]\npub struct Vault;"] {
+            let mut files = HashMap::new();
+            files.insert("Cargo.toml".to_string(), include_str!("../frontend/templates/Cargo.toml").to_string());
+            files.insert("src/lib.rs".to_string(), code.to_string());
+            let project = Project::prepare(code, Some(files)).unwrap();
+            let again = Project::from_gate_request(project.files.clone(), &project.contract_name).unwrap();
+            assert_eq!(again.wasm_name(), project.wasm_name());
+        }
+        // Content the server refuses is still refused by the gate.
+        let mut files = HashMap::new();
+        files.insert("Cargo.toml".to_string(), include_str!("../frontend/templates/Cargo.toml").to_string());
+        files.insert("src/lib.rs".to_string(), "fn f() { std::process::exit(0) }".to_string());
+        let files: Vec<(String, String)> = files.into_iter().collect();
+        assert!(Project::from_gate_request(files, "A").is_err());
     }
 
     #[test]

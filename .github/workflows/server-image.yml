@@ -11,6 +11,7 @@ on:
       - .dockerignore
       - deploy/soropg-start.sh
       - scripts/scan-image-secrets.sh
+      - scripts/docker-cli-memory.sh
       - Cargo.toml
       - Cargo.lock
       - src/**
@@ -24,6 +25,7 @@ on:
       - .dockerignore
       - deploy/soropg-start.sh
       - scripts/scan-image-secrets.sh
+      - scripts/docker-cli-memory.sh
       - Cargo.toml
       - Cargo.lock
       - src/**
@@ -84,6 +86,13 @@ jobs:
           test "$(docker exec server-smoke cat /usr/local/share/soropg-source-commit)" = "$GITHUB_SHA"
           docker logs server-smoke
           docker rm -f server-smoke
+      - name: The image's docker CLI fits the gate's memory budget
+        run: |
+          docker run --rm --entrypoint sh \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            --group-add "$(stat -c %g /var/run/docker.sock)" \
+            -v "$PWD/scripts/docker-cli-memory.sh:/tmp/docker-cli-memory.sh:ro" \
+            soropg-server:ci /tmp/docker-cli-memory.sh soropg-server:ci
       - name: No secrets in the image config or history
         run: scripts/scan-image-secrets.sh soropg-server:ci
       - name: No secrets in the image files

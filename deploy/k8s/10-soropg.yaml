@@ -82,7 +82,9 @@ spec:
               ephemeral-storage: 2Gi
             limits:
               cpu: "4"
-              memory: 10Gi
+              # Three jobs of at most 2g each (a fetch takes 1g), a prune of 256m, and the
+              # daemon itself.
+              memory: 9728Mi
               ephemeral-storage: 42Gi
           volumeMounts:
             - name: docker-socket
@@ -105,8 +107,9 @@ spec:
             - name: SANDBOX_REGISTRY_MAX_MB
               value: "5120"
             # The gate's own limits, whatever the server's queue does: two builds and an
-            # interface lookup at once, and no more than 12 requests open. With these, what
-            # the gate may hold at once stays well inside its 256Mi.
+            # interface lookup at once, and no more than 12 requests open. These are also the
+            # gate's ceilings: with them, its requests, results and docker CLI processes stay
+            # within 3/4 of its 768Mi (a unit test checks the sum).
             - name: GATE_MAX_JOBS
               value: "3"
             - name: GATE_MAX_CONNECTIONS
@@ -135,7 +138,7 @@ spec:
               ephemeral-storage: 64Mi
             limits:
               cpu: 200m
-              memory: 256Mi
+              memory: 768Mi
               ephemeral-storage: 256Mi
           volumeMounts:
             - name: docker-socket
