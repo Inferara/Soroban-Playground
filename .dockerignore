@@ -1,0 +1,12 @@
+.git
+.github
+target
+**/node_modules
+docs/dist
+docs/.astro
+mcp
+.env
+**/.env
+**/.env.*
+*.pem
+*.key

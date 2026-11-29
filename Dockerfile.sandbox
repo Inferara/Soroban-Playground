@@ -6,7 +6,7 @@
 #   /cargo-registry         crate registry cache, pre-filled with the template dependencies;
 #                           seeds the shared registry volume, read-only while project code runs
 #   /target                 build output with the template dependencies pre-built; seeds each
-#                           client's own target volume
+#                           job's own target volume
 #   /opt/scout-prebuilt     Scout driver binaries
 #   /opt/dylint-drivers     dylint driver, so Scout needs no network at run time
 FROM rustlang/rust:nightly

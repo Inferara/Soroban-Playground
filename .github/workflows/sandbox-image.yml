@@ -2,6 +2,9 @@ name: Sandbox image
 
 # The sandbox image compiles Scout and pre-builds both contract templates, so it
 # takes a while. Build it only when something that goes into it changes.
+#
+# A push to main (or a manual run on main) publishes the image that passed the isolation tests
+# and the secret scan, tagged with the commit.
 on:
   pull_request:
     paths:
@@ -9,6 +12,7 @@ on:
       - frontend/templates/**
       - src/docker.rs
       - src/sandbox_tests.rs
+      - scripts/scan-image-secrets.sh
       - .github/workflows/sandbox-image.yml
   push:
     branches: [main]
@@ -17,6 +21,7 @@ on:
       - frontend/templates/**
       - src/docker.rs
       - src/sandbox_tests.rs
+      - scripts/scan-image-secrets.sh
       - .github/workflows/sandbox-image.yml
   workflow_dispatch:
 
@@ -27,11 +32,20 @@ concurrency:
   group: sandbox-image-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  IMAGE: ghcr.io/inferara/soropg-sandbox
+  PUBLISH: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+
 jobs:
   build:
     name: Build wasm_sandbox and test its isolation
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    # packages: write is used only by the publish steps, which run on main only. The image is
+    # pushed from this job so that exactly the tested image is published.
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Free disk space (the image is large)
@@ -46,6 +60,7 @@ jobs:
           context: .
           file: Dockerfile.sandbox
           tags: wasm_sandbox:ci
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           push: false
           load: true
           cache-from: type=gha
@@ -56,3 +71,29 @@ jobs:
         env:
           SANDBOX_IMAGE: wasm_sandbox:ci
         run: cargo test -- --ignored --test-threads=1 --nocapture sandbox_
+      - name: No secrets in the image config or history
+        run: scripts/scan-image-secrets.sh wasm_sandbox:ci
+      - name: No secrets in the image files
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          scan-type: image
+          image-ref: wasm_sandbox:ci
+          scanners: secret
+          exit-code: "1"
+          # Public third-party sources and their build output (crates.io crates, the Rust
+          # toolchain, the Scout checkout) carry test keys; nothing of ours is in them.
+          skip-dirs: /cargo-registry/registry/src,/cargo-registry/registry/cache,/cargo-registry/git,/target,/usr/local/rustup,/usr/local/cargo,/scout-audit
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the tested image
+        if: env.PUBLISH == 'true'
+        run: |
+          docker tag wasm_sandbox:ci "$IMAGE:sha-$GITHUB_SHA"
+          docker push "$IMAGE:sha-$GITHUB_SHA"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GITHUB_SHA")
+          echo "Published $digest" | tee -a "$GITHUB_STEP_SUMMARY"
