@@ -163,26 +163,11 @@ else
     fail "the server doesn't answer on 127.0.0.1:8080 inside the pod"
 fi
 
-# --- Egress. The IDE pod may reach DNS and the egress proxy, nothing else: its policy has no
-# address rule at all.
-policy() { kubectl -n "$ns" get networkpolicy "$1" -o jsonpath="$2"; }
-ide_blocks=$(policy soropg-egress '{.spec.egress[*].to[*].ipBlock.cidr}')
-ide_pods=$(policy soropg-egress '{range .spec.egress[*].to[*]}{.podSelector.matchLabels}{"\n"}{end}')
-if [ -n "$ide_blocks" ]; then
-    fail "the IDE pod's egress policy has address rules: $ide_blocks"
-elif [ "$(printf '%s\n' "$ide_pods" | grep -c '"app":"egress-proxy"')" -ne 1 ] \
-    || [ "$(printf '%s\n' "$ide_pods" | grep -c '"k8s-app":"kube-dns"')" -ne 1 ] \
-    || [ "$(printf '%s\n' "$ide_pods" | grep -c .)" -ne 2 ]; then
-    fail "the IDE pod's egress policy allows more than DNS and the egress proxy: $ide_pods"
-else
-    pass "the IDE pod's egress policy allows only DNS and the egress proxy"
-fi
-proxy_from=$(policy egress-proxy-ingress '{range .spec.ingress[*].from[*]}{.podSelector.matchLabels}{.namespaceSelector}{.ipBlock}{"\n"}{end}')
-if [ "$proxy_from" = '{"app":"soropg"}' ]; then
-    pass "only the IDE pod may connect to the egress proxy"
-else
-    fail "the egress proxy accepts connections from: $proxy_from"
-fi
+# --- Egress. The namespace holds exactly the IDE's network policies, each as in
+# 20-network-policies.yaml: the IDE pod may reach DNS and the egress proxy, nothing else, and
+# only the IDE pod may connect to the proxy (see policy-check.sh).
+. "$(dirname "$0")/policy-check.sh"
+check_live_policies "$ns"
 
 # The proxy's own settings: its deny list holds our public addresses (the one the IDE's name
 # points at among them), and it started with that list and the expected names.
