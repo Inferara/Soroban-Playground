@@ -163,7 +163,7 @@ jobs:
             for blob in "$work"/oci/blobs/sha256/*; do echo "COPY oci/blobs/sha256/${blob##*/} /sandbox/blobs/sha256/"; done
           } > "$work/Dockerfile"
           docker build --quiet --tag "$IMAGE:load-sha-$GITHUB_SHA" "$work"
-          rm -rf "$work"
+          sudo rm -rf "$work"
           docker image rm "$IMAGE:sha-$GITHUB_SHA" wasm_sandbox:ci
           docker image inspect "$TESTED" >/dev/null 2>&1 && docker image rm "$TESTED"
           docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock --entrypoint sh \
