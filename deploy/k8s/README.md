@@ -8,6 +8,8 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | `00-namespace.yaml` | the namespace, its resource quota and container defaults |
 | `10-soropg.yaml` | the IDE pod (dind and Docker gate sidecars, image puller, server), its Service and Ingress |
 | `20-network-policies.yaml` | who may reach the pod (Traefik only) and where it may connect (DNS, public HTTPS) |
+| `images.sh` | where images come from, and the oldest server commit that may be deployed |
+| `apply.sh` | checks that `10-soropg.yaml` is ready to deploy, then applies it and the network policies |
 | `verify.sh` | checks a running deployment |
 | `load-check.sh` | checks from outside that client addresses can't be claimed and that real clients are told apart, and puts the node under load |
 
@@ -21,9 +23,12 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 3. `10-soropg.yaml` pins the image digests the publish runs on main reported ("Published
    ghcr.io/...@sha256:..." in the run summary). To upgrade, replace both digests, and the
    first 12 characters of the sandbox digest in `SANDBOX_REGISTRY_VOLUME`, which names its
-   registry cache volume.
-4. `kubectl apply -f deploy/k8s/20-network-policies.yaml -f deploy/k8s/10-soropg.yaml`
-5. `deploy/k8s/verify.sh`, then `deploy/k8s/load-check.sh client-address` from outside the
+   registry cache volume. When the gate's limits change, also raise `min_server_commit` in
+   `images.sh` to the commit that changed them.
+4. `deploy/k8s/apply.sh` (`--dry-run` first). It refuses a manifest with a placeholder or
+   unpinned image, mismatched sandbox settings, or no `min_server_commit`.
+5. `deploy/k8s/verify.sh` (it also checks that the server image was built from a commit on main
+   no older than `min_server_commit`; the image records its commit), then `deploy/k8s/load-check.sh client-address` from outside the
    cluster.
 
 ## How the pod is put together
@@ -42,11 +47,12 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
   - build, test or run Scout on this project;
   - look up this contract's interface on this network.
 
-  The gate checks the project again (paths, toolchain files, size, crates.io-only dependencies,
-  the contract name). It builds every docker command itself, from fixed templates and its own
-  configuration: the image, the registry volume and the cache cap. Whatever the server's queue
-  does, it runs at most `GATE_MAX_JOBS` requests at once and keeps at most
-  `GATE_MAX_CONNECTIONS` open. Closing a connection stops that job's container.
+  The gate checks the project again (paths, toolchain files, file contents, size,
+  crates.io-only dependencies, the contract name). It builds every docker command itself, from
+  fixed templates and its own configuration: the image, the registry volume and the cache cap.
+  Whatever the server's queue does, it runs at most `GATE_MAX_JOBS` requests at once (at most 4)
+  and keeps at most `GATE_MAX_CONNECTIONS` open (at most 16), so it stays within its memory.
+  Closing a connection, or not reading the output for 30 seconds, stops that job's container.
 - **puller** pulls the sandbox image by digest into dind, using the registry secret, then
   exits.
 - **server** starts once the puller is done.

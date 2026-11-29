@@ -63,7 +63,10 @@ jobs:
           context: .
           file: Dockerfile.server
           tags: soropg-server:ci
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: SOURCE_COMMIT=${{ github.sha }}
           push: false
           load: true
           cache-from: type=gha,scope=server
@@ -78,6 +81,7 @@ jobs:
           curl -fsS -o /dev/null http://127.0.0.1:8080/
           curl -fsS -o /dev/null http://127.0.0.1:8080/docs/
           test "$(docker inspect --format '{{.Config.User}}' soropg-server:ci)" = "10001:10001"
+          test "$(docker exec server-smoke cat /usr/local/share/soropg-source-commit)" = "$GITHUB_SHA"
           docker logs server-smoke
           docker rm -f server-smoke
       - name: No secrets in the image config or history

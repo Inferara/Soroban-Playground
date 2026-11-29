@@ -56,8 +56,8 @@ const SCOUT_TOOLCHAIN: &str = "nightly-2025-08-07";
 /// Most output a sandbox job may produce. Beyond this the job is stopped. The stdout limit
 /// is for the base64 WASM; the stderr limit is for the build log, which is also all that is
 /// streamed to the page.
-const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
-const MAX_STDERR_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_STDERR_BYTES: usize = 2 * 1024 * 1024;
 
 /// The most files, and the most bytes in all files together, a project may have.
 const MAX_PROJECT_FILES: usize = 100;
@@ -600,8 +600,8 @@ impl Project {
     }
 
     /// A project as the gate receives it from the server: already prepared, checked again here
-    /// for everything that matters to the sandbox (paths, toolchain files, sizes, dependency
-    /// sources, the contract name, which ends up in the job's script).
+    /// for everything that matters to the sandbox (paths, toolchain files, sizes, file contents,
+    /// dependency sources, the contract name, which ends up in the job's script).
     pub fn from_gate_request(files: Vec<(String, String)>, contract_name: &str) -> Result<Self, String> {
         let name_ok = !contract_name.is_empty()
             && contract_name.len() <= 64
@@ -626,6 +626,9 @@ impl Project {
             }
             if is_forbidden_file(path) {
                 return Err(format!("{} is not supported here.", path));
+            }
+            if !is_safe_file_content(content) {
+                return Err(format!("Unsafe content detected in file: {}", path));
             }
             if is_manifest(path) {
                 check_dependency_sources(path, content)?;

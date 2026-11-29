@@ -97,19 +97,20 @@ spec:
             - name: DOCKER_HOST
               value: unix:///var/run/docker/docker.sock
             - name: SANDBOX_IMAGE
-              value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
+              value: ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb
             # One registry cache per sandbox image, so an image upgrade starts from that
             # image's crates.
             - name: SANDBOX_REGISTRY_VOLUME
-              value: soropg-registry-c524aedcd315
+              value: soropg-registry-e3cbc1255936
             - name: SANDBOX_REGISTRY_MAX_MB
               value: "5120"
             # The gate's own limits, whatever the server's queue does: two builds and an
-            # interface lookup at once, and no more than 24 requests open.
+            # interface lookup at once, and no more than 12 requests open. With these, what
+            # the gate may hold at once stays well inside its 256Mi.
             - name: GATE_MAX_JOBS
               value: "3"
             - name: GATE_MAX_CONNECTIONS
-              value: "24"
+              value: "12"
             - name: RUST_LOG
               value: info
           startupProbe:
@@ -158,7 +159,7 @@ spec:
             - name: DOCKER_CONFIG
               value: /etc/docker-auth
             - name: SANDBOX_IMAGE
-              value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
+              value: ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb
           securityContext:
             runAsUser: 10001
             runAsGroup: 10001

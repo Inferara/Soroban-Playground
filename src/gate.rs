@@ -8,7 +8,10 @@
 //!
 //! The gate is the same binary as the server, started with `--docker-gate`. It enforces its own
 //! limits, whatever the server's build queue does: at most `GATE_MAX_JOBS` requests run at once
-//! and at most `GATE_MAX_CONNECTIONS` are open (running or waiting); more are refused.
+//! and at most `GATE_MAX_CONNECTIONS` are open (running or waiting); more are refused. The
+//! connection limit has a ceiling, so the frames the gate may hold at once fit its memory. A
+//! server that stops reading its output for `OUTPUT_WRITE_TIMEOUT` loses the request: the job
+//! is stopped and its slot freed.
 //!
 //! Wire format, both ways: frames of a type byte, a big-endian u32 length and the payload.
 //! - `Q` (server to gate, once): the request as JSON ([`GateRequest`]).
@@ -31,12 +34,24 @@ use tokio::{
 
 use crate::docker::{InterfaceNetwork, Job, JobOutput, Project};
 
-/// Largest request frame: a project of at most 2 MB, as JSON.
-const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// Largest request frame: a project of at most 2 MB, as JSON (escaping makes it larger).
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// Largest result frame: the job's output (capped at 2 MB per stream) and the WASM, as JSON.
 const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
 /// How long a new connection may take to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long writing one frame back to the server may take.
+const OUTPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most connections `GATE_MAX_CONNECTIONS` may allow, whatever it is set to.
+const MAX_CONNECTIONS_CEILING: usize = 16;
+/// The most jobs `GATE_MAX_JOBS` may allow, whatever it is set to.
+const MAX_JOBS_CEILING: usize = 4;
+/// The most a running job holds: its stdout and stderr as read, the output and the WASM taken
+/// from them, and the result frame (those as base64 in JSON, a third larger).
+const MAX_JOB_HELD_BYTES: usize = 4 * (crate::docker::MAX_STDOUT_BYTES + crate::docker::MAX_STDERR_BYTES);
+/// The memory the gate container has (its limit in the deployment).
+#[cfg(test)]
+const GATE_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 const FRAME_REQUEST: u8 = b'Q';
 const FRAME_OUTPUT: u8 = b'O';
@@ -173,6 +188,7 @@ pub struct Gate {
     runner: Runner,
     jobs: Arc<Semaphore>,
     connections: Arc<Semaphore>,
+    write_timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -183,19 +199,30 @@ pub struct GateLimits {
 
 impl GateLimits {
     /// `GATE_MAX_JOBS` (default 3: two builds and an interface lookup) and
-    /// `GATE_MAX_CONNECTIONS` (default 24).
+    /// `GATE_MAX_CONNECTIONS` (default 12, at most `MAX_CONNECTIONS_CEILING`).
     pub fn from_env() -> Self {
+        Self::from_settings(|name| std::env::var(name).ok())
+    }
+
+    fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
         let read = |name: &str, default: usize| {
-            std::env::var(name)
-                .ok()
+            get(name)
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(default)
         };
+        let max_connections = read("GATE_MAX_CONNECTIONS", 12).min(MAX_CONNECTIONS_CEILING);
         Self {
-            max_jobs: read("GATE_MAX_JOBS", 3),
-            max_connections: read("GATE_MAX_CONNECTIONS", 24),
+            max_jobs: read("GATE_MAX_JOBS", 3).min(MAX_JOBS_CEILING).min(max_connections),
+            max_connections,
         }
+    }
+
+    /// The most memory requests and results can take at once with these limits: each open
+    /// connection's request (the frame and the strings parsed from it) and what each running
+    /// job holds.
+    pub fn worst_case_bytes(&self) -> usize {
+        self.max_connections * 2 * MAX_REQUEST_BYTES + self.max_jobs * MAX_JOB_HELD_BYTES
     }
 }
 
@@ -205,7 +232,15 @@ impl Gate {
             runner,
             jobs: Arc::new(Semaphore::new(limits.max_jobs)),
             connections: Arc::new(Semaphore::new(limits.max_connections)),
+            write_timeout: OUTPUT_WRITE_TIMEOUT,
         }
+    }
+
+    /// Writes one frame to the server, giving up if it isn't read in time.
+    async fn send<W: AsyncWrite + Unpin>(&self, w: &mut W, kind: u8, payload: &[u8]) -> std::io::Result<()> {
+        tokio::time::timeout(self.write_timeout, write_frame(w, kind, payload))
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("the server stopped reading")))
     }
 
     /// Serves one connection: one request, its output, its result.
@@ -213,7 +248,7 @@ impl Gate {
         let (mut r, mut w) = tokio::io::split(stream);
         let Ok(_open) = self.connections.clone().try_acquire_owned() else {
             let busy = GateResult::Error { message: "The sandbox is busy right now. Please try again in a minute.".into() };
-            let _ = write_frame(&mut w, FRAME_RESULT, &result_frame(&busy)).await;
+            let _ = self.send(&mut w, FRAME_RESULT, &result_frame(&busy)).await;
             return;
         };
         let refuse = |message: String| GateResult::Error { message };
@@ -231,7 +266,7 @@ impl Gate {
             Ok(v) => v,
             Err(message) => {
                 tracing::warn!(%message, "gate refused a request");
-                let _ = write_frame(&mut w, FRAME_RESULT, &result_frame(&refuse(message))).await;
+                let _ = self.send(&mut w, FRAME_RESULT, &result_frame(&refuse(message))).await;
                 let _ = w.shutdown().await;
                 return;
             }
@@ -254,7 +289,7 @@ impl Gate {
             tokio::select! {
                 done = &mut run => break Some(done),
                 Some(chunk) = rx.recv() => {
-                    if write_frame(&mut w, FRAME_OUTPUT, &chunk).await.is_err() {
+                    if self.send(&mut w, FRAME_OUTPUT, &chunk).await.is_err() {
                         break None;
                     }
                 }
@@ -265,7 +300,7 @@ impl Gate {
         };
         let Some(done) = outcome else { return };
         while let Ok(chunk) = rx.try_recv() {
-            if write_frame(&mut w, FRAME_OUTPUT, &chunk).await.is_err() {
+            if self.send(&mut w, FRAME_OUTPUT, &chunk).await.is_err() {
                 return;
             }
         }
@@ -275,7 +310,7 @@ impl Gate {
             Ok(Done::Interface(output)) => GateResult::Interface { output: b64(&output) },
             Err(message) => GateResult::Error { message },
         };
-        let _ = write_frame(&mut w, FRAME_RESULT, &result_frame(&result)).await;
+        let _ = self.send(&mut w, FRAME_RESULT, &result_frame(&result)).await;
         let _ = w.shutdown().await;
     }
 }
@@ -306,7 +341,13 @@ pub async fn run(socket: &str) -> std::io::Result<()> {
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))?;
     crate::docker::remove_leftover_sandboxes().await;
     let limits = GateLimits::from_env();
-    tracing::info!(socket, max_jobs = limits.max_jobs, max_connections = limits.max_connections, "docker gate listening");
+    tracing::info!(
+        socket,
+        max_jobs = limits.max_jobs,
+        max_connections = limits.max_connections,
+        worst_case_mb = limits.worst_case_bytes() >> 20,
+        "docker gate listening"
+    );
     let gate = Arc::new(Gate::new(sandbox_runner(), limits));
     loop {
         let (stream, _) = listener.accept().await?;
@@ -317,7 +358,7 @@ pub async fn run(socket: &str) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 pub async fn run(_socket: &str) -> std::io::Result<()> {
-    let _ = (sandbox_runner, GateLimits::from_env);
+    let _ = (sandbox_runner, GateLimits::from_env, GateLimits::worst_case_bytes);
     Err(std::io::Error::other("the docker gate runs on unix only"))
 }
 
@@ -513,6 +554,8 @@ mod tests {
             job("").replace("ExampleContract", "Example; rm -rf /"),
             job("").replace(r#""src/lib.rs""#, r#""../escape.rs""#),
             job("").replace(r#""src/lib.rs""#, r#""rust-toolchain.toml""#),
+            job("").replace(r#""src/lib.rs","x""#, r#""src/lib.rs","fn f() { std::process::exit(0) }""#),
+            job("").replace(r#""src/lib.rs","x""#, r#""src/build_helper.rs","include_str!(\"/etc/passwd\")""#),
             job("").replace(r#"name = \"example_contract\"\n"#, r#"name = \"example_contract\"\n[dependencies]\nx = { git = \"https://example.com/x\" }\n"#),
             r#"{"op":"Interface","network":"testnet; curl x","contract_id":"CA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAXE"}"#.into(),
             r#"{"op":"Interface","network":"testnet","contract_id":"C123"}"#.into(),
@@ -527,6 +570,10 @@ mod tests {
         let mut huge = vec![FRAME_REQUEST];
         huge.extend_from_slice(&u32::MAX.to_be_bytes());
         assert!(is_error_result(&reply_to_raw(&gate, &huge).await));
+        // And one just over the request limit.
+        let mut over = vec![FRAME_REQUEST];
+        over.extend_from_slice(&((MAX_REQUEST_BYTES + 1) as u32).to_be_bytes());
+        assert!(is_error_result(&reply_to_raw(&gate, &over).await));
         assert_eq!(calls.load(Ordering::SeqCst), 0, "the runner was never called");
     }
 
@@ -600,5 +647,73 @@ mod tests {
         waiting.abort();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(dropped.load(Ordering::SeqCst), 1, "the running job was dropped (its container is removed)");
+    }
+
+    #[test]
+    fn the_limits_keep_the_gate_within_its_memory() {
+        let settings = |connections: &'static str, jobs: &'static str| {
+            GateLimits::from_settings(move |name| match name {
+                "GATE_MAX_CONNECTIONS" => Some(connections.into()),
+                "GATE_MAX_JOBS" => Some(jobs.into()),
+                _ => None,
+            })
+        };
+        let defaults = GateLimits::from_settings(|_| None);
+        assert_eq!((defaults.max_connections, defaults.max_jobs), (12, 3));
+        // Set too high, the limits stop at their ceilings.
+        let highest = settings("100000", "100000");
+        assert_eq!((highest.max_connections, highest.max_jobs), (MAX_CONNECTIONS_CEILING, MAX_JOBS_CEILING));
+        // Never more jobs than connections.
+        let few = settings("2", "3");
+        assert_eq!((few.max_connections, few.max_jobs), (2, 2));
+        // At the ceilings, everything the gate may hold leaves a quarter of its memory for the
+        // rest of the process.
+        assert!(highest.worst_case_bytes() <= GATE_MEMORY_BYTES / 4 * 3, "{} bytes", highest.worst_case_bytes());
+        assert!(defaults.worst_case_bytes() < highest.worst_case_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_reading_loses_its_job() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct Flag(Arc<AtomicUsize>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        // A job that prints without end.
+        let chatty: Runner = {
+            let dropped = dropped.clone();
+            Arc::new(move |_, tx| {
+                let flag = Flag(dropped.clone());
+                Box::pin(async move {
+                    let _flag = flag;
+                    let tx = tx.expect("output is streamed");
+                    loop {
+                        if tx.send(Bytes::from(vec![b'x'; 64 * 1024])).is_err() {
+                            return Err("stopped".into());
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+            })
+        };
+        let limits = GateLimits { max_jobs: 1, max_connections: 2 };
+        let gate = Arc::new(Gate { write_timeout: Duration::from_millis(300), ..Gate::new(chatty, limits) });
+
+        // The server sends its request, then keeps the connection open without reading.
+        let (mut client, server) = tokio::io::duplex(4 * 1024);
+        let serving = {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.serve_connection(server).await })
+        };
+        let payload = serde_json::to_vec(&job_request()).unwrap();
+        write_frame(&mut client, FRAME_REQUEST, &payload).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), serving).await.expect("the gate gave up").unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "the job was dropped (its container is removed)");
+        assert_eq!(gate.jobs.available_permits(), 1, "its job slot is free again");
+        assert_eq!(gate.connections.available_permits(), 2, "and so is its connection");
+        drop(client);
     }
 }
