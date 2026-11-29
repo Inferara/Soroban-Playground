@@ -394,16 +394,31 @@ const PLANT_CRATE: &str = "index=$(ls -d /cargo-registry/registry/src/*/ | head 
 const LIST_PLANTED: &str = "ls -d /cargo-registry/registry/src/*/zz-planted-0.0.1 2>/dev/null || true; \
      ls -d /cargo-registry/registry/src/*/soroban-sdk-28.* | head -n 1";
 
-/// Starts a job that runs for about a minute, and waits until it is under way.
+/// Starts a job that runs for about a minute, and waits until its build container is running.
 async fn start_slow_job(config: &SandboxConfig) -> tokio::task::JoinHandle<Result<JobOutput, String>> {
+    // Create and fill the registry volume first, so the slow job's own start is quick.
+    in_registry(config, "true").await;
     let slow = probing_project(r#"std::thread::sleep(std::time::Duration::from_secs(60));"#);
     let running = tokio::spawn({
         let config = config.clone();
         async move { run_contract_job_with(&config, Job::Build, &slow, None).await }
     });
-    // It starts with nothing else running (and may prune then); everything after this
-    // happens while it runs.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    // It starts with nothing else running (and may prune then). Once its build container
+    // is up, it holds the registry until it ends: everything after this happens while it runs.
+    let started = Instant::now();
+    loop {
+        let ps = tokio::process::Command::new("docker")
+            .args(["ps", "--no-trunc", "--filter", "label=soropg.sandbox=1", "--format", "{{.Command}}"])
+            .output()
+            .await
+            .expect("docker ps");
+        if String::from_utf8_lossy(&ps.stdout).contains("stellar contract build") {
+            break;
+        }
+        assert!(!running.is_finished(), "the slow job ended before its build started");
+        assert!(started.elapsed() < Duration::from_secs(180), "the slow job's build never started");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     assert!(!running.is_finished(), "the slow job is still running");
     running
 }
