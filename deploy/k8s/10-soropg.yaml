@@ -75,7 +75,7 @@ spec:
             failureThreshold: 4
           resources:
             requests:
-              cpu: 500m
+              cpu: 250m
               memory: 2Gi
               ephemeral-storage: 2Gi
             limits:
@@ -131,7 +131,7 @@ spec:
               type: RuntimeDefault
           resources:
             requests:
-              cpu: 100m
+              cpu: 50m
               memory: 128Mi
               ephemeral-storage: 64Mi
             limits:
@@ -233,7 +233,7 @@ spec:
             failureThreshold: 4
           resources:
             requests:
-              cpu: 100m
+              cpu: 50m
               memory: 256Mi
               ephemeral-storage: 256Mi
             limits:
