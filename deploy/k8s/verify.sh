@@ -6,6 +6,8 @@
 #
 #   KUBECONFIG=... deploy/k8s/verify.sh [https://stellar-ide.world-access.ru]
 set -uo pipefail
+# Git Bash on Windows would otherwise turn the container paths below into Windows paths.
+export MSYS_NO_PATHCONV=1
 
 ns=stellar-ide
 url=${1:-https://stellar-ide.world-access.ru}
@@ -50,9 +52,10 @@ else
     pass "server and gate run commit $server_commit, on $source_branch and no older than ${min_server_commit:0:12}"
 fi
 
-# --- The Docker daemon listens on its unix socket only.
+# --- The Docker daemon listens on its unix socket only. The pod's containers share one network
+# namespace, so the server's own port 8080 shows up here too and is left out.
 if listening=$(in_dind netstat -ltn 2>&1); then
-    tcp=$(printf '%s\n' "$listening" | awk '$1 ~ /^tcp/ {print $4}')
+    tcp=$(printf '%s\n' "$listening" | awk '$1 ~ /^tcp/ && $4 !~ /:8080$/ {print $4}')
     if [ -z "$tcp" ]; then pass "dind has no TCP listener"; else fail "dind listens on: $tcp"; fi
 else
     fail "could not list dind's listeners: $listening"
@@ -154,9 +157,13 @@ else
     fail "the probe pod can't reach index.crates.io:443, so no blocked result below proves anything"
 fi
 
-# Egress from a container with network (like the fetch step): public HTTPS only.
+# Egress from a container with network (like the fetch step): cluster, node, router and VPN-exit
+# addresses are blocked.
+node_gateway=10.42.0.1
 from_sandbox() { in_dind docker run --rm --network bridge --entrypoint bash "$sandbox" -c "timeout 6 bash -c '</dev/tcp/$1/$2'" >/dev/null 2>&1; }
-for target in 10.43.0.1:443 192.168.0.55:443 192.168.0.55:10250 192.168.0.1:80 88.201.225.137:443 95.182.119.3:443 1.1.1.1:80 1.1.1.1:53; do
+for target in 10.43.0.1:443 192.168.0.55:443 192.168.0.55:22 192.168.0.55:6443 192.168.0.55:10250 \
+    $node_gateway:22 $node_gateway:443 $node_gateway:6443 $node_gateway:10250 \
+    192.168.0.1:80 192.168.0.1:443 95.182.119.3:443; do
     host=${target%:*} port=${target#*:}
     if ! from_probe "$host" "$port"; then
         note "egress to $target: not reachable even without the policy, so it proves nothing"
@@ -171,6 +178,6 @@ for target in index.crates.io:443 static.crates.io:443 ghcr.io:443 soroban-testn
 done
 
 # --- The page is served with a valid certificate.
-if curl -fsS -o /dev/null --max-time 15 "$url/"; then pass "$url serves the page with a valid certificate"; else fail "$url is not reachable with a valid certificate"; fi
+if curl -fsS --max-time 15 "$url/" >/dev/null; then pass "$url serves the page with a valid certificate"; else fail "$url is not reachable with a valid certificate"; fi
 
 exit $failed

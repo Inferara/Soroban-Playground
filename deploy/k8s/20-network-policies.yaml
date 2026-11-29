@@ -67,3 +67,11 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    # The dev node's proxy: egress to public addresses goes through it. verify.sh checks what
+    # the pod can and can't reach.
+    - to:
+        - ipBlock:
+            cidr: 10.42.0.1/32
+      ports:
+        - protocol: TCP
+          port: 34281

@@ -7,7 +7,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 |---|---|
 | `00-namespace.yaml` | the namespace, its resource quota and container defaults |
 | `10-soropg.yaml` | the IDE pod (dind and Docker gate sidecars, image puller, server), its Service and Ingress |
-| `20-network-policies.yaml` | who may reach the pod (Traefik only) and where it may connect (DNS, public HTTPS) |
+| `20-network-policies.yaml` | who may reach the pod (Traefik only) and where it may connect (DNS, public HTTPS, the dev node's proxy) |
 | `images.sh` | where images come from, and the oldest server commit that may be deployed |
 | `apply.sh` | checks that `10-soropg.yaml` is ready to deploy and runs a server-side dry run; with `--apply`, then applies it and the network policies |
 | `verify.sh` | checks a running deployment |
@@ -80,3 +80,5 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
   in private, cluster, node, link-local or loopback ranges, or our own public addresses. The
   home address in that list is the one the IDE's name points at. `verify.sh` checks that it
   still matches, so a change of home address shows up there.
+- On the dev node, egress to public addresses goes through the node's proxy, which the egress
+  policy also allows. `verify.sh` checks what the pod can and can't reach.
