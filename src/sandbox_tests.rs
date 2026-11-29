@@ -394,13 +394,9 @@ async fn sandbox_registry_cache_is_kept_under_its_cap() {
     let mut config = config();
     // A cap the image's crates alone are over: everything else goes.
     config.registry_max_mb = 1;
-    in_registry(
-        &config,
-        "index=$(ls -d /cargo-registry/registry/src/*/ | head -n 1); \
+    let plant = "index=$(ls -d /cargo-registry/registry/src/*/ | head -n 1); \
          mkdir -p \"$index/zz-planted-0.0.1\" && head -c 2000000 /dev/zero > \"$index/zz-planted-0.0.1/blob\" \
-         && touch -d '2000-01-01' \"$index/zz-planted-0.0.1\"",
-    )
-    .await;
+         && touch -d '2000-01-01' \"$index/zz-planted-0.0.1\"";
     let planted = || {
         in_registry(
             &config,
@@ -409,13 +405,16 @@ async fn sandbox_registry_cache_is_kept_under_its_cap() {
         )
     };
 
-    // While another job runs, a starting job does not prune.
+    // While another job runs, a starting job does not prune. The slow job starts with nothing
+    // else running (and may prune then); the crate is planted once it is under way.
     let slow = probing_project(r#"std::thread::sleep(std::time::Duration::from_secs(60));"#);
     let running = tokio::spawn({
         let config = config.clone();
         async move { run_contract_job_with(&config, Job::Build, &slow, None).await }
     });
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!running.is_finished(), "the slow job is still running");
+    in_registry(&config, plant).await;
     timed(&config, Job::Build, &template(TEMPLATE_CARGO), "build while another runs")
         .await
         .expect("the template builds");
