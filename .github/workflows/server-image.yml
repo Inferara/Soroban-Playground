@@ -1,7 +1,9 @@
 name: Server image
 
 # Builds the server image, checks that it starts and serves the page, and scans it for secrets.
-# Only a push to main (or a manual run on main) publishes it, tagged with the commit.
+# Only a push to main (or a manual run on main) publishes it, tagged with the commit: the check
+# job, which has no write access, hands the checked image to the publish job, which runs no
+# repository code.
 on:
   pull_request:
     paths:
@@ -45,8 +47,12 @@ jobs:
     name: Build, start and scan the server image
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      image-id: ${{ steps.handoff.outputs.image-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -54,6 +60,7 @@ jobs:
           context: .
           file: Dockerfile.server
           tags: soropg-server:ci
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           push: false
           load: true
           cache-from: type=gha,scope=server
@@ -81,44 +88,47 @@ jobs:
           scanners: secret
           exit-code: "1"
 
+      - name: Hand the checked image to the publish job
+        id: handoff
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: |
+          echo "image-id=$(docker image inspect --format '{{.Id}}' soropg-server:ci)" >> "$GITHUB_OUTPUT"
+          docker save soropg-server:ci | gzip -1 > "$RUNNER_TEMP/server-image.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.handoff.outcome == 'success'
+        with:
+          name: server-image
+          path: ${{ runner.temp }}/server-image.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   publish:
     name: Publish to ghcr.io
     needs: check
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     permissions:
-      contents: read
       packages: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Build (from the check job's cache)
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          context: .
-          file: Dockerfile.server
-          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          push: false
-          load: true
-          cache-from: type=gha,scope=server
-      - name: No secrets in the image config or history
-        run: scripts/scan-image-secrets.sh "$IMAGE:sha-$GITHUB_SHA"
-      - name: No secrets in the image files
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.76.2
-          scan-type: image
-          image-ref: ${{ env.IMAGE }}:sha-${{ github.sha }}
-          scanners: secret
-          exit-code: "1"
+          name: server-image
+          path: ${{ runner.temp }}
+      - name: Load the checked image
+        env:
+          CHECKED: ${{ needs.check.outputs.image-id }}
+        run: |
+          gunzip -c "$RUNNER_TEMP/server-image.tar.gz" | docker load
+          test "$(docker image inspect --format '{{.Id}}' soropg-server:ci)" = "$CHECKED"
+          docker tag soropg-server:ci "$IMAGE:sha-$GITHUB_SHA"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push the scanned image
+      - name: Push
         run: |
           docker push "$IMAGE:sha-$GITHUB_SHA"
           digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GITHUB_SHA")
