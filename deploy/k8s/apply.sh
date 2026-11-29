@@ -8,14 +8,18 @@
 # It only runs against an explicit kubeconfig (KUBECONFIG, one file, never one named for
 # production) whose API server is the one named in DEPLOY_API_SERVER, and only into the
 # stellar-ide namespace set up by 00-namespace.yaml. It always runs a server-side dry run
-# first and applies only if that passes; with --dry-run it stops there.
+# first. Without --apply it stops there; with --apply it applies if the dry run passed.
 #
-#   KUBECONFIG=<dev kubeconfig> DEPLOY_API_SERVER=<its API server URL> deploy/k8s/apply.sh [--dry-run]
+#   KUBECONFIG=<dev kubeconfig> DEPLOY_API_SERVER=<its API server URL> deploy/k8s/apply.sh [--dry-run | --apply]
 set -euo pipefail
 
-case "${1:-}" in
-    "" | --dry-run) ;;
-    *) echo "usage: KUBECONFIG=... DEPLOY_API_SERVER=... deploy/k8s/apply.sh [--dry-run]" >&2; exit 2 ;;
+# No argument or --dry-run: a dry run only. A real apply needs --apply, alone.
+usage="usage: KUBECONFIG=... DEPLOY_API_SERVER=... deploy/k8s/apply.sh [--dry-run | --apply]"
+mode=dry-run
+case "$#:${1-}" in
+    0: | 1:--dry-run) ;;
+    1:--apply) mode=apply ;;
+    *) echo "$usage" >&2; exit 2 ;;
 esac
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -48,16 +52,16 @@ case "$KUBECONFIG" in *";"*) stop "KUBECONFIG must name one file" ;; esac
 [ -f "$KUBECONFIG" ] || stop "no kubeconfig at $KUBECONFIG"
 case "$(basename "$KUBECONFIG")" in *prod*) stop "$KUBECONFIG is a production kubeconfig" ;; esac
 [ -n "${DEPLOY_API_SERVER:-}" ] || stop "set DEPLOY_API_SERVER to the API server URL of the cluster to deploy to"
-server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+server=$(kubectl -n "$ns" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
 [ "$server" = "$DEPLOY_API_SERVER" ] || stop "KUBECONFIG points at $server, not $DEPLOY_API_SERVER"
-kubectl get namespace "$ns" -o name >/dev/null || stop "no namespace $ns on $server (apply 00-namespace.yaml first)"
+kubectl -n "$ns" get namespace "$ns" -o name >/dev/null || stop "no namespace $ns on $server (apply 00-namespace.yaml first)"
 kubectl -n "$ns" get resourcequota "$ns" -o name >/dev/null || stop "namespace $ns on $server has no quota from 00-namespace.yaml"
 
 # --- A server-side dry run first; apply only if it passes.
-kubectl apply --dry-run=server -f "$policies" -f "$manifest" || stop "the server-side dry run failed; nothing applied"
-if [ "${1:-}" = "--dry-run" ]; then
+kubectl -n "$ns" apply --dry-run=server -f "$policies" -f "$manifest" || stop "the server-side dry run failed; nothing applied"
+if [ "$mode" != apply ]; then
     echo "dry run passed against $server; nothing applied"
     exit 0
 fi
-kubectl apply -f "$policies" -f "$manifest"
+kubectl -n "$ns" apply -f "$policies" -f "$manifest"
 echo "applied to $server; now run deploy/k8s/verify.sh"
