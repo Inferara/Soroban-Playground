@@ -10,13 +10,18 @@
 #           --docker-gate. The only part that talks to Docker. It takes typed job requests
 #           (build/test/Scout this project, look up this interface) on a socket of its own and
 #           builds every docker command itself, with its own limits.
-#   puller  Pulls the sandbox image by digest into dind, then exits.
+#   loader  Loads the sandbox image into dind from the loader image (the sandbox image saved
+#           as files, which kubelet pulls), then exits. The pod itself never pulls an image.
 #   server  The IDE server. Sends its sandbox work to the gate and never talks to Docker. No
 #           credential, read-only root, unprivileged, no capabilities.
 #
 # Image digests come from the publish runs on main (sha-<commit> tags on ghcr.io). The gate is
 # the server binary, so both use the server digest. The images are public, so nothing here
-# needs a registry credential.
+# needs a registry credential. dind refers to the sandbox image by its image ID, which is the
+# config digest of the pinned sandbox image (images.sh records both).
+#
+# The egress proxy (its own pod, below) is the only way out for sandbox containers with
+# network: the gate sends the hosts each job needs to it with --add-host.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -79,10 +84,10 @@ spec:
               memory: 2Gi
               ephemeral-storage: 2Gi
             limits:
-              cpu: "4"
+              cpu: 3700m
               # Three jobs of at most 2g each (a fetch takes 1g), a prune of 256m, and the
               # daemon itself.
-              memory: 9728Mi
+              memory: 9600Mi
               ephemeral-storage: 42Gi
           volumeMounts:
             - name: docker-socket
@@ -90,18 +95,22 @@ spec:
             - name: docker-data
               mountPath: /var/lib/docker
         - name: gate
-          image: ghcr.io/inferara/soropg-server@sha256:82d9790adfef0efbc97201394524c7c73795ef06cbedd00cb349703f5f48aff9
+          image: ghcr.io/inferara/soropg-server@sha256:SERVER_DIGEST_PENDING
           restartPolicy: Always
           command: ["/usr/local/bin/soroban-playground", "--docker-gate", "/var/run/gate/gate.sock"]
           env:
             - name: DOCKER_HOST
               value: unix:///var/run/docker/docker.sock
+            # The loaded sandbox image, by image ID (see images.sh).
             - name: SANDBOX_IMAGE
-              value: ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb
+              value: sha256:SANDBOX_CONFIG_PENDING
             # One registry cache per sandbox image, so an image upgrade starts from that
             # image's crates.
             - name: SANDBOX_REGISTRY_VOLUME
-              value: soropg-registry-e3cbc1255936
+              value: soropg-registry-PENDING
+            # Containers with network reach their hosts only through the egress proxy.
+            - name: SANDBOX_EGRESS_PROXY
+              value: egress-proxy.stellar-ide.svc.cluster.local
             - name: SANDBOX_REGISTRY_MAX_MB
               value: "5120"
             # The gate's own limits, whatever the server's queue does: two builds and an
@@ -145,20 +154,23 @@ spec:
               mountPath: /var/run/gate
             - name: gate-tmp
               mountPath: /tmp
-        - name: puller
-          image: docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d
+        - name: loader
+          image: ghcr.io/inferara/soropg-sandbox@sha256:LOADER_DIGEST_PENDING
           command:
             - sh
             - -c
             - |
               set -eu
               until docker info >/dev/null 2>&1; do sleep 2; done
-              docker pull --quiet "$SANDBOX_IMAGE"
+              if ! docker image inspect "$SANDBOX_IMAGE" >/dev/null 2>&1; then
+                tar -cf - -C /sandbox . | docker load --quiet
+              fi
+              test "$(docker image inspect --format '{{.Id}}' "$SANDBOX_IMAGE")" = "$SANDBOX_IMAGE"
           env:
             - name: DOCKER_HOST
               value: unix:///var/run/docker/docker.sock
             - name: SANDBOX_IMAGE
-              value: ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb
+              value: sha256:SANDBOX_CONFIG_PENDING
           securityContext:
             runAsUser: 10001
             runAsGroup: 10001
@@ -183,7 +195,7 @@ spec:
               mountPath: /var/run/docker
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:82d9790adfef0efbc97201394524c7c73795ef06cbedd00cb349703f5f48aff9
+          image: ghcr.io/inferara/soropg-server@sha256:SERVER_DIGEST_PENDING
           ports:
             - name: http
               containerPort: 8080
@@ -204,8 +216,6 @@ spec:
               value: 10.42.0.0/24
             - name: CLIENT_IP_HEADER
               value: X-Real-Ip
-            - name: FRIENDBOT_URL
-              value: https://friendbot.stellar.org
             - name: RUST_LOG
               value: info
           securityContext:
@@ -259,6 +269,83 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
+---
+# The egress proxy (src/egress_proxy.rs): forwards TLS connections whose server name is on
+# EGRESS_ALLOW_HOSTS to a checked public address, and nothing else. EGRESS_DENY adds our own
+# public addresses and the node, pod and service ranges to the ranges it always refuses.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-proxy
+  namespace: stellar-ide
+  labels:
+    app: egress-proxy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: egress-proxy
+  template:
+    metadata:
+      labels:
+        app: egress-proxy
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: proxy
+          image: ghcr.io/inferara/soropg-server@sha256:SERVER_DIGEST_PENDING
+          command: ["/usr/local/bin/soroban-playground", "--egress-proxy", "0.0.0.0:8443"]
+          ports:
+            - name: tls
+              containerPort: 8443
+          env:
+            - name: EGRESS_ALLOW_HOSTS
+              value: index.crates.io,static.crates.io,soroban-testnet.stellar.org,mainnet.sorobanrpc.com
+            - name: EGRESS_DENY
+              value: 88.201.225.137/32,95.182.119.3/32,192.168.0.0/16,10.42.0.0/16,10.43.0.0/16
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            tcpSocket:
+              port: tls
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+              ephemeral-storage: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-proxy
+  namespace: stellar-ide
+spec:
+  type: ClusterIP
+  selector:
+    app: egress-proxy
+  ports:
+    - name: tls
+      port: 443
+      targetPort: tls
 ---
 apiVersion: v1
 kind: Service

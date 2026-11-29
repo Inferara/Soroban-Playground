@@ -1,5 +1,6 @@
-# Traffic rules for the IDE pod. The sandbox containers run inside its dind and leave through
-# the pod's own address, so the egress rule covers every container a job starts.
+# Traffic rules for the IDE pod and the egress proxy. The sandbox containers run inside the
+# IDE pod's dind and leave through the pod's own address, so its egress rule covers every
+# container a job starts: they may reach DNS and the egress proxy, nothing else.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -47,9 +48,61 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # HTTPS to public addresses only: crates.io, ghcr.io, Stellar RPC and friendbot. No
-    # private, cluster, node, link-local or loopback ranges, and none of our own public
-    # addresses.
+    # The egress proxy, which decides where a connection may go.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: egress-proxy
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-proxy-ingress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: egress-proxy
+  policyTypes: ["Ingress"]
+  ingress:
+    # Only the IDE pod.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: soropg
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-proxy-egress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: egress-proxy
+  policyTypes: ["Egress"]
+  egress:
+    # DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # HTTPS to public addresses. No private, cluster, node, link-local or loopback ranges,
+    # and none of our own public addresses (the proxy refuses those too).
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -67,3 +120,10 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    # The dev node's proxy, which carries this pod's public traffic.
+    - to:
+        - ipBlock:
+            cidr: 10.42.0.1/32
+      ports:
+        - protocol: TCP
+          port: 34281

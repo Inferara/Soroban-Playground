@@ -14,17 +14,20 @@ metadata:
   namespace: stellar-ide
 spec:
   hard:
-    # The IDE pod's limits are dind 4 CPU / 9.5Gi, gate 0.2 CPU / 768Mi and server
-    # 0.2 CPU / 640Mi; the rest leaves room for cert-manager's short-lived solver pod
-    # (0.1 CPU / 64Mi).
+    # Limits: the IDE pod (dind 3.7 CPU / 9600Mi, gate 0.2 / 768Mi, server 0.2 / 640Mi) is
+    # 4.1 CPU / 11008Mi, the egress proxy 0.2 / 128Mi, which makes 4.3 / 11136Mi. That leaves
+    # 0.1 / 64Mi each for cert-manager's short-lived solver pod and verify.sh's probe pod (the
+    # container defaults below): 4.5 / 11Gi when both run at once.
     limits.cpu: "4.5"
     limits.memory: 11Gi
     requests.cpu: "1"
     requests.memory: 3Gi
     limits.ephemeral-storage: 45Gi
     requests.ephemeral-storage: 4Gi
-    pods: "3"
-    services: "2"
+    # The IDE, the egress proxy, the solver, the probe, and one for a replacement pod.
+    pods: "5"
+    # The IDE's, the egress proxy's and the solver's.
+    services: "3"
     services.loadbalancers: "0"
     # cert-manager's HTTP-01 solver uses a NodePort Service while a certificate is issued.
     services.nodeports: "1"
