@@ -13,9 +13,8 @@ on:
       - frontend/templates/**
       - src/docker.rs
       - src/sandbox_tests.rs
-      - src/bin/soropg_docker_gate.rs
+      - src/gate.rs
       - scripts/scan-image-secrets.sh
-      - scripts/gate-check.sh
       - .github/workflows/sandbox-image.yml
   push:
     branches: [main]
@@ -24,9 +23,8 @@ on:
       - frontend/templates/**
       - src/docker.rs
       - src/sandbox_tests.rs
-      - src/bin/soropg_docker_gate.rs
+      - src/gate.rs
       - scripts/scan-image-secrets.sh
-      - scripts/gate-check.sh
       - .github/workflows/sandbox-image.yml
   workflow_dispatch:
 
@@ -73,21 +71,10 @@ jobs:
           cache-to: type=gha,mode=max
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Start the Docker API gate in front of the runner's daemon
-        run: |
-          cargo build --bin soropg_docker_gate
-          SANDBOX_IMAGE=wasm_sandbox:ci GATE_UPSTREAM=/var/run/docker.sock             GATE_LISTEN="$RUNNER_TEMP/gate.sock" GATE_REGISTRY_VOLUME_PREFIX=soropg-it-registry             nohup target/debug/soropg_docker_gate > "$RUNNER_TEMP/gate.log" 2>&1 &
-          for i in $(seq 1 30); do [ -S "$RUNNER_TEMP/gate.sock" ] && break; sleep 1; done
-          test -S "$RUNNER_TEMP/gate.sock"
-      - name: The gate refuses everything the server doesn't do
-        run: scripts/gate-check.sh "$RUNNER_TEMP/gate.sock" wasm_sandbox:ci soropg-it-registry-gate-check
-      - name: Sandbox isolation tests (the server's calls go through the gate)
+      - name: Sandbox isolation tests (and a job through the Docker gate)
         env:
           SANDBOX_IMAGE: wasm_sandbox:ci
-        run: SANDBOX_DOCKER_HOST="unix://$RUNNER_TEMP/gate.sock" cargo test -- --ignored --test-threads=1 --nocapture sandbox_
-      - name: Gate log
-        if: always()
-        run: cat "$RUNNER_TEMP/gate.log" || true
+        run: cargo test -- --ignored --test-threads=1 --nocapture sandbox_
       - name: No secrets in the image config or history
         run: scripts/scan-image-secrets.sh wasm_sandbox:ci
       - name: No secrets in the image files

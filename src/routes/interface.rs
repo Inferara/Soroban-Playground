@@ -6,7 +6,7 @@ use tokio::{sync::mpsc, time};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::{
-    docker::run_contract_interface,
+    docker::{run_contract_interface, InterfaceNetwork},
     models::InterfaceRequest,
     queue::BUILD_QUEUE,
     routes::jobs::client_key,
@@ -28,18 +28,17 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
     };
 
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
-    let network = req.network.clone();
-    let contract_id = req.contract.clone();
-    let clean_network: String = network.chars().filter(|c| c.is_alphanumeric()).collect();
-    let clean_contract_id: String = contract_id
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
-    let mut clean_network_string = clean_network.clone();
-    if clean_network_string == "public" {
-        clean_network_string = "mainnet --rpc-url https://mainnet.sorobanrpc.com --network-passphrase \"Public Global Stellar Network ; September 2015\"".to_string();
-    } else if clean_network_string == "futurenet" {
-        clean_network_string = "futurenet --rpc-url https://rpc-futurenet.stellar.org --network-passphrase \"Test SDF Future Network ; October 2022\"".to_string();
+    let clean_network: String = req.network.chars().filter(|c| c.is_alphanumeric()).collect();
+    let clean_contract_id: String = req.contract.chars().filter(|c| c.is_alphanumeric()).collect();
+    let Some(network) = InterfaceNetwork::from_name(&clean_network) else {
+        return HttpResponse::BadRequest()
+            .content_type("text/plain; charset=utf-8")
+            .body("Interface Errors: \nUnknown network.\n");
+    };
+    if clean_contract_id.len() != 56 {
+        return HttpResponse::BadRequest()
+            .content_type("text/plain; charset=utf-8")
+            .body("Interface Errors: \nThat is not a contract id.\n");
     }
 
     tokio::spawn(async move {
@@ -54,7 +53,7 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
         };
         let mut heartbeat = time::interval(Duration::from_secs(25));
 
-        let interface_fut = run_contract_interface(&clean_network_string, &clean_contract_id);
+        let interface_fut = run_contract_interface(network, &clean_contract_id);
         tokio::pin!(interface_fut);
 
         loop {

@@ -229,27 +229,12 @@ impl Drop for ContainerGuard {
     }
 }
 
-/// The daemon the server's docker calls go to, when it isn't DOCKER_HOST's:
-/// `SANDBOX_DOCKER_HOST`. The isolation tests use it to send only the server's calls through
-/// the Docker API gate, while their own setup talks to the daemon directly.
-fn docker_host_override() -> Option<String> {
-    std::env::var("SANDBOX_DOCKER_HOST").ok().filter(|v| !v.trim().is_empty())
-}
-
 fn docker_command() -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("docker");
-    if let Some(host) = docker_host_override() {
-        command.env("DOCKER_HOST", host);
-    }
-    command
+    tokio::process::Command::new("docker")
 }
 
 fn blocking_docker_command() -> std::process::Command {
-    let mut command = std::process::Command::new("docker");
-    if let Some(host) = docker_host_override() {
-        command.env("DOCKER_HOST", host);
-    }
-    command
+    std::process::Command::new("docker")
 }
 
 /// Label on every sandbox container, so leftovers can be found after a restart.
@@ -612,6 +597,49 @@ impl Project {
     #[cfg(not(test))]
     fn sends_toolchain_files(&self) -> bool {
         false
+    }
+
+    /// A project as the gate receives it from the server: already prepared, checked again here
+    /// for everything that matters to the sandbox (paths, toolchain files, sizes, dependency
+    /// sources, the contract name, which ends up in the job's script).
+    pub fn from_gate_request(files: Vec<(String, String)>, contract_name: &str) -> Result<Self, String> {
+        let name_ok = !contract_name.is_empty()
+            && contract_name.len() <= 64
+            && contract_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !name_ok {
+            return Err("not a contract name".into());
+        }
+        if files.len() > MAX_PROJECT_FILES {
+            return Err(format!("A project may have at most {} files.", MAX_PROJECT_FILES));
+        }
+        let total: usize = files.iter().map(|(p, c)| p.len() + c.len()).sum();
+        if total > MAX_PROJECT_BYTES {
+            return Err(format!("A project may be at most {} MB in total.", MAX_PROJECT_BYTES / (1024 * 1024)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (path, content) in &files {
+            if !is_safe_relative_path(path) {
+                return Err(format!("Invalid filename: {}", path));
+            }
+            if !seen.insert(path.as_str()) {
+                return Err(format!("Duplicate file: {}", path));
+            }
+            if is_forbidden_file(path) {
+                return Err(format!("{} is not supported here.", path));
+            }
+            if is_manifest(path) {
+                check_dependency_sources(path, content)?;
+            }
+        }
+        if !files.iter().any(|(p, _)| p == "Cargo.toml") {
+            return Err("Cargo.toml file is required but not provided".into());
+        }
+        Ok(Self {
+            files,
+            contract_name: contract_name.to_string(),
+            #[cfg(test)]
+            send_toolchain_files: false,
+        })
     }
 
     pub fn wasm_name(&self) -> String {
@@ -1013,9 +1041,31 @@ async fn fetch_dependencies(
     }
 }
 
-/// Runs a build, test or Scout job. Streams the job's output to `tx` while it runs (if given)
-/// and returns everything it printed plus, for builds, the WASM.
+/// Runs a build, test or Scout job: through the gate when one is configured
+/// (`SANDBOX_GATE_SOCKET`), otherwise here. Streams the job's output to `tx` while it runs (if
+/// given) and returns everything it printed plus, for builds, the WASM.
 pub async fn run_contract_job(
+    job: Job,
+    project: &Project,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+) -> Result<JobOutput, String> {
+    if let Some(socket) = crate::gate::socket_from_env() {
+        let request = crate::gate::GateRequest::Job {
+            kind: job.into(),
+            contract_name: project.contract_name.clone(),
+            files: project.files.clone(),
+            stream: tx.is_some(),
+        };
+        return match crate::gate::call_socket(&socket, &request, tx).await? {
+            crate::gate::Done::Job(output) => Ok(output),
+            crate::gate::Done::Interface(_) => Err("unexpected reply from the sandbox".into()),
+        };
+    }
+    run_contract_job_locally(job, project, tx).await
+}
+
+/// Runs a job with the sandbox runner in this process (the gate, or a server with no gate).
+pub async fn run_contract_job_locally(
     job: Job,
     project: &Project,
     tx: Option<mpsc::UnboundedSender<Bytes>>,
@@ -1092,8 +1142,65 @@ pub async fn run_contract_job_with(
     Ok(JobOutput { output, wasm })
 }
 
+/// The networks a contract interface can be looked up on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterfaceNetwork {
+    Testnet,
+    Futurenet,
+    Mainnet,
+}
+
+impl InterfaceNetwork {
+    /// The page's names for the networks ("public" is mainnet).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "testnet" => Some(Self::Testnet),
+            "futurenet" => Some(Self::Futurenet),
+            "public" | "mainnet" => Some(Self::Mainnet),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Testnet => "testnet",
+            Self::Futurenet => "futurenet",
+            Self::Mainnet => "public",
+        }
+    }
+
+    fn cli_args(self) -> &'static str {
+        match self {
+            Self::Testnet => "testnet",
+            Self::Futurenet => "futurenet --rpc-url https://rpc-futurenet.stellar.org --network-passphrase \"Test SDF Future Network ; October 2022\"",
+            Self::Mainnet => "mainnet --rpc-url https://mainnet.sorobanrpc.com --network-passphrase \"Public Global Stellar Network ; September 2015\"",
+        }
+    }
+}
+
+/// Looks up a deployed contract's interface: through the gate when one is configured
+/// (`SANDBOX_GATE_SOCKET`), otherwise here.
+pub async fn run_contract_interface(network: InterfaceNetwork, contract_id: &str) -> Result<Vec<u8>, String> {
+    if let Some(socket) = crate::gate::socket_from_env() {
+        let request = crate::gate::GateRequest::Interface {
+            network: network.name().to_string(),
+            contract_id: contract_id.to_string(),
+        };
+        return match crate::gate::call_socket(&socket, &request, None).await? {
+            crate::gate::Done::Interface(output) => Ok(output),
+            crate::gate::Done::Job(_) => Err("unexpected reply from the sandbox".into()),
+        };
+    }
+    run_contract_interface_locally(network, contract_id).await
+}
+
 /// Looks up a deployed contract's interface. Needs network (Stellar RPC); runs no project code.
-pub async fn run_contract_interface(network_args: &str, contract_id: &str) -> Result<Vec<u8>, String> {
+/// The contract id must already be checked (the gate checks it; so does the interface route).
+pub async fn run_contract_interface_locally(network: InterfaceNetwork, contract_id: &str) -> Result<Vec<u8>, String> {
+    if !(contract_id.len() == 56 && contract_id.chars().all(|c| c.is_ascii_alphanumeric())) {
+        return Err("not a contract id".into());
+    }
+    let network_args = network.cli_args();
     let config = SandboxConfig::from_env();
     let name = container_name();
     let mut args = isolation_args(&name, &INTERFACE_LIMITS, SANDBOX_TOOLCHAIN);

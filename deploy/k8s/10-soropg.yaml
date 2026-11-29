@@ -6,15 +6,17 @@
 #           emptyDir that the gate and the puller mount, the server doesn't. /var/lib/docker is
 #           an emptyDir with a size limit, so a full disk evicts this pod and never fills the
 #           node. Containers it starts can't reach the server's port inside the pod.
-#   gate    soropg-docker-gate (also a native sidecar): a Docker API proxy that lets through
-#           only the calls the server makes, on a socket of its own.
+#   gate    The Docker gate (also a native sidecar): the server binary started with
+#           --docker-gate. The only part that talks to Docker. It takes typed job requests
+#           (build/test/Scout this project, look up this interface) on a socket of its own and
+#           builds every docker command itself, with its own limits.
 #   puller  Pulls the sandbox image by digest into dind with the registry credential, then
 #           exits. The only part that sees the credential.
-#   server  The IDE server. Talks to Docker only through the gate. No credential, read-only
-#           root, unprivileged, no capabilities.
+#   server  The IDE server. Sends its sandbox work to the gate and never talks to Docker. No
+#           credential, read-only root, unprivileged, no capabilities.
 #
 # Image digests come from the publish runs on main (sha-<commit> tags on ghcr.io). The gate is
-# in the server image, so both use the server digest.
+# the server binary, so both use the server digest.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -90,21 +92,31 @@ spec:
         - name: gate
           image: ghcr.io/inferara/soropg-server@sha256:SERVER_DIGEST
           restartPolicy: Always
-          command: ["/usr/local/bin/soropg-docker-gate"]
+          command: ["/usr/local/bin/soroban-playground", "--docker-gate", "/var/run/gate/gate.sock"]
           env:
+            - name: DOCKER_HOST
+              value: unix:///var/run/docker/docker.sock
             - name: SANDBOX_IMAGE
               value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
-            - name: GATE_REGISTRY_VOLUME_PREFIX
+            # One registry cache per sandbox image, so an image upgrade starts from that
+            # image's crates.
+            - name: SANDBOX_REGISTRY_VOLUME
               value: soropg-registry-c524aedcd315
-            - name: GATE_UPSTREAM
-              value: /var/run/docker/docker.sock
-            - name: GATE_LISTEN
-              value: /var/run/gate/docker.sock
+            - name: SANDBOX_REGISTRY_MAX_MB
+              value: "5120"
+            # The gate's own limits, whatever the server's queue does: two builds and an
+            # interface lookup at once, and no more than 24 requests open.
+            - name: GATE_MAX_JOBS
+              value: "3"
+            - name: GATE_MAX_CONNECTIONS
+              value: "24"
+            - name: RUST_LOG
+              value: info
           startupProbe:
             exec:
-              command: ["test", "-S", "/var/run/gate/docker.sock"]
+              command: ["test", "-S", "/var/run/gate/gate.sock"]
             periodSeconds: 1
-            failureThreshold: 30
+            failureThreshold: 60
           securityContext:
             runAsUser: 10001
             runAsGroup: 10001
@@ -117,18 +129,20 @@ spec:
               type: RuntimeDefault
           resources:
             requests:
-              cpu: 50m
-              memory: 32Mi
-              ephemeral-storage: 32Mi
-            limits:
               cpu: 100m
-              memory: 64Mi
+              memory: 128Mi
               ephemeral-storage: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+              ephemeral-storage: 256Mi
           volumeMounts:
             - name: docker-socket
               mountPath: /var/run/docker
             - name: gate-socket
               mountPath: /var/run/gate
+            - name: gate-tmp
+              mountPath: /tmp
         - name: puller
           image: docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d
           command:
@@ -177,17 +191,9 @@ spec:
             - name: http
               containerPort: 8080
           env:
-            # The gate, not the Docker daemon.
-            - name: DOCKER_HOST
-              value: unix:///var/run/gate/docker.sock
-            - name: SANDBOX_IMAGE
-              value: ghcr.io/inferara/soropg-sandbox@sha256:c524aedcd3153106f207ec951903ec75ea9b877da8cd37002660ccc774381564
-            # One registry cache per sandbox image, so an image upgrade starts from that
-            # image's crates.
-            - name: SANDBOX_REGISTRY_VOLUME
-              value: soropg-registry-c524aedcd315
-            - name: SANDBOX_REGISTRY_MAX_MB
-              value: "5120"
+            # Sandbox work goes to the gate; the server has no Docker socket.
+            - name: SANDBOX_GATE_SOCKET
+              value: /var/run/gate/gate.sock
             - name: BUILD_MAX_RUNNING
               value: "2"
             - name: BUILD_MAX_WAITING
@@ -195,7 +201,8 @@ spec:
             # Traefik's pod address changes whenever it restarts, so it can't be pinned here.
             # This is the node's pod range (one node, k3s gives it 10.42.0.0/24); the ingress
             # NetworkPolicy lets only Traefik connect, so in practice only Traefik's
-            # X-Real-Ip is believed.
+            # X-Real-Ip is believed. The range also holds the node's own address (10.42.0.1);
+            # accepted as a low risk, since only processes on the node could use it.
             - name: TRUSTED_PROXIES
               value: 10.42.0.0/24
             - name: CLIENT_IP_HEADER
@@ -229,12 +236,12 @@ spec:
             failureThreshold: 4
           resources:
             requests:
-              cpu: 250m
-              memory: 512Mi
+              cpu: 100m
+              memory: 256Mi
               ephemeral-storage: 256Mi
             limits:
-              cpu: 300m
-              memory: 896Mi
+              cpu: 200m
+              memory: 640Mi
               ephemeral-storage: 1Gi
           volumeMounts:
             - name: gate-socket
@@ -246,6 +253,9 @@ spec:
           emptyDir: {}
         - name: gate-socket
           emptyDir: {}
+        - name: gate-tmp
+          emptyDir:
+            sizeLimit: 256Mi
         - name: docker-data
           emptyDir:
             sizeLimit: 40Gi

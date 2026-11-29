@@ -16,8 +16,8 @@ metadata:
   namespace: stellar-ide
 spec:
   hard:
-    # The IDE pod's limits are dind 4 CPU / 10Gi, gate 0.1 CPU / 64Mi and server
-    # 0.3 CPU / 896Mi; the rest leaves room for cert-manager's short-lived solver pod
+    # The IDE pod's limits are dind 4 CPU / 10Gi, gate 0.2 CPU / 256Mi and server
+    # 0.2 CPU / 640Mi; the rest leaves room for cert-manager's short-lived solver pod
     # (0.1 CPU / 64Mi).
     limits.cpu: "4.5"
     limits.memory: 11Gi

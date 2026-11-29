@@ -6,7 +6,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | File | What it sets up |
 |---|---|
 | `00-namespace.yaml` | the namespace, its resource quota and container defaults |
-| `10-soropg.yaml` | the IDE pod (dind and Docker API gate sidecars, image puller, server), its Service and Ingress |
+| `10-soropg.yaml` | the IDE pod (dind and Docker gate sidecars, image puller, server), its Service and Ingress |
 | `20-network-policies.yaml` | who may reach the pod (Traefik only) and where it may connect (DNS, public HTTPS) |
 | `verify.sh` | checks a running deployment |
 | `load-check.sh` | checks from outside that client addresses can't be claimed and that real clients are told apart, and puts the node under load |
@@ -36,29 +36,29 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
   - `/var/lib/docker` is an emptyDir limited to 40 Gi. If it grows past that, kubelet evicts
     the pod rather than letting it fill the node. The sandbox image is then pulled again when
     the pod restarts.
-- **gate** (`soropg-docker-gate`, in the server image) is a second native sidecar. It's a
-  Docker API proxy on a socket of its own, and the server's only way to reach Docker. It lets
-  through only the calls the server makes:
-  - creating a sandbox container exactly as the server does: the pinned image, the sandbox user
-    and label, no capabilities, `no-new-privileges`, a read-only root, no host namespaces,
-    devices, bind mounts or ports, only the registry volume, the job's own `/target` volume and
-    tmpfs, and the job's limits;
-  - attaching to, starting, waiting for and removing sandbox containers;
-  - listing, inspecting the sandbox image, and pruning sandbox volumes.
+- **gate** is the server binary started with `--docker-gate`, as a second native sidecar. It is
+  the only part that talks to Docker. It takes typed requests on a socket of its own, and has
+  nothing else to accept:
+  - build, test or run Scout on this project;
+  - look up this contract's interface on this network.
 
-  It refuses everything else. `scripts/gate-check.sh` holds the list of refused calls that CI
-  sends through it, and the isolation tests run through it too.
+  The gate checks the project again (paths, toolchain files, size, crates.io-only dependencies,
+  the contract name). It builds every docker command itself, from fixed templates and its own
+  configuration: the image, the registry volume and the cache cap. Whatever the server's queue
+  does, it runs at most `GATE_MAX_JOBS` requests at once and keeps at most
+  `GATE_MAX_CONNECTIONS` open. Closing a connection stops that job's container.
 - **puller** pulls the sandbox image by digest into dind, using the registry secret, then
   exits.
 - **server** starts once the puller is done.
-  - No credential and no Docker socket: it reaches Docker only through the gate, and runs as
-    uid 10001 with a read-only root, no capabilities and the runtime's default seccomp
-    profile.
+  - No credential and no Docker socket: it sends its sandbox work to the gate
+    (`SANDBOX_GATE_SOCKET`) and never talks to Docker. It runs as uid 10001 with a read-only
+    root, no capabilities and the runtime's default seccomp profile.
   - Containers dind starts can't connect to the server's port inside the pod. A rule in dind's
     network namespace drops their traffic to 8080.
   - `TRUSTED_PROXIES` is the node's pod range, `10.42.0.0/24`, rather than Traefik's own
     address, which changes whenever Traefik restarts. The ingress policy lets only Traefik
-    connect, so only Traefik's `X-Real-Ip` is believed.
+    connect, so only Traefik's `X-Real-Ip` is believed. The range also holds the node's own
+    address. That's accepted as a low risk, since only processes on the node could use it.
   - The AI assistant is off: `OPENROUTER_API_KEY` isn't set, and won't be until sign-in is in
     place.
 - The egress policy applies to the whole pod. That includes every container dind starts, since

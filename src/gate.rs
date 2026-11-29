@@ -1,0 +1,604 @@
+//! The Docker gate: a small job service that is the only thing with access to the Docker daemon.
+//!
+//! In the hosted setup the server doesn't talk to Docker at all. It sends the gate a typed
+//! request over a unix socket ("build this project", "look up this contract's interface"), and
+//! the gate runs it with the sandbox runner in `docker.rs`. Every docker command line is built
+//! here from fixed templates and the gate's own configuration (image, registry volume, cache
+//! cap), so nothing the server sends reaches the daemon as it was sent.
+//!
+//! The gate is the same binary as the server, started with `--docker-gate`. It enforces its own
+//! limits, whatever the server's build queue does: at most `GATE_MAX_JOBS` requests run at once
+//! and at most `GATE_MAX_CONNECTIONS` are open (running or waiting); more are refused.
+//!
+//! Wire format, both ways: frames of a type byte, a big-endian u32 length and the payload.
+//! - `Q` (server to gate, once): the request as JSON ([`GateRequest`]).
+//! - `O` (gate to server, any number): output as the job prints it.
+//! - `R` (gate to server, last): the result as JSON ([`GateResult`]).
+//!
+//! Closing the connection cancels the request: its container is stopped and removed. Anything
+//! that isn't one well-formed `Q` frame with a valid request gets an error result and the
+//! connection is closed.
+
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use base64::Engine;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, Semaphore},
+};
+
+use crate::docker::{InterfaceNetwork, Job, JobOutput, Project};
+
+/// Largest request frame: a project of at most 2 MB, as JSON.
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// Largest result frame: the job's output (capped at 2 MB per stream) and the WASM, as JSON.
+const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
+/// How long a new connection may take to send its request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+const FRAME_REQUEST: u8 = b'Q';
+const FRAME_OUTPUT: u8 = b'O';
+const FRAME_RESULT: u8 = b'R';
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobKind {
+    Build,
+    Test,
+    Scout,
+}
+
+impl From<Job> for JobKind {
+    fn from(job: Job) -> Self {
+        match job {
+            Job::Build => JobKind::Build,
+            Job::Test => JobKind::Test,
+            Job::Scout => JobKind::Scout,
+        }
+    }
+}
+
+impl From<JobKind> for Job {
+    fn from(kind: JobKind) -> Self {
+        match kind {
+            JobKind::Build => Job::Build,
+            JobKind::Test => Job::Test,
+            JobKind::Scout => Job::Scout,
+        }
+    }
+}
+
+/// What the server may ask for. There is nothing else to ask: no image, no volume, no limit,
+/// no container setting.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "op")]
+pub enum GateRequest {
+    Job {
+        kind: JobKind,
+        contract_name: String,
+        files: Vec<(String, String)>,
+        /// Whether the output is streamed to the user as it comes.
+        stream: bool,
+    },
+    Interface {
+        network: String,
+        contract_id: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, tag = "result")]
+pub enum GateResult {
+    Job { output: String, wasm: Option<String> },
+    Interface { output: String },
+    Error { message: String },
+}
+
+/// A request that passed the gate's own checks.
+pub enum Validated {
+    Job { job: Job, project: Project, stream: bool },
+    Interface { network: InterfaceNetwork, contract_id: String },
+}
+
+pub enum Done {
+    Job(JobOutput),
+    Interface(Vec<u8>),
+}
+
+fn is_contract_id(id: &str) -> bool {
+    id.len() == 56 && id.starts_with('C') && id.chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c))
+}
+
+impl GateRequest {
+    pub fn validate(self) -> Result<Validated, String> {
+        match self {
+            GateRequest::Job { kind, contract_name, files, stream } => {
+                let project = Project::from_gate_request(files, &contract_name)?;
+                Ok(Validated::Job { job: kind.into(), project, stream })
+            }
+            GateRequest::Interface { network, contract_id } => {
+                let network = InterfaceNetwork::from_name(&network).ok_or("unknown network")?;
+                if !is_contract_id(&contract_id) {
+                    return Err("not a contract id".into());
+                }
+                Ok(Validated::Interface { network, contract_id })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Framing
+
+async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, payload: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(payload.len()).map_err(|_| std::io::Error::other("frame too large"))?;
+    w.write_all(&[kind]).await?;
+    w.write_all(&len.to_be_bytes()).await?;
+    w.write_all(payload).await?;
+    w.flush().await
+}
+
+/// Reads one frame. None at a clean end of the stream.
+async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> Result<Option<(u8, Vec<u8>)>, String> {
+    let mut kind = [0u8; 1];
+    match r.read(&mut kind).await {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len).await.map_err(|e| e.to_string())?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > max {
+        return Err("frame too large".into());
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload).await.map_err(|e| e.to_string())?;
+    Ok(Some((kind[0], payload)))
+}
+
+fn result_frame(result: &GateResult) -> Vec<u8> {
+    serde_json::to_vec(result).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The gate side
+
+pub type RunFuture = Pin<Box<dyn Future<Output = Result<Done, String>> + Send>>;
+/// Runs a validated request; the sandbox runner in production, a stand-in in tests.
+pub type Runner = Arc<dyn Fn(Validated, Option<mpsc::UnboundedSender<Bytes>>) -> RunFuture + Send + Sync>;
+
+pub struct Gate {
+    runner: Runner,
+    jobs: Arc<Semaphore>,
+    connections: Arc<Semaphore>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GateLimits {
+    pub max_jobs: usize,
+    pub max_connections: usize,
+}
+
+impl GateLimits {
+    /// `GATE_MAX_JOBS` (default 3: two builds and an interface lookup) and
+    /// `GATE_MAX_CONNECTIONS` (default 24).
+    pub fn from_env() -> Self {
+        let read = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(default)
+        };
+        Self {
+            max_jobs: read("GATE_MAX_JOBS", 3),
+            max_connections: read("GATE_MAX_CONNECTIONS", 24),
+        }
+    }
+}
+
+impl Gate {
+    pub fn new(runner: Runner, limits: GateLimits) -> Self {
+        Self {
+            runner,
+            jobs: Arc::new(Semaphore::new(limits.max_jobs)),
+            connections: Arc::new(Semaphore::new(limits.max_connections)),
+        }
+    }
+
+    /// Serves one connection: one request, its output, its result.
+    pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S) {
+        let (mut r, mut w) = tokio::io::split(stream);
+        let Ok(_open) = self.connections.clone().try_acquire_owned() else {
+            let busy = GateResult::Error { message: "The sandbox is busy right now. Please try again in a minute.".into() };
+            let _ = write_frame(&mut w, FRAME_RESULT, &result_frame(&busy)).await;
+            return;
+        };
+        let refuse = |message: String| GateResult::Error { message };
+
+        let request = match tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut r, MAX_REQUEST_BYTES)).await {
+            Ok(Ok(Some((FRAME_REQUEST, payload)))) => serde_json::from_slice::<GateRequest>(&payload)
+                .map_err(|e| format!("not a valid request: {e}"))
+                .and_then(GateRequest::validate),
+            Ok(Ok(Some(_))) => Err("not a request frame".into()),
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => Err(format!("bad frame: {e}")),
+            Err(_) => Err("no request in time".into()),
+        };
+        let validated = match request {
+            Ok(v) => v,
+            Err(message) => {
+                tracing::warn!(%message, "gate refused a request");
+                let _ = write_frame(&mut w, FRAME_RESULT, &result_frame(&refuse(message))).await;
+                let _ = w.shutdown().await;
+                return;
+            }
+        };
+
+        // Wait for a job slot; give up if the server goes away meanwhile.
+        let mut probe = [0u8; 1];
+        let _slot = tokio::select! {
+            slot = self.jobs.clone().acquire_owned() => match slot {
+                Ok(slot) => slot,
+                Err(_) => return,
+            },
+            _ = r.read(&mut probe) => return,
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Bytes>();
+        let run = (self.runner)(validated, Some(tx));
+        tokio::pin!(run);
+        let outcome = loop {
+            tokio::select! {
+                done = &mut run => break Some(done),
+                Some(chunk) = rx.recv() => {
+                    if write_frame(&mut w, FRAME_OUTPUT, &chunk).await.is_err() {
+                        break None;
+                    }
+                }
+                // The server sends nothing after its request: any byte, or the end of the
+                // stream, means it has gone away. Dropping `run` stops the job.
+                _ = r.read(&mut probe) => break None,
+            }
+        };
+        let Some(done) = outcome else { return };
+        while let Ok(chunk) = rx.try_recv() {
+            if write_frame(&mut w, FRAME_OUTPUT, &chunk).await.is_err() {
+                return;
+            }
+        }
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let result = match done {
+            Ok(Done::Job(output)) => GateResult::Job { output: b64(&output.output), wasm: output.wasm.as_deref().map(b64) },
+            Ok(Done::Interface(output)) => GateResult::Interface { output: b64(&output) },
+            Err(message) => GateResult::Error { message },
+        };
+        let _ = write_frame(&mut w, FRAME_RESULT, &result_frame(&result)).await;
+        let _ = w.shutdown().await;
+    }
+}
+
+/// The production runner: the sandbox runner in `docker.rs`, with the gate's own configuration.
+pub fn sandbox_runner() -> Runner {
+    Arc::new(|validated, tx| {
+        Box::pin(async move {
+            match validated {
+                Validated::Job { job, project, stream } => {
+                    let tx = if stream { tx } else { None };
+                    crate::docker::run_contract_job_locally(job, &project, tx).await.map(Done::Job)
+                }
+                Validated::Interface { network, contract_id } => {
+                    crate::docker::run_contract_interface_locally(network, &contract_id).await.map(Done::Interface)
+                }
+            }
+        })
+    })
+}
+
+/// Runs the gate on a unix socket until the process ends.
+#[cfg(unix)]
+pub async fn run(socket: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(socket);
+    let listener = tokio::net::UnixListener::bind(socket)?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))?;
+    crate::docker::remove_leftover_sandboxes().await;
+    let limits = GateLimits::from_env();
+    tracing::info!(socket, max_jobs = limits.max_jobs, max_connections = limits.max_connections, "docker gate listening");
+    let gate = Arc::new(Gate::new(sandbox_runner(), limits));
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let gate = gate.clone();
+        tokio::spawn(async move { gate.serve_connection(stream).await });
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn run(_socket: &str) -> std::io::Result<()> {
+    let _ = (sandbox_runner, GateLimits::from_env);
+    Err(std::io::Error::other("the docker gate runs on unix only"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server side
+
+/// The gate's socket, if this server sends its sandbox work to a gate (`SANDBOX_GATE_SOCKET`).
+pub fn socket_from_env() -> Option<String> {
+    std::env::var("SANDBOX_GATE_SOCKET").ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Sends one request and waits for its result, forwarding output to `tx` as it comes.
+/// Dropping the returned future closes the connection, which stops the job.
+pub async fn call<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    request: &GateRequest,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+) -> Result<Done, String> {
+    let (mut r, mut w) = tokio::io::split(stream);
+    let payload = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    write_frame(&mut w, FRAME_REQUEST, &payload).await.map_err(|e| format!("The sandbox is not reachable: {e}"))?;
+    let decode = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).map_err(|e| e.to_string());
+    loop {
+        match read_frame(&mut r, MAX_RESULT_BYTES).await? {
+            Some((FRAME_OUTPUT, chunk)) => {
+                if let Some(tx) = &tx {
+                    let _ = tx.send(Bytes::from(chunk));
+                }
+            }
+            Some((FRAME_RESULT, payload)) => {
+                let result: GateResult = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
+                return match result {
+                    GateResult::Job { output, wasm } => Ok(Done::Job(JobOutput {
+                        output: decode(&output)?,
+                        wasm: wasm.as_deref().map(decode).transpose()?,
+                    })),
+                    GateResult::Interface { output } => Ok(Done::Interface(decode(&output)?)),
+                    GateResult::Error { message } => Err(message),
+                };
+            }
+            Some(_) => return Err("unexpected reply from the sandbox".into()),
+            None => return Err("The sandbox closed the connection.".into()),
+        }
+    }
+}
+
+#[cfg(unix)]
+pub async fn call_socket(socket: &str, request: &GateRequest, tx: Option<mpsc::UnboundedSender<Bytes>>) -> Result<Done, String> {
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .map_err(|e| format!("The sandbox is not reachable: {e}"))?;
+    call(stream, request, tx).await
+}
+
+#[cfg(not(unix))]
+pub async fn call_socket(_socket: &str, _request: &GateRequest, _tx: Option<mpsc::UnboundedSender<Bytes>>) -> Result<Done, String> {
+    Err("the docker gate runs on unix only".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TEMPLATE_CARGO: &str = include_str!("../frontend/templates/Cargo.toml");
+    const TEMPLATE_LIB: &str = include_str!("../frontend/templates/lib.rs");
+    const CONTRACT: &str = "CA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAXE";
+
+    fn job_request() -> GateRequest {
+        GateRequest::Job {
+            kind: JobKind::Build,
+            contract_name: "ExampleContract".into(),
+            files: vec![
+                ("Cargo.toml".into(), TEMPLATE_CARGO.replace("name = \"project\"", "name = \"example_contract\"")),
+                ("src/lib.rs".into(), TEMPLATE_LIB.into()),
+            ],
+            stream: true,
+        }
+    }
+
+    /// A runner that counts its calls, prints one line, and finishes when `release` says so.
+    fn stand_in(calls: Arc<AtomicUsize>, release: Arc<tokio::sync::Notify>) -> Runner {
+        Arc::new(move |validated, tx| {
+            let calls = calls.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = tx {
+                    let _ = tx.send(Bytes::from_static(b"compiling\n"));
+                }
+                release.notified().await;
+                match validated {
+                    Validated::Job { .. } => Ok(Done::Job(JobOutput { output: b"done".to_vec(), wasm: Some(b"\0asm".to_vec()) })),
+                    Validated::Interface { .. } => Ok(Done::Interface(b"interface".to_vec())),
+                }
+            })
+        })
+    }
+
+    fn gate(limits: GateLimits) -> (Arc<Gate>, Arc<AtomicUsize>, Arc<tokio::sync::Notify>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        (Arc::new(Gate::new(stand_in(calls.clone(), release.clone()), limits)), calls, release)
+    }
+
+    fn limits() -> GateLimits {
+        GateLimits { max_jobs: 2, max_connections: 3 }
+    }
+
+    /// Connects a client to the gate over an in-memory pipe.
+    fn connect(gate: &Arc<Gate>) -> tokio::io::DuplexStream {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let gate = gate.clone();
+        tokio::spawn(async move { gate.serve_connection(server).await });
+        client
+    }
+
+    async fn reply_to_raw(gate: &Arc<Gate>, raw: &[u8]) -> Vec<u8> {
+        let mut client = connect(gate);
+        client.write_all(raw).await.unwrap();
+        let mut reply = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut reply)).await;
+        reply
+    }
+
+    fn is_error_result(reply: &[u8]) -> bool {
+        reply.first() == Some(&FRAME_RESULT)
+            && serde_json::from_slice::<GateResult>(&reply[5..]).is_ok_and(|r| matches!(r, GateResult::Error { .. }))
+    }
+
+    #[tokio::test]
+    async fn a_request_runs_and_streams_its_output() {
+        let (gate, calls, release) = gate(limits());
+        release.notify_one();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = call(connect(&gate), &job_request(), Some(tx)).await.unwrap();
+        assert!(matches!(done, Done::Job(JobOutput { ref wasm, .. }) if wasm.as_deref() == Some(&b"\0asm"[..])));
+        assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"compiling\n"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn raw_http_and_smuggling_attempts_never_reach_the_runner() {
+        let (gate, calls, _release) = gate(limits());
+        let create = r#"{"Image":"x","HostConfig":{"Privileged":true}}"#;
+        let cases: Vec<Vec<u8>> = vec![
+            // An Upgrade header on an otherwise harmless call, then raw bytes.
+            b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nPOST /containers/x/exec HTTP/1.1\r\n\r\n".to_vec(),
+            // A bare LF ending the head, with a second request behind it.
+            b"GET /_ping HTTP/1.1\nHost: docker\n\nPOST /build HTTP/1.1\r\nHost: docker\r\n\r\n".to_vec(),
+            // Bytes after the last chunk that would swallow the next request's head.
+            format!("POST /containers/create HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{create}\r\n0\r\nXXPOST /build HTTP/1.1\r\n\r\n", create.len()).into_bytes(),
+            // A duplicate key in a create body.
+            format!("POST /containers/create HTTP/1.1\r\nContent-Length: 80\r\n\r\n{{\"HostConfig\":{{\"Privileged\":true}},\"HostConfig\":{{}}}}").into_bytes(),
+            // Other-case keys.
+            b"POST /containers/create HTTP/1.1\r\n\r\n{\"hostconfig\":null,\"capdrop\":[],\"readonlyrootfs\":false}".to_vec(),
+        ];
+        for raw in cases {
+            let reply = reply_to_raw(&gate, &raw).await;
+            assert!(is_error_result(&reply), "refused with an error result: {:?}", String::from_utf8_lossy(&raw));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the runner was never called");
+    }
+
+    fn framed(json: &str) -> Vec<u8> {
+        let mut raw = vec![FRAME_REQUEST];
+        raw.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        raw.extend_from_slice(json.as_bytes());
+        raw
+    }
+
+    #[tokio::test]
+    async fn malformed_and_disallowed_requests_are_refused() {
+        let (gate, calls, _release) = gate(limits());
+        let files = r#"[["Cargo.toml","[package]\nname = \"example_contract\"\n"],["src/lib.rs","x"]]"#;
+        let job = |extra: &str| format!(r#"{{"op":"Job","kind":"Build","contract_name":"ExampleContract","files":{files},"stream":true{extra}}}"#);
+        let cases = vec![
+            // Nothing in a request can name an image, a volume, a mount, a namespace, a
+            // capability, a security option, a device, a port or a limit: any such field is
+            // unknown and refused. The 35 container settings the gate must never allow are
+            // all of this kind.
+            job(r#","image":"alpine""#),
+            job(r#","privileged":true"#),
+            job(r#","HostConfig":{"Privileged":true}"#),
+            job(r#","volumes":["/:/host"]"#),
+            job(r#","network":"host""#),
+            job(r#","limits":{"memory":"64g"}"#),
+            // Duplicate and other-case keys.
+            job(r#","kind":"Test""#),
+            r#"{"op":"Job","KIND":"Build","contract_name":"A","files":[],"stream":true}"#.into(),
+            // Bad values.
+            job("").replace(r#""kind":"Build""#, r#""kind":"Shell""#),
+            job("").replace("ExampleContract", "Example; rm -rf /"),
+            job("").replace(r#""src/lib.rs""#, r#""../escape.rs""#),
+            job("").replace(r#""src/lib.rs""#, r#""rust-toolchain.toml""#),
+            job("").replace(r#"name = \"example_contract\"\n"#, r#"name = \"example_contract\"\n[dependencies]\nx = { git = \"https://example.com/x\" }\n"#),
+            r#"{"op":"Interface","network":"testnet; curl x","contract_id":"CA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAXE"}"#.into(),
+            r#"{"op":"Interface","network":"testnet","contract_id":"C123"}"#.into(),
+            r#"{"op":"Shell","command":"id"}"#.into(),
+            "not json".into(),
+        ];
+        for json in cases {
+            let reply = reply_to_raw(&gate, &framed(&json)).await;
+            assert!(is_error_result(&reply), "refused: {json}");
+        }
+        // A frame that claims to be larger than allowed.
+        let mut huge = vec![FRAME_REQUEST];
+        huge.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(is_error_result(&reply_to_raw(&gate, &huge).await));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the runner was never called");
+    }
+
+    #[tokio::test]
+    async fn a_valid_interface_request_runs() {
+        let (gate, calls, release) = gate(limits());
+        release.notify_one();
+        let request = GateRequest::Interface { network: "testnet".into(), contract_id: CONTRACT.into() };
+        let done = call(connect(&gate), &request, None).await.unwrap();
+        assert!(matches!(done, Done::Interface(ref out) if out == b"interface"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_gate_keeps_its_own_limits() {
+        let (gate, calls, release) = gate(GateLimits { max_jobs: 2, max_connections: 3 });
+        // Three connections: two run, the third waits for a slot.
+        let mut pending = Vec::new();
+        for _ in 0..3 {
+            let gate = gate.clone();
+            pending.push(tokio::spawn(async move { call(connect(&gate), &job_request(), None).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "no more than max_jobs run at once");
+
+        // A fourth connection is over the connection limit: refused straight away.
+        let refused = tokio::time::timeout(Duration::from_secs(2), call(connect(&gate), &job_request(), None))
+            .await
+            .expect("answered at once");
+        assert!(refused.is_err_and(|e| e.contains("busy")));
+
+        // As jobs finish, the waiting one gets its turn.
+        for _ in 0..3 {
+            release.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for p in pending {
+            assert!(p.await.unwrap().is_ok());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn closing_the_connection_cancels_the_job() {
+        let (gate, calls, _release) = gate(limits());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct Flag(Arc<AtomicUsize>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let flag_runner: Runner = {
+            let dropped = dropped.clone();
+            let calls = calls.clone();
+            Arc::new(move |_, _| {
+                let flag = Flag(dropped.clone());
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let _flag = flag;
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                })
+            })
+        };
+        let gate = Arc::new(Gate { runner: flag_runner, ..Gate::new(gate.runner.clone(), limits()) });
+        let client = connect(&gate);
+        let waiting = tokio::spawn(async move { call(client, &job_request(), None).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        waiting.abort();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "the running job was dropped (its container is removed)");
+    }
+}

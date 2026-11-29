@@ -21,7 +21,7 @@ echo "pod $pod"
 spec() { kubectl -n "$ns" get pod "$pod" -o jsonpath="$1"; }
 in_dind() { kubectl -n "$ns" exec "$pod" -c dind -- "$@"; }
 in_server() { kubectl -n "$ns" exec "$pod" -c server -- "$@"; }
-sandbox=$(spec '{.spec.containers[?(@.name=="server")].env[?(@.name=="SANDBOX_IMAGE")].value}')
+sandbox=$(spec '{.spec.initContainers[?(@.name=="gate")].env[?(@.name=="SANDBOX_IMAGE")].value}')
 pod_ip=$(spec '{.status.podIP}')
 
 # --- Images are pinned by digest, including the sandbox image the server starts.
@@ -56,31 +56,28 @@ esac
 found=$(in_server sh -c 'env | grep -E "^DOCKER_(CONFIG|AUTH)" ; for d in /etc/docker-auth /tmp/.docker /root/.docker /home/*/.docker; do [ -e "$d" ] && echo "$d"; done; true' 2>&1)
 if [ -z "$found" ]; then pass "no docker config or credential path in the server container"; else fail "credential traces in the server container: $found"; fi
 
-# --- The server reaches Docker only through the gate, and the gate refuses what the server
-# never does.
+# --- The server never talks to Docker: it has no socket to the daemon and sends its work to
+# the gate. The gate is the only container besides the puller that mounts dind's socket.
 case " $server_mounts " in
     *" docker-socket "*) fail "the server mounts the Docker daemon's socket" ;;
     *) pass "the server doesn't mount the Docker daemon's socket" ;;
 esac
-server_docker_host=$(spec '{.spec.containers[?(@.name=="server")].env[?(@.name=="DOCKER_HOST")].value}')
-if [ "$server_docker_host" = "unix:///var/run/gate/docker.sock" ]; then pass "the server's DOCKER_HOST is the gate"; else fail "the server's DOCKER_HOST is $server_docker_host"; fi
-if in_server docker ps --quiet --filter label=soropg.sandbox=1 >/dev/null 2>&1; then pass "the gate lets the server list its containers"; else fail "the gate refuses the server's own calls"; fi
-gate_refuses() { # $1 = what, rest = docker arguments run in the server container
-    local what=$1; shift
-    local out
-    if out=$(in_server docker "$@" 2>&1 </dev/null); then
-        fail "the gate allowed: $what"
-    elif printf '%s' "$out" | grep -q "soropg-docker-gate"; then
-        pass "the gate refuses: $what"
-    else
-        fail "$what failed, but not at the gate: $out"
-    fi
-}
-gate_refuses "a privileged container" run --rm --privileged "$sandbox" true
-gate_refuses "a host directory" run --rm --volume /:/host "$sandbox" true
-gate_refuses "the host's namespaces" run --rm --pid host --userns host "$sandbox" true
-gate_refuses "another image" run --rm alpine:3 true
-gate_refuses "a pull" pull alpine:3
+for c in $(spec '{.spec.initContainers[*].name}'); do
+    mounts=$(spec "{.spec.initContainers[?(@.name==\"$c\")].volumeMounts[*].name}")
+    case " $mounts " in
+        *" docker-socket "*) case "$c" in dind|gate|puller) ;; *) fail "$c mounts the Docker daemon's socket" ;; esac ;;
+    esac
+done
+server_env=$(spec '{.spec.containers[?(@.name=="server")].env[*].name}')
+case " $server_env " in
+    *" SANDBOX_GATE_SOCKET "*) pass "the server sends its sandbox work to the gate" ;;
+    *) fail "the server has no SANDBOX_GATE_SOCKET" ;;
+esac
+case " $server_env " in
+    *" DOCKER_HOST "*) fail "the server has a DOCKER_HOST" ;;
+    *) pass "the server has no DOCKER_HOST" ;;
+esac
+if in_server docker info >/dev/null 2>&1; then fail "the server container can reach a Docker daemon"; else pass "the server container can't reach any Docker daemon"; fi
 
 # --- A probe pod outside the IDE's network policies: the ingress check, and the control for
 # every egress probe (a target counts as blocked only if this pod can reach it).
@@ -112,12 +109,21 @@ fi
 
 # The egress deny list holds our own public address: the one the IDE's name points at.
 denied=$(kubectl -n "$ns" get networkpolicy soropg-egress -o jsonpath='{.spec.egress[*].to[*].ipBlock.except}')
-for address in $(kubectl -n "$ns" exec "$probe_pod" -- nslookup stellar-ide.world-access.ru 2>/dev/null | awk '/^Address/ && $NF !~ /#/ {print $NF}' | grep -E '^[0-9.]+$'); do
+addresses=$(kubectl -n "$ns" exec "$probe_pod" -- nslookup stellar-ide.world-access.ru 2>/dev/null | awk '/^Address/ && $NF !~ /#/ {print $NF}' | grep -E '^[0-9.]+$')
+[ -n "$addresses" ] || fail "stellar-ide.world-access.ru resolved to no address, so the deny list can't be checked"
+for address in $addresses; do
     case "$denied" in
         *"$address/32"*) pass "our public address $address is in the egress deny list" ;;
         *) fail "our public address $address is NOT in the egress deny list; update 20-network-policies.yaml" ;;
     esac
 done
+
+# The controls only mean something if the probe pod itself has network.
+if from_probe index.crates.io 443; then
+    pass "the probe pod reaches a known-open target, so its controls count"
+else
+    fail "the probe pod can't reach index.crates.io:443, so no blocked result below proves anything"
+fi
 
 # Egress from a container with network (like the fetch step): public HTTPS only.
 from_sandbox() { in_dind docker run --rm --network bridge --entrypoint bash "$sandbox" -c "timeout 6 bash -c '</dev/tcp/$1/$2'" >/dev/null 2>&1; }

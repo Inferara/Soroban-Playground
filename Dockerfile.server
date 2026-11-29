@@ -1,7 +1,7 @@
 # Server image: the Rust server, the frontend and the built docs, plus the docker CLI the server
-# uses to start sandbox containers on the daemon that DOCKER_HOST points at. It also holds
-# soropg-docker-gate, the Docker API allow-list proxy that runs next to the server (see
-# deploy/k8s).
+# uses to start sandbox containers on the daemon that DOCKER_HOST points at. The same binary,
+# started with --docker-gate, is the Docker gate that runs next to the server (see src/gate.rs
+# and deploy/k8s).
 #
 # Nothing secret goes into this image: keys come from the environment at run time. The publish
 # workflow scans every image for secrets before pushing it.
@@ -29,7 +29,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=server /src/target/release/Soroban-Playground /usr/local/bin/soroban-playground
-COPY --from=server /src/target/release/soropg_docker_gate /usr/local/bin/soropg-docker-gate
 COPY deploy/soropg-start.sh /usr/local/bin/soropg-start
 WORKDIR /app
 COPY frontend ./frontend

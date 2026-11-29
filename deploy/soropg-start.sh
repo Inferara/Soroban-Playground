@@ -1,7 +1,21 @@
 #!/bin/sh
-# Entry point of the server image: waits for the Docker daemon that DOCKER_HOST points at,
-# makes sure the sandbox image (SANDBOX_IMAGE) is there, then starts the server on PORT.
+# Entry point of the server image. With a Docker gate (SANDBOX_GATE_SOCKET), waits for the
+# gate's socket. Without one, waits for the Docker daemon that DOCKER_HOST points at and makes
+# sure the sandbox image (SANDBOX_IMAGE) is there. Then starts the server on PORT.
 set -eu
+
+if [ -n "${SANDBOX_GATE_SOCKET:-}" ]; then
+    tries=0
+    until [ -S "$SANDBOX_GATE_SOCKET" ]; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 90 ]; then
+            echo "The Docker gate's socket $SANDBOX_GATE_SOCKET did not appear." >&2
+            exit 1
+        fi
+        sleep 2
+    done
+    exec /usr/local/bin/soroban-playground --port "${PORT:-8080}"
+fi
 
 tries=0
 until docker info >/dev/null 2>&1; do
