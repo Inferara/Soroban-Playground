@@ -53,6 +53,31 @@ const SANDBOX_TOOLCHAIN: &str = "nightly-2026-11-25";
 /// Dockerfile.sandbox); it picks its detectors by the active toolchain.
 const SCOUT_TOOLCHAIN: &str = "nightly-2025-08-07";
 
+/// The Scout job. Scout hides two failures behind a clean-looking report, so the script turns
+/// them into errors:
+/// - without its dylint driver (built into the image, see Dockerfile.sandbox) Scout's analysis
+///   can't run, yet Scout prints "0 findings";
+/// - a contract that doesn't compile with Scout's toolchain is listed as "Compilation errors",
+///   or nothing at all is analysed, and Scout still exits 0.
+const SCOUT_SCRIPT: &str = concat!(
+    "driver=\"$DYLINT_DRIVER_PATH/$RUSTUP_TOOLCHAIN-$(rustc -vV | sed -n 's/^host: //p')/dylint-driver\"; ",
+    "if [ ! -x \"$driver\" ]; then ",
+    "echo \"", "Scout couldn't analyse this contract: its analyzer isn't installed correctly on this server.", "\"; ",
+    "exit 1; fi; ",
+    // The status is kept in a file: the job script sets no pipefail, and `set -e` must not end
+    // the script before the checks below.
+    "{ status=0; ",
+    "CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly || status=$?; ",
+    "echo \"$status\" > \"${TMPDIR:-/tmp}/scout-status\"; } 2>&1 | tee \"${TMPDIR:-/tmp}/scout-output\"; ",
+    "if grep -q -e 'Compilation errors' -e 'Nothing was analyzed' \"${TMPDIR:-/tmp}/scout-output\"; then ",
+    "echo \"", "Scout couldn't analyse this contract: it doesn't compile with the Rust toolchain Scout uses, ",
+    "so the report above is incomplete. Build and Test aren't affected.", "\"; ",
+    "exit 1; fi; ",
+    "if [ \"$(cat \"${TMPDIR:-/tmp}/scout-status\")\" != 0 ]; then ",
+    "echo \"", "Scout couldn't finish the audit; see the output above.", "\"; ",
+    "exit 1; fi"
+);
+
 /// Most output a sandbox job may produce. Beyond this the job is stopped. The stdout limit
 /// is for the base64 WASM; the stderr limit is for the build log, which is also all that is
 /// streamed to the page.
@@ -106,7 +131,7 @@ impl Job {
         match self {
             Job::Build => "stellar contract build",
             Job::Test => "cargo test",
-            Job::Scout => "CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly",
+            Job::Scout => SCOUT_SCRIPT,
         }
     }
 
@@ -2036,6 +2061,68 @@ echo base-1 > "$1/baseline.txt""#;
         }
         let _ = std::fs::remove_dir_all(&dir);
         (String::from_utf8_lossy(&run.stdout).to_string(), left)
+    }
+
+    /// Runs the Scout job script with stand-ins for `rustc` and `cargo`: `cargo` prints `said`
+    /// and exits with `status`; the dylint driver exists if `driver` is set. Returns whether the
+    /// script succeeded and what it printed.
+    #[cfg(unix)]
+    fn run_scout_script(driver: bool, said: &str, status: i32) -> (bool, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("soropg-scout-{}", uuid::Uuid::new_v4().simple()));
+        let bin = dir.join("bin");
+        let drivers = dir.join("drivers");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(drivers.join("nightly-x-test-host")).unwrap();
+        let tool = |name: &str, body: String| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        tool("rustc", "echo 'host: test-host'".to_string());
+        tool("cargo", format!("cat <<'EOF'\n{said}\nEOF\nexit {status}"));
+        if driver {
+            let path = drivers.join("nightly-x-test-host/dylint-driver");
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run = std::process::Command::new("bash")
+            .args(["-c", &format!("set -eu; {SCOUT_SCRIPT}")])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("DYLINT_DRIVER_PATH", &drivers)
+            .env("RUSTUP_TOOLCHAIN", "nightly-x")
+            .env("TMPDIR", &dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let printed = String::from_utf8_lossy(&run.stdout).to_string() + &String::from_utf8_lossy(&run.stderr);
+        (run.status.success(), printed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scout_run_that_could_not_analyse_is_an_error_not_a_clean_report() {
+        let clean = "| project | Analyzed | 0 | 0 | 0 | 0 |";
+        let (ok, said) = run_scout_script(true, clean, 0);
+        assert!(ok, "a real clean report passes: {said}");
+        assert!(said.contains(clean));
+
+        let (ok, said) = run_scout_script(false, clean, 0);
+        assert!(!ok);
+        assert!(said.contains("its analyzer isn't installed correctly"), "{said}");
+        assert!(!said.contains(clean), "Scout doesn't run without its driver: {said}");
+
+        let (ok, said) = run_scout_script(true, "| project | Compilation errors | 0 | 0 | 0 | 0 |", 0);
+        assert!(!ok);
+        assert!(said.contains("doesn't compile with the Rust toolchain Scout uses"), "{said}");
+
+        let (ok, said) = run_scout_script(true, "Nothing was analyzed. Check your build system for errors.", 1);
+        assert!(!ok);
+        assert!(said.contains("doesn't compile with the Rust toolchain Scout uses"), "{said}");
+
+        let (ok, said) = run_scout_script(true, "something else went wrong", 3);
+        assert!(!ok);
+        assert!(said.contains("Scout couldn't finish the audit"), "{said}");
     }
 
     #[cfg(unix)]

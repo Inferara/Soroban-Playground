@@ -17,6 +17,8 @@ const TEMPLATE_CARGO: &str = include_str!("../frontend/templates/Cargo.toml");
 const TEMPLATE_SDK30_CARGO: &str = include_str!("../frontend/templates/sdk30/Cargo.toml");
 const TEMPLATE_LIB: &str = include_str!("../frontend/templates/lib.rs");
 const TEMPLATE_TEST: &str = include_str!("../frontend/templates/test.rs");
+const SCOUT_CHECK_LIB: &str = include_str!("../frontend/templates/scout-check/lib.rs");
+const SCOUT_CHECK_EXPECTED: &str = include_str!("../frontend/templates/scout-check/expected.txt");
 
 fn config() -> SandboxConfig {
     let run = uuid::Uuid::new_v4().simple().to_string();
@@ -169,10 +171,30 @@ async fn sandbox_builds_tests_and_audits_both_templates() {
     timed(&config, Job::Build, &template(TEMPLATE_SDK30_CARGO), "sdk30 build")
         .await
         .expect("sdk30 template builds");
-    let scout = timed(&config, Job::Scout, &template(TEMPLATE_CARGO), "default scout")
+    timed(&config, Job::Scout, &template(TEMPLATE_CARGO), "default scout")
         .await
-        .expect("scout runs");
-    assert!(!scout.output.is_empty());
+        .expect("scout runs on the template");
+
+    // Scout must really analyse a contract: on the known-bad one it reports each finding in
+    // expected.txt (a run that can't analyse would print "0 findings", which once went unnoticed).
+    let known_bad = Project::unchecked(
+        vec![
+            ("Cargo.toml".into(), TEMPLATE_CARGO.replace("name = \"project\"", "name = \"example_contract\"")),
+            ("src/lib.rs".into(), SCOUT_CHECK_LIB.into()),
+        ],
+        "Vault",
+    );
+    let scout = timed(&config, Job::Scout, &known_bad, "scout on the known-bad contract")
+        .await
+        .expect("scout analyses the known-bad contract");
+    let report = String::from_utf8_lossy(&scout.output);
+    for detector in SCOUT_CHECK_EXPECTED.split_whitespace() {
+        let lint = detector.replace('-', "_");
+        assert!(
+            report.contains(detector) || report.contains(&lint),
+            "Scout did not report {detector} on the known-bad contract:\n{report}"
+        );
+    }
     cleanup(&config).await;
 }
 

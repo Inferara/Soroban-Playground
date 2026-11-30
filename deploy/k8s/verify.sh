@@ -284,4 +284,26 @@ done
 # --- The page is served with a valid certificate.
 if curl -fsS --max-time 15 "$url/" >/dev/null; then pass "$url serves the page with a valid certificate"; else fail "$url is not reachable with a valid certificate"; fi
 
+# --- Scout really analyses contracts: the live IDE's Scout, run on the known-bad contract
+# (frontend/templates/scout-check), reports every finding in its expected.txt. A Scout that
+# can't analyse prints "0 findings" or an error instead. Takes a minute or two.
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+scout_request=$(mktemp)
+scout_report=$(mktemp)
+python3 -c '
+import json, sys
+cargo = open(sys.argv[1], encoding="utf-8").read()
+lib = open(sys.argv[2], encoding="utf-8").read()
+print(json.dumps({"files": {"Cargo.toml": cargo, "src/lib.rs": lib}}))
+' "$repo/frontend/templates/Cargo.toml" "$repo/frontend/templates/scout-check/lib.rs" > "$scout_request"
+if ! curl -sS --max-time 900 -X POST "$url/scout-audit" -H "Content-Type: application/json" \
+        --data-binary @"$scout_request" -o "$scout_report"; then
+    fail "Scout on the known-bad contract: no answer from $url/scout-audit"
+elif sh "$repo/scripts/scout-check.sh" "$repo/frontend/templates/scout-check/expected.txt" "$scout_report" >/dev/null; then
+    pass "Scout reports $(tr '\n' ' ' < "$repo/frontend/templates/scout-check/expected.txt")on the known-bad contract"
+else
+    fail "Scout misses findings on the known-bad contract: $(tail -n 5 "$scout_report" | tr '\n' ' ')"
+fi
+rm -f "$scout_request" "$scout_report"
+
 exit $failed
