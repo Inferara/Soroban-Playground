@@ -43,6 +43,10 @@ ARG SCOUT_VERSION=0.3.16
 ARG SCOUT_NIGHTLY=2025-08-07
 # The head of Scout's release/0.3.16 branch (that release has no tag).
 ARG SCOUT_COMMIT=e4bc39272cb4bee93102e080ed5ba1b971f5610b
+# The rust-clippy commit where clippy moved to the Scout nightly: the commit dylint_driver's
+# build script looks for, for that toolchain (the first-parent commit that set
+# rust-toolchain.toml to it; see scripts/build-dylint-driver.sh). Change it with SCOUT_NIGHTLY.
+ARG CLIPPY_COMMIT=334fb906aef13d20050987b13448f37391bb97a2
 RUN CARGO_BUILD_JOBS=2 cargo install --locked --debug --root /usr/local cargo-scout-audit --version ${SCOUT_VERSION} \
     && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 RUN git init -q /scout-audit \
@@ -65,7 +69,7 @@ RUN set -eux; \
 # build stops unless it answers to -V with that version.
 ENV DYLINT_DRIVER_PATH=/opt/dylint-drivers
 COPY scripts/build-dylint-driver.sh /tmp/build-dylint-driver.sh
-RUN sh /tmp/build-dylint-driver.sh "nightly-${SCOUT_NIGHTLY}" /scout-audit/apps/cargo-scout-audit/Cargo.lock /opt/dylint-drivers \
+RUN sh /tmp/build-dylint-driver.sh "nightly-${SCOUT_NIGHTLY}" /scout-audit/apps/cargo-scout-audit/Cargo.lock /opt/dylint-drivers "${CLIPPY_COMMIT}" \
     && rm -f /tmp/build-dylint-driver.sh
 
 # The unprivileged user jobs run as.

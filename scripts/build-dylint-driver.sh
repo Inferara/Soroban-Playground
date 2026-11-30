@@ -4,12 +4,14 @@
 # in the given Cargo.lock (the one scout-driver is built from). Used by Dockerfile.sandbox: at run
 # time jobs have no network, and dylint would need it to build the driver.
 #
-# Usage: build-dylint-driver.sh <toolchain, e.g. nightly-2025-08-07> <Cargo.lock> <drivers dir>
+# Usage: build-dylint-driver.sh <toolchain, e.g. nightly-2025-09-18> <Cargo.lock> <drivers dir>
+#                               <rust-clippy commit for that toolchain>
 set -eux
 
 channel=$1
 lock=$2
 drivers=$3
+clippy_commit=$4
 
 host=$(rustc +"$channel" -vV | sed -n 's/^host: //p')
 toolchain="$channel-$host"
@@ -50,13 +52,19 @@ pub fn main() -> Result<()> {
 }
 EOF
 
-# dylint_driver's build script clones rust-clippy and looks up its `master` branch, which
-# rust-clippy no longer has (its default branch is `main`), so the build fails. It clones with
-# the git CLI, so a local mirror whose HEAD is a `master` branch (pointing where `main` does) is
-# put in its place through url.insteadOf, in a git config used for this build only.
+# dylint_driver's build script clones rust-clippy, checks out its `master` branch and walks back
+# (first parent) to the commit where clippy's rust-toolchain moved to the newest channel not
+# after ours, to read clippy_utils' symbols there. rust-clippy no longer has `master` (its
+# default branch is `main`), so the build fails. The build script clones with the git CLI, so a
+# local mirror whose HEAD is a `master` branch is put in its place through url.insteadOf, in a
+# git config used for this build only. `master` is the pinned commit (the walk's answer for our
+# channel, see the Dockerfile), not today's `main`, so the image builds the same way every time;
+# the mirror must still hold its history for the walk.
 mirror="$pkg/rust-clippy.git"
 git clone --quiet --bare https://github.com/rust-lang/rust-clippy "$mirror"
-git -C "$mirror" branch master main
+git -C "$mirror" cat-file -e "$clippy_commit^{commit}"
+git -C "$mirror" show "$clippy_commit:rust-toolchain.toml" | grep -q "\"$channel\""
+git -C "$mirror" branch master "$clippy_commit"
 git -C "$mirror" symbolic-ref HEAD refs/heads/master
 git_config="$pkg/gitconfig"
 git config --file "$git_config" "url.$mirror.insteadOf" https://github.com/rust-lang/rust-clippy
