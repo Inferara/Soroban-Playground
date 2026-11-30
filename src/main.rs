@@ -12,6 +12,7 @@
                         '\ /'
                           '
 */
+mod ai_limits;
 mod client_address;
 mod docker;
 mod egress_check;
@@ -79,7 +80,14 @@ async fn main() -> std::io::Result<()> {
     }
 
     let mcp_state = web::Data::new(routes::mcp::McpState::default());
-    let ai_state = web::Data::new(routes::ai::AiState::default());
+    // A limit that doesn't parse stops the server, so a typo can't quietly lift it.
+    let ai_state = match routes::ai::AiState::from_env() {
+        Ok(state) => web::Data::new(state),
+        Err(error) => {
+            eprintln!("AI assistant limits: {error}");
+            std::process::exit(1);
+        }
+    };
 
     HttpServer::new(move || {
         App::new()

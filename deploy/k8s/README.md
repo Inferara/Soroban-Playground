@@ -89,8 +89,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
     address, which changes whenever Traefik restarts. The ingress policy lets only Traefik
     connect, so only Traefik's `X-Real-Ip` is believed. The range also holds the node's own
     address. That's accepted as a low risk, since only processes on the node could use it.
-  - The AI assistant is off: `OPENROUTER_API_KEY` isn't set, and won't be until sign-in is in
-    place.
+  - The AI assistant is off: `OPENROUTER_API_KEY` isn't set (see "AI assistant limits" below).
 - The IDE pod's egress policy applies to the whole pod. That includes every container dind
   starts, since they leave through the pod's address. It allows DNS and the egress proxy, and
   nothing else.
@@ -130,3 +129,35 @@ seconds:
 - the gate itself (`src/egress_check.rs`): it runs no jobs until its first check passes. A
   target that connects, or three checks in a row without an answer, make it refuse new requests
   and those waiting for a slot, and stop running jobs.
+
+## AI assistant limits
+
+The assistant (`src/routes/ai.rs`, limits in `src/ai_limits.rs`) is off until `OPENROUTER_API_KEY`
+is set, and then answers "The AI assistant isn't set up on this server." The key comes only from
+a Kubernetes Secret, never from the manifests or the image. The limits, all from the
+environment (a value that doesn't parse stops the server):
+
+| Variable | Default | What |
+|----------|---------|------|
+| `AI_USER_DAILY_REQUESTS` | 50 | requests per client per UTC day |
+| `AI_MONTHLY_BUDGET_USD` | 50 | model spend per UTC month, for the whole server |
+| `AI_GLOBAL_HOURLY_REQUESTS` | 300 | requests per rolling hour, for the whole server |
+| `AI_MAX_RUNNING` | 4 | requests running at once (one per client) |
+| `AI_UNPRICED_CALL_USD` | 0.05 | what a model call counts as when OpenRouter's answer has no cost |
+
+- The spend is the sum of OpenRouter's `usage.cost` over every model call. The server also reads
+  the key's `usage_monthly` from `GET /api/v1/key` before a request, at most every 5 minutes,
+  and keeps the larger figure, so a restart doesn't start the month over. Until that read has
+  worked once, it takes no AI requests ("can't check its monthly budget"). The key's figure
+  counts everything spent with that key, so give the IDE a key of its own.
+- The budget is checked before every model call, so a request stops as soon as the budget is
+  reached. Calls already running still finish, so the month can go over by at most
+  `AI_MAX_RUNNING` calls (each is capped at 8192 output tokens). An OpenRouter key limit set to
+  the same amount is a second stop on OpenRouter's side; its 402 answer gives the same message.
+- Until sign-in exists, a client is its connection address, so people behind one address share
+  one allowance. The per-client counts live in memory and start over when the pod restarts.
+- What the user sees: "You've used today's 50 AI requests. They reset at 00:00 UTC." and "The
+  AI assistant is paused for this month (budget reached). Building and testing still work."
+- With `AI_EGRESS_PROXY` set to the egress proxy's Service name, the server reaches
+  openrouter.ai through that proxy, so `openrouter.ai` must be on `EGRESS_ALLOW_HOSTS`.
+  `OPENROUTER_API_BASE` replaces OpenRouter's API address (for a stand-in in tests).

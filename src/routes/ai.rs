@@ -1,9 +1,4 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    env, fs,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::{env, fs, net::SocketAddr, sync::Arc, time::Duration};
 
 use actix_web::{
     post,
@@ -17,6 +12,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::ai_limits::{month_key, now_unix, AiLimitConfig, AiLimits, AiPermit, Refusal};
 use crate::routes::mcp::{
     bearer_hash, delete_project_file_for_user, list_project_files_for_user,
     move_project_file_for_user, project_snapshot_for_user, project_summaries_for_user,
@@ -25,74 +21,36 @@ use crate::routes::mcp::{
 };
 
 const OPENROUTER_MODEL: &str = "deepseek/deepseek-v4-flash";
-const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
-const USER_REQUESTS_PER_HOUR: usize = 30;
-const GLOBAL_REQUESTS_PER_HOUR: usize = 300;
-const RATE_WINDOW: Duration = Duration::from_secs(60 * 60);
+const OPENROUTER_HOST: &str = "openrouter.ai";
+/// OpenRouter's API. `OPENROUTER_API_BASE` replaces it (a stand-in for tests, or a gateway).
+const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
+/// The most one model call may write, which also bounds what one call can cost.
+const MAX_COMPLETION_TOKENS: u32 = 8192;
+const MODEL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const KEY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MODEL_TURNS: usize = 6;
 const MAX_TOOL_CALLS: usize = 12;
 const MAX_USER_MESSAGE_BYTES: usize = 12 * 1024;
 const CONTEXT_PATH: &str = "ai-context.md";
 
-#[derive(Default)]
+const NOT_SET_UP: &str = "The AI assistant isn't set up on this server.";
+const SERVICE_FAILED: &str = "The AI service didn't answer. Try again in a minute.";
+
 pub struct AiState {
-    limiter: Mutex<RateLimiter>,
+    limits: Arc<AiLimits>,
+    /// One read of the monthly spend from OpenRouter at a time.
+    spend_read: tokio::sync::Mutex<()>,
 }
 
-#[derive(Default)]
-struct RateLimiter {
-    user_requests: HashMap<String, VecDeque<Instant>>,
-    global_requests: VecDeque<Instant>,
-}
-
-struct RateLimitError {
-    retry_after_secs: u64,
-}
-
-impl RateLimiter {
-    fn check(&mut self, user_key: &str, now: Instant) -> Result<(), RateLimitError> {
-        prune_old(&mut self.global_requests, now);
-        let user_window = self.user_requests.entry(user_key.to_string()).or_default();
-        prune_old(user_window, now);
-
-        if self.global_requests.len() >= GLOBAL_REQUESTS_PER_HOUR {
-            return Err(RateLimitError {
-                retry_after_secs: retry_after(&self.global_requests, now),
-            });
-        }
-        if user_window.len() >= USER_REQUESTS_PER_HOUR {
-            return Err(RateLimitError {
-                retry_after_secs: retry_after(user_window, now),
-            });
-        }
-
-        self.global_requests.push_back(now);
-        user_window.push_back(now);
-        self.user_requests
-            .retain(|_, requests| !requests.is_empty());
-        Ok(())
+impl AiState {
+    /// The limits from the environment (see `ai_limits.rs`). Fails on a value that doesn't parse.
+    pub fn from_env() -> Result<Self, String> {
+        Ok(Self::new(AiLimitConfig::from_env()?))
     }
-}
 
-fn prune_old(requests: &mut VecDeque<Instant>, now: Instant) {
-    while requests
-        .front()
-        .is_some_and(|oldest| now.duration_since(*oldest) >= RATE_WINDOW)
-    {
-        requests.pop_front();
+    pub fn new(config: AiLimitConfig) -> Self {
+        Self { limits: AiLimits::new(config), spend_read: tokio::sync::Mutex::new(()) }
     }
-}
-
-fn retry_after(requests: &VecDeque<Instant>, now: Instant) -> u64 {
-    requests
-        .front()
-        .map(|oldest| {
-            RATE_WINDOW
-                .saturating_sub(now.duration_since(*oldest))
-                .as_secs()
-                .max(1)
-        })
-        .unwrap_or(1)
 }
 
 #[derive(Deserialize)]
@@ -130,6 +88,33 @@ struct ToolCallFunction {
 #[derive(Deserialize)]
 struct OpenRouterResponse {
     choices: Vec<OpenRouterChoice>,
+    #[serde(default)]
+    usage: Option<OpenRouterUsage>,
+}
+
+/// OpenRouter puts what the call cost (in USD credits) in every answer.
+#[derive(Deserialize)]
+struct OpenRouterUsage {
+    #[serde(default)]
+    cost: Option<f64>,
+}
+
+/// `GET /api/v1/key`: the key's own usage. Only the current UTC month's matters here.
+#[derive(Deserialize)]
+struct OpenRouterKeyInfo {
+    data: OpenRouterKeyData,
+}
+
+#[derive(Deserialize)]
+struct OpenRouterKeyData {
+    usage_monthly: f64,
+}
+
+/// Why a model call failed: the budget on OpenRouter's side (a key limit or no credits left,
+/// HTTP 402), or anything else. The details go to the log, never to the user.
+enum CallError {
+    OutOfCredit,
+    Failed(String),
 }
 
 #[derive(Deserialize)]
@@ -172,45 +157,44 @@ pub async fn assistant(
     let api_key = match env::var("OPENROUTER_API_KEY") {
         Ok(key) if !key.trim().is_empty() => key,
         _ => {
-            return HttpResponse::InternalServerError()
-                .json(json!({ "error": "OPENROUTER_API_KEY is not configured" }))
+            return HttpResponse::ServiceUnavailable()
+                .json(json!({ "error": NOT_SET_UP, "code": "ai_not_set_up" }))
         }
     };
-
-    // Until sign-in exists the per-user window counts by connection address: bearer tokens
-    // are chosen by the client.
-    let queue_client = client_identity(&req);
-    let rate_key = queue_client.clone();
-    let limit_result = {
-        let mut limiter = match ai_state.limiter.lock() {
-            Ok(limiter) => limiter,
-            Err(_) => {
-                return HttpResponse::InternalServerError()
-                    .json(json!({ "error": "AI rate limiter lock failed" }))
-            }
-        };
-        limiter.check(&rate_key, Instant::now())
-    };
-    if let Err(error) = limit_result {
-        return HttpResponse::TooManyRequests()
-            .insert_header(("Retry-After", error.retry_after_secs.to_string()))
-            .json(json!({
-                "error": "AI request rate limit exceeded",
-                "retryAfterSeconds": error.retry_after_secs
-            }));
-    }
 
     let active_workspace_id = body.active_workspace_id.trim().to_string();
     if let Err(error) = project_snapshot_for_user(&mcp_state, &user_key, &active_workspace_id) {
         return HttpResponse::NotFound().json(json!({ "error": error }));
     }
 
+    let client = match openrouter_client().await {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!("AI assistant: {error}");
+            return HttpResponse::ServiceUnavailable()
+                .json(json!({ "error": SERVICE_FAILED, "code": "ai_service_failed" }));
+        }
+    };
+    refresh_monthly_spend(&ai_state, &client, &api_key).await;
+
+    // Until sign-in exists, a client is its connection address: bearer tokens are chosen by
+    // the client, so they can't carry a limit.
+    let queue_client = client_identity(&req);
+    let permit = match ai_state.limits.admit(&queue_client, now_unix()) {
+        Ok(permit) => permit,
+        Err(refusal) => return refusal_response(&refusal),
+    };
+
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
     let api_origin = public_origin(&req);
+    let limits = Arc::clone(&ai_state.limits);
     tokio::spawn(async move {
         run_assistant_task(
             tx,
             mcp_state,
+            limits,
+            permit,
+            client,
             user_key,
             queue_client,
             active_workspace_id,
@@ -227,9 +211,14 @@ pub async fn assistant(
         .streaming(stream)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_assistant_task(
     tx: mpsc::UnboundedSender<Bytes>,
     mcp_state: Data<McpState>,
+    limits: Arc<AiLimits>,
+    // Held until the request ends: while it exists, this client counts as running.
+    _permit: AiPermit,
+    client: reqwest::Client,
     user_key: String,
     queue_client: String,
     active_workspace_id: String,
@@ -264,10 +253,15 @@ async fn run_assistant_task(
             tool_calls: None,
         },
     ];
-    let client = reqwest::Client::new();
     let mut tool_calls_used = 0usize;
 
     for _turn in 0..MAX_MODEL_TURNS {
+        // The budget is checked before every model call, so a long request stops as soon as
+        // it is reached.
+        if let Err(refusal) = limits.may_call(now_unix()) {
+            send_event(&tx, "error", json!({ "message": refusal.message(), "code": refusal.code() }));
+            return;
+        }
         send_event(
             &tx,
             "status",
@@ -275,17 +269,26 @@ async fn run_assistant_task(
         );
         let response = match call_openrouter(&client, &api_key, &api_origin, &messages).await {
             Ok(response) => response,
-            Err(error) => {
-                send_event(&tx, "error", json!({ "message": error }));
+            Err(CallError::OutOfCredit) => {
+                tracing::warn!("AI assistant: OpenRouter refused a call for lack of credit (HTTP 402)");
+                let refusal = Refusal::BudgetReached { retry_after: 0 };
+                send_event(&tx, "error", json!({ "message": refusal.message(), "code": refusal.code() }));
+                return;
+            }
+            Err(CallError::Failed(error)) => {
+                tracing::warn!("AI assistant: {error}");
+                send_event(&tx, "error", json!({ "message": SERVICE_FAILED, "code": "ai_service_failed" }));
                 return;
             }
         };
+        let cost = response.usage.as_ref().and_then(|usage| usage.cost);
+        let charged = limits.record_cost(cost, now_unix());
+        if cost.is_none() {
+            tracing::warn!("AI assistant: a model call came back without a cost; counted it as ${charged}");
+        }
         let Some(choice) = response.choices.into_iter().next() else {
-            send_event(
-                &tx,
-                "error",
-                json!({ "message": "OpenRouter returned no choices" }),
-            );
+            tracing::warn!("AI assistant: OpenRouter returned no choices");
+            send_event(&tx, "error", json!({ "message": SERVICE_FAILED, "code": "ai_service_failed" }));
             return;
         };
         let content = choice.message.content.unwrap_or_default();
@@ -369,16 +372,18 @@ async fn call_openrouter(
     api_key: &str,
     api_origin: &str,
     messages: &[ChatMessage],
-) -> Result<OpenRouterResponse, String> {
+) -> Result<OpenRouterResponse, CallError> {
     let body = json!({
         "model": OPENROUTER_MODEL,
         "messages": messages,
         "tools": tool_definitions(),
         "tool_choice": "auto",
-        "temperature": 0.2
+        "temperature": 0.2,
+        "max_tokens": MAX_COMPLETION_TOKENS
     });
     let response = client
-        .post(OPENROUTER_URL)
+        .post(format!("{}/chat/completions", api_base()))
+        .timeout(MODEL_CALL_TIMEOUT)
         .header("Authorization", format!("Bearer {}", api_key))
         .header("Content-Type", "application/json")
         .header("HTTP-Referer", api_origin)
@@ -386,17 +391,122 @@ async fn call_openrouter(
         .body(body.to_string())
         .send()
         .await
-        .map_err(|error| format!("OpenRouter request failed: {}", error))?;
+        .map_err(|error| CallError::Failed(format!("OpenRouter request failed: {}", error)))?;
     let status = response.status();
     let text = response
         .text()
         .await
-        .map_err(|error| format!("OpenRouter response read failed: {}", error))?;
+        .map_err(|error| CallError::Failed(format!("OpenRouter response read failed: {}", error)))?;
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        return Err(CallError::OutOfCredit);
+    }
     if !status.is_success() {
-        return Err(format!("OpenRouter returned {}: {}", status, text));
+        return Err(CallError::Failed(format!("OpenRouter returned {}: {}", status, excerpt(&text))));
     }
     serde_json::from_str(&text)
-        .map_err(|error| format!("OpenRouter response parse failed: {}", error))
+        .map_err(|error| CallError::Failed(format!("OpenRouter response parse failed: {}", error)))
+}
+
+fn api_base() -> String {
+    env::var("OPENROUTER_API_BASE")
+        .ok()
+        .map(|base| base.trim().trim_end_matches('/').to_string())
+        .filter(|base| !base.is_empty())
+        .unwrap_or_else(|| OPENROUTER_API_BASE.to_string())
+}
+
+/// The HTTP client for OpenRouter. With `AI_EGRESS_PROXY` set (the egress proxy's Service
+/// name), connections to openrouter.ai go to that proxy, which passes them through by their
+/// TLS server name; the certificate is still checked against openrouter.ai.
+async fn openrouter_client() -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    let builder = match env::var("AI_EGRESS_PROXY").ok().filter(|v| !v.trim().is_empty()) {
+        None => builder,
+        Some(proxy) => {
+            let proxy = proxy.trim().to_string();
+            let address: SocketAddr = tokio::net::lookup_host((proxy.as_str(), 443))
+                .await
+                .map_err(|error| format!("can't resolve the egress proxy {proxy}: {error}"))?
+                .next()
+                .ok_or_else(|| format!("the egress proxy {proxy} has no address"))?;
+            builder.resolve(OPENROUTER_HOST, address)
+        }
+    };
+    builder.build().map_err(|error| format!("can't build the OpenRouter client: {error}"))
+}
+
+/// Reads the key's spend for this UTC month from OpenRouter when it is due (see
+/// `ai_limits.rs`). A failed read leaves the last known figure, or none: then requests are
+/// refused until a read succeeds.
+async fn refresh_monthly_spend(state: &AiState, client: &reqwest::Client, api_key: &str) {
+    let _one_at_a_time = state.spend_read.lock().await;
+    let started = now_unix();
+    if !state.limits.refresh_due(started) {
+        return;
+    }
+    match read_monthly_usage(client, api_key).await {
+        Ok(usd) => {
+            let now = now_unix();
+            state.limits.record_reported_usage(month_key(started), usd, now);
+            let (spent, known) = state.limits.spend(now);
+            if known {
+                tracing::info!(
+                    "AI assistant: ${spent:.2} of ${:.2} spent this month",
+                    state.limits.config().monthly_budget_usd
+                );
+            }
+        }
+        Err(error) => tracing::warn!("AI assistant: can't read this month's spend: {error}"),
+    }
+}
+
+async fn read_monthly_usage(client: &reqwest::Client, api_key: &str) -> Result<f64, String> {
+    let response = client
+        .get(format!("{}/key", api_base()))
+        .timeout(KEY_READ_TIMEOUT)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .send()
+        .await
+        .map_err(|error| format!("request failed: {error}"))?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| format!("read failed: {error}"))?;
+    if !status.is_success() {
+        return Err(format!("OpenRouter returned {status}: {}", excerpt(&text)));
+    }
+    parse_monthly_usage(&text)
+}
+
+fn parse_monthly_usage(text: &str) -> Result<f64, String> {
+    let info: OpenRouterKeyInfo =
+        serde_json::from_str(text).map_err(|error| format!("unexpected answer: {error}"))?;
+    let usd = info.data.usage_monthly;
+    if usd.is_finite() && usd >= 0.0 {
+        Ok(usd)
+    } else {
+        Err(format!("unexpected usage_monthly {usd}"))
+    }
+}
+
+fn refusal_response(refusal: &Refusal) -> HttpResponse {
+    let mut response = match refusal {
+        Refusal::BudgetUnknown => HttpResponse::ServiceUnavailable(),
+        _ => HttpResponse::TooManyRequests(),
+    };
+    let mut body = json!({ "error": refusal.message(), "code": refusal.code() });
+    if let Some(secs) = refusal.retry_after() {
+        response.insert_header(("Retry-After", secs.to_string()));
+        body["retryAfterSeconds"] = json!(secs);
+    }
+    response.json(body)
+}
+
+/// The start of an error body, for the log.
+fn excerpt(text: &str) -> String {
+    let mut end = text.len().min(300);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 async fn execute_tool_call(
@@ -663,27 +773,49 @@ fn public_origin(req: &HttpRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::body::to_bytes;
 
     #[test]
-    fn rate_limiter_enforces_user_limit() {
-        let mut limiter = RateLimiter::default();
-        let now = Instant::now();
-        for _ in 0..USER_REQUESTS_PER_HOUR {
-            assert!(limiter.check("user-a", now).is_ok());
-        }
-        assert!(limiter.check("user-a", now).is_err());
-        assert!(limiter.check("user-b", now).is_ok());
+    fn the_cost_comes_from_the_usage_in_the_answer() {
+        let answer = r#"{"choices":[{"message":{"content":"hi"}}],
+            "usage":{"prompt_tokens":194,"completion_tokens":2,"total_tokens":196,"cost":0.0012}}"#;
+        let parsed: OpenRouterResponse = serde_json::from_str(answer).unwrap();
+        assert_eq!(parsed.usage.and_then(|u| u.cost), Some(0.0012));
+
+        let without: OpenRouterResponse =
+            serde_json::from_str(r#"{"choices":[{"message":{"content":"hi"}}]}"#).unwrap();
+        assert!(without.usage.and_then(|u| u.cost).is_none());
     }
 
     #[test]
-    fn rate_limiter_expires_old_requests() {
-        let mut limiter = RateLimiter::default();
-        let now = Instant::now();
-        for _ in 0..USER_REQUESTS_PER_HOUR {
-            assert!(limiter.check("user-a", now).is_ok());
-        }
-        assert!(limiter
-            .check("user-a", now + RATE_WINDOW + Duration::from_secs(1))
-            .is_ok());
+    fn the_monthly_spend_comes_from_the_key_endpoint() {
+        let answer = r#"{"data":{"label":"x","limit":null,"usage":80.5,"usage_daily":1.25,
+            "usage_weekly":3.5,"usage_monthly":12.75,"is_free_tier":false}}"#;
+        assert_eq!(parse_monthly_usage(answer), Ok(12.75));
+        assert!(parse_monthly_usage(r#"{"data":{"usage":80.5}}"#).is_err());
+        assert!(parse_monthly_usage(r#"{"data":{"usage_monthly":-1}}"#).is_err());
+        assert!(parse_monthly_usage("<html>").is_err());
+    }
+
+    #[actix_web::test]
+    async fn a_refusal_tells_the_user_why_and_when_to_come_back() {
+        let response = refusal_response(&Refusal::DailyLimit { limit: 50, retry_after: 3600 });
+        assert_eq!(response.status(), actix_web::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get("Retry-After").unwrap(), "3600");
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "You've used today's 50 AI requests. They reset at 00:00 UTC.");
+        assert_eq!(body["code"], "ai_daily_limit");
+        assert_eq!(body["retryAfterSeconds"], 3600);
+
+        let unknown = refusal_response(&Refusal::BudgetUnknown);
+        assert_eq!(unknown.status(), actix_web::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn an_error_excerpt_stays_short_and_whole() {
+        assert_eq!(excerpt("short"), "short");
+        let long = "é".repeat(400);
+        let cut = excerpt(&long);
+        assert!(cut.len() <= 300 && cut.chars().all(|c| c == 'é'));
     }
 }
