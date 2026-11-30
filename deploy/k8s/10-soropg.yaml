@@ -95,7 +95,7 @@ spec:
             - name: docker-data
               mountPath: /var/lib/docker
         - name: gate
-          image: ghcr.io/inferara/soropg-server@sha256:62cf8763c1a7cc89d7f1091af1228020e6a3ca0e64e65bac20e6045f13682d31
+          image: ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0
           restartPolicy: Always
           command: ["/usr/local/bin/soroban-playground", "--docker-gate", "/var/run/gate/gate.sock"]
           env:
@@ -151,7 +151,8 @@ spec:
                   set -f
                   targets=()
                   for target in ${EGRESS_CHECK_BLOCKED//,/ }; do
-                    [[ "$target" =~ ^[^:]+:[0-9]+$ ]] || { echo "EGRESS_CHECK_BLOCKED: $target isn't host:port"; exit 1; }
+                    [[ "$target" =~ ^[^:]+:([0-9]{1,5})$ ]] && (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 )) \
+                      || { echo "EGRESS_CHECK_BLOCKED: $target isn't host:port"; exit 1; }
                     targets+=("$target")
                   done
                   [ "${#targets[@]}" -gt 0 ] || { echo "EGRESS_CHECK_BLOCKED lists no target"; exit 1; }
@@ -250,7 +251,7 @@ spec:
               mountPath: /var/run/docker
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:62cf8763c1a7cc89d7f1091af1228020e6a3ca0e64e65bac20e6045f13682d31
+          image: ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0
           ports:
             - name: http
               containerPort: 8080
@@ -352,7 +353,7 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
         - name: proxy
-          image: ghcr.io/inferara/soropg-server@sha256:62cf8763c1a7cc89d7f1091af1228020e6a3ca0e64e65bac20e6045f13682d31
+          image: ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0
           command: ["/usr/local/bin/soroban-playground", "--egress-proxy", "0.0.0.0:8443"]
           ports:
             - name: tls

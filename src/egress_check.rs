@@ -196,7 +196,7 @@ mod tests {
             let got = EgressCheck::from_settings(settings(&[("SANDBOX_EGRESS_PROXY", "egress-proxy"), ("EGRESS_CHECK_BLOCKED", empty)]));
             assert!(got.is_err(), "{empty:?} was accepted");
         }
-        for bad in ["1.1.1.1", "1.1.1.1:", ":443", "1.1.1.1:0", "1.1.1.1:http"] {
+        for bad in ["1.1.1.1", "1.1.1.1:", ":443", "1.1.1.1:0", "1.1.1.1:65536", "1.1.1.1:http"] {
             let got = EgressCheck::from_settings(settings(&[("SANDBOX_EGRESS_PROXY", "egress-proxy"), ("EGRESS_CHECK_BLOCKED", bad)]));
             assert!(got.is_err(), "{bad} was accepted");
         }
@@ -293,7 +293,7 @@ mod tests {
         }
         let (ready, said) = run_probe(&[("SANDBOX_EGRESS_PROXY", "127.0.0.1")]);
         assert!(!ready && said.contains("lists no target"), "unset: {said}");
-        for bad in ["1.1.1.1", "1.1.1.1:", ":443", "1.1.1.1:http", "*"] {
+        for bad in ["1.1.1.1", "1.1.1.1:", ":443", "1.1.1.1:http", "*", "1.1.1.1:0", "1.1.1.1:00", "1.1.1.1:65536", "1.1.1.1:999999"] {
             let (ready, said) = run_probe(&[("SANDBOX_EGRESS_PROXY", "127.0.0.1"), ("EGRESS_CHECK_BLOCKED", bad)]);
             assert!(!ready && said.contains("isn't host:port"), "{bad:?}: {said}");
         }
