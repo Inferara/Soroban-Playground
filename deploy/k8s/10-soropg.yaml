@@ -111,6 +111,14 @@ spec:
             # Containers with network reach their hosts only through the egress proxy.
             - name: SANDBOX_EGRESS_PROXY
               value: egress-proxy.stellar-ide.svc.cluster.local
+            # Targets this pod's egress policy must block: the cluster's API Service (on the
+            # pod network, like the egress proxy, so a blocked result can't come from an outage
+            # elsewhere) and a public address. With the egress proxy as the control (it must
+            # connect), the gate checks them every 10 s and runs no jobs unless each one is
+            # refused or times out. The readiness probe below runs the same check, so the pod
+            # also leaves its Service while the policy isn't in force.
+            - name: EGRESS_CHECK_BLOCKED
+              value: "10.43.0.1:443 1.1.1.1:443"
             - name: SANDBOX_REGISTRY_MAX_MB
               value: "5120"
             # The gate's own limits, whatever the server's queue does: two builds and an
@@ -128,6 +136,42 @@ spec:
               command: ["test", "-S", "/var/run/gate/gate.sock"]
             periodSeconds: 1
             failureThreshold: 60
+          # Ready only while the network policy is in force, by the same rules as the gate's
+          # own check (src/egress_check.rs): the egress proxy must connect, and each target in
+          # EGRESS_CHECK_BLOCKED must be refused or time out. A name that doesn't resolve, any
+          # other error, or a target that connects (whoever answers) means not ready.
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - |
+                  probe() {
+                    local ip out rc
+                    ip=$(timeout 2 getent ahostsv4 "$1" | awk 'NR == 1 {print $1}')
+                    [ -n "$ip" ] || { echo "$1 doesn't resolve"; return 2; }
+                    out=$(timeout 2 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$ip" "$2" 2>&1)
+                    rc=$?
+                    [ "$rc" -eq 0 ] && return 0
+                    [ "$rc" -eq 124 ] && return 1
+                    case $out in *"Connection refused"*) return 1 ;; esac
+                    echo "$1:$2: $out"
+                    return 2
+                  }
+                  probe "${SANDBOX_EGRESS_PROXY:?}" 443
+                  [ $? -eq 0 ] || { echo "the egress proxy isn't reachable"; exit 1; }
+                  [ -n "${EGRESS_CHECK_BLOCKED:-}" ] || { echo "no EGRESS_CHECK_BLOCKED"; exit 1; }
+                  for target in ${EGRESS_CHECK_BLOCKED//,/ }; do
+                    probe "${target%:*}" "${target##*:}"
+                    case $? in
+                      0) echo "$target connects"; exit 1 ;;
+                      1) ;;
+                      *) exit 1 ;;
+                    esac
+                  done
+            periodSeconds: 10
+            timeoutSeconds: 9
+            failureThreshold: 1
           securityContext:
             runAsUser: 10001
             runAsGroup: 10001

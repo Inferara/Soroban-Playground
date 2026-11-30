@@ -169,6 +169,21 @@ fi
 . "$(dirname "$0")/policy-check.sh"
 check_live_policies "$ns"
 
+# --- The pod fails closed: the gate's readiness probe checks that the policy is in force, and
+# the gate is ready (so it is, right now).
+gate_probe=$(spec '{.spec.initContainers[?(@.name=="gate")].readinessProbe.exec.command}')
+gate_targets=$(spec '{.spec.initContainers[?(@.name=="gate")].env[?(@.name=="EGRESS_CHECK_BLOCKED")].value}')
+if [[ "$gate_probe" == *EGRESS_CHECK_BLOCKED* && "$gate_probe" == *SANDBOX_EGRESS_PROXY* && -n "$gate_targets" ]]; then
+    pass "the gate's readiness probe checks the policy (blocked: $gate_targets)"
+else
+    fail "the gate has no readiness probe that checks the policy"
+fi
+if [ "$(spec '{.status.initContainerStatuses[?(@.name=="gate")].ready}')" = true ]; then
+    pass "the gate's policy check passes now"
+else
+    fail "the gate isn't ready: its policy check doesn't pass"
+fi
+
 # The proxy's own settings: its deny list holds our public addresses (the one the IDE's name
 # points at among them), and it started with that list and the expected names.
 proxy_env() { kubectl -n "$ns" get pod "$proxy_pod" -o jsonpath="{.spec.containers[0].env[?(@.name==\"$1\")].value}"; }

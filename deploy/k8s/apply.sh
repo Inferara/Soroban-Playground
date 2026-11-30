@@ -49,6 +49,8 @@ config=${sandbox_config_id#sha256:}
 # Containers with network go through the egress proxy, and the proxy refuses our own public
 # addresses (the ones the policies list).
 [ -n "$(awk '/name: SANDBOX_EGRESS_PROXY$/ {getline; print $2}' "$manifest")" ] || refuse "SANDBOX_EGRESS_PROXY is not set"
+# The gate and the pod's readiness check that the policy is in force (see 10-soropg.yaml).
+[ -n "$(awk '/name: EGRESS_CHECK_BLOCKED$/ {getline; print $2}' "$manifest")" ] || refuse "EGRESS_CHECK_BLOCKED is not set"
 deny=$(awk '/name: EGRESS_DENY$/ {getline; print $2}' "$manifest")
 for own in $(awk '$1 == "-" && $2 ~ /^[0-9.]+\/32$/ {print $2}' "$policies" | sort -u); do
     case ",$deny," in *",$own,"*) ;; *) refuse "EGRESS_DENY doesn't hold $own" ;; esac

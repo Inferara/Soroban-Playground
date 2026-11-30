@@ -14,6 +14,11 @@
 //! by the request's deadline (the longest its job can run, plus `OUTPUT_GRACE`), loses the
 //! request: the job is stopped and its slot freed.
 //!
+//! With an egress proxy, the gate also checks that the pod's network policy is in force (see
+//! `egress_check.rs`), at start and every few seconds after. Until the first check passes, and
+//! whenever one fails, it refuses every request, including those waiting for a job slot, and
+//! stops the jobs that are running.
+//!
 //! Wire format, both ways: frames of a type byte, a big-endian u32 length and the payload.
 //! - `Q` (server to gate, once): the request as JSON ([`GateRequest`]).
 //! - `O` (gate to server, any number): output as the job prints it.
@@ -30,7 +35,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{mpsc, Semaphore},
+    sync::{mpsc, watch, Semaphore},
 };
 
 use crate::docker::{InterfaceNetwork, Job, JobOutput, Project};
@@ -62,6 +67,9 @@ const OTHER_DOCKER_PROCESSES: usize = 1 + crate::docker::MAX_CLEANUP_PROCESSES;
 /// The memory the gate container has (its limit in the deployment).
 #[cfg(test)]
 const GATE_MEMORY_BYTES: usize = 768 * 1024 * 1024;
+
+/// What a request gets while the pod's network policy isn't known to be in force.
+const EGRESS_CLOSED: &str = "The sandbox can't run jobs right now. Please try again in a few minutes.";
 
 const FRAME_REQUEST: u8 = b'Q';
 const FRAME_OUTPUT: u8 = b'O';
@@ -211,6 +219,8 @@ pub struct Gate {
     connections: Arc<Semaphore>,
     write_timeout: Duration,
     deadline: fn(&Validated) -> Duration,
+    /// Whether the pod's network policy is in force; jobs run only while it is.
+    egress: watch::Receiver<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -259,7 +269,18 @@ impl Gate {
             connections: Arc::new(Semaphore::new(limits.max_connections)),
             write_timeout: OUTPUT_WRITE_TIMEOUT,
             deadline: Validated::deadline,
+            egress: watch::channel(true).1,
         }
+    }
+
+    /// Runs jobs only while `egress` says the pod's network policy is in force.
+    pub fn with_egress(mut self, egress: watch::Receiver<bool>) -> Self {
+        self.egress = egress;
+        self
+    }
+
+    fn egress_open(&self) -> bool {
+        !*self.egress.borrow()
     }
 
     /// Writes one frame to the server, giving up if it isn't read in time.
@@ -288,6 +309,7 @@ impl Gate {
             Ok(Err(e)) => Err(format!("bad frame: {e}")),
             Err(_) => Err("no request in time".into()),
         };
+        let request = request.and_then(|v| if self.egress_open() { Err(EGRESS_CLOSED.to_string()) } else { Ok(v) });
         let validated = match request {
             Ok(v) => v,
             Err(message) => {
@@ -307,6 +329,13 @@ impl Gate {
             },
             _ = r.read(&mut probe) => return,
         };
+        // The check may have failed while this request waited for its slot.
+        if self.egress_open() {
+            tracing::warn!("gate refused a waiting request: the network policy isn't known to be in force");
+            let _ = self.send(&mut w, FRAME_RESULT, &result_frame(&refuse(EGRESS_CLOSED.into()))).await;
+            let _ = w.shutdown().await;
+            return;
+        }
 
         // From here the request has a deadline of its own: the longest its job can run, and a
         // grace period for the output. A server that reads slowly can't hold the slot past it.
@@ -316,11 +345,18 @@ impl Gate {
         // cancelled job's containers can't stack up next to the jobs that follow.
         let hold: crate::docker::JobHold = Arc::new(slot);
         let run = crate::docker::JOB_HOLD.scope(hold, (self.runner)(validated, Some(tx)));
+        let egress_closes = egress_closes(self.egress.clone());
         let deliver = async {
-            tokio::pin!(run);
+            let mut run = Box::pin(run);
+            tokio::pin!(egress_closes);
             let outcome = loop {
                 tokio::select! {
                     done = &mut run => break Some(done),
+                    // The check failed while the job ran: stop it.
+                    _ = &mut egress_closes => {
+                        tracing::warn!("gate stopped a running job: the network policy isn't known to be in force");
+                        break Some(Err(EGRESS_CLOSED.to_string()));
+                    }
                     Some(chunk) = rx.recv() => {
                         if self.send(&mut w, FRAME_OUTPUT, &chunk).await.is_err() {
                             break None;
@@ -331,6 +367,8 @@ impl Gate {
                     _ = r.read(&mut probe) => break None,
                 }
             };
+            // Dropping the job stops it, if it is still running.
+            drop(run);
             let Some(done) = outcome else { return };
             while let Ok(chunk) = rx.try_recv() {
                 if self.send(&mut w, FRAME_OUTPUT, &chunk).await.is_err() {
@@ -349,6 +387,14 @@ impl Gate {
         if tokio::time::timeout(deadline, deliver).await.is_err() {
             tracing::warn!(?deadline, "gate request passed its deadline; its job was stopped");
         }
+    }
+}
+
+/// Resolves once `egress` says the pod's network policy isn't in force; never, if nothing
+/// checks it.
+async fn egress_closes(mut egress: watch::Receiver<bool>) {
+    if egress.wait_for(|in_force| !*in_force).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -377,6 +423,7 @@ pub async fn run(socket: &str) -> std::io::Result<()> {
     let listener = tokio::net::UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))?;
     crate::docker::remove_leftover_sandboxes().await;
+    let check = crate::egress_check::EgressCheck::from_env().map_err(std::io::Error::other)?;
     let limits = GateLimits::from_env();
     tracing::info!(
         socket,
@@ -385,7 +432,15 @@ pub async fn run(socket: &str) -> std::io::Result<()> {
         worst_case_mb = limits.worst_case_bytes() >> 20,
         "docker gate listening"
     );
-    let gate = Arc::new(Gate::new(sandbox_runner(), limits));
+    let mut gate = Gate::new(sandbox_runner(), limits);
+    match check {
+        Some(check) => {
+            tracing::info!(control = ?check.control, blocked = ?check.blocked, "egress check on");
+            gate = gate.with_egress(crate::egress_check::watch(check));
+        }
+        None => tracing::info!("no egress proxy, so no egress check"),
+    }
+    let gate = Arc::new(gate);
     loop {
         let (stream, _) = listener.accept().await?;
         let gate = gate.clone();
@@ -395,7 +450,8 @@ pub async fn run(socket: &str) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 pub async fn run(_socket: &str) -> std::io::Result<()> {
-    let _ = (sandbox_runner, GateLimits::from_env, GateLimits::worst_case_bytes);
+    let _ = (sandbox_runner, GateLimits::from_env, GateLimits::worst_case_bytes, Gate::with_egress);
+    let _ = (crate::egress_check::EgressCheck::from_env, crate::egress_check::watch);
     Err(std::io::Error::other("the docker gate runs on unix only"))
 }
 
@@ -875,5 +931,48 @@ mod tests {
         // Once it is gone, the next job starts.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2, "the next job started after the removal");
+    }
+
+    #[tokio::test]
+    async fn no_job_runs_until_the_egress_check_passes() {
+        let (gate, calls, release) = gate(limits());
+        let (egress, rx) = watch::channel(false);
+        let gate = Arc::new(Gate { egress: rx, ..Gate::new(gate.runner.clone(), limits()) });
+        for request in [job_request(), GateRequest::Interface { network: "testnet".into(), contract_id: CONTRACT.into() }] {
+            let refused = call(connect(&gate), &request, None).await;
+            assert!(refused.is_err_and(|e| e == EGRESS_CLOSED), "both kinds are refused");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        egress.send_replace(true);
+        release.notify_one();
+        assert!(call(connect(&gate), &job_request(), None).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_stops_running_jobs_and_refuses_waiting_ones() {
+        let one = GateLimits { max_jobs: 1, max_connections: 3 };
+        let (gate, calls, _release) = gate(one);
+        let (egress, rx) = watch::channel(true);
+        let gate = Arc::new(Gate { egress: rx, ..Gate::new(gate.runner.clone(), one) });
+        let running = {
+            let gate = gate.clone();
+            tokio::spawn(async move { call(connect(&gate), &job_request(), None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let waiting = {
+            let gate = gate.clone();
+            tokio::spawn(async move { call(connect(&gate), &job_request(), None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one runs, one waits for the slot");
+
+        egress.send_replace(false);
+        let running = tokio::time::timeout(Duration::from_secs(2), running).await.expect("stopped at once").unwrap();
+        assert!(running.is_err_and(|e| e == EGRESS_CLOSED), "the running job is stopped");
+        let waiting = tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("answered").unwrap();
+        assert!(waiting.is_err_and(|e| e == EGRESS_CLOSED), "the waiting request is refused");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the waiting one never ran");
     }
 }

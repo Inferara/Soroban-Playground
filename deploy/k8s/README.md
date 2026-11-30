@@ -114,4 +114,17 @@ and service ranges. The home address in it is the one the IDE's name points at. 
 checks that it still matches, so a change of home address shows up there.
 
 Only the IDE pod may connect to the proxy. The proxy's own egress policy allows DNS and HTTPS to
-public addresses (not ours), plus the dev node's proxy port.
+public addresses (not ours), plus the dev node's proxy on the node's local port range.
+
+## Failing closed
+
+All of this holds only while the cluster enforces the IDE pod's egress policy, so the pod checks
+that it does. From the pod's network it connects to the egress proxy, which must work, and to
+the targets in `EGRESS_CHECK_BLOCKED` (the cluster's API Service and a public address), which
+the policy must block. Only a working proxy and every target refused or timed out counts as
+enforced. A target that connects, a name that doesn't resolve, or any other error counts as not
+enforced. Two things act on it, every 10 seconds:
+- the gate container's readiness probe, so the pod leaves its Service and the site serves
+  nothing while the check fails;
+- the gate itself (`src/egress_check.rs`): it runs no jobs until its first check passes, and
+  while one fails it refuses new requests and those waiting for a slot, and stops running jobs.
