@@ -343,7 +343,8 @@ function handleAiAssistantEvent(payload) {
   } else if (event === 'complete') {
     appendAiTerminalLine(`> ${data.message || 'Done'}`, 'system');
   } else if (event === 'error') {
-    appendAiTerminalLine(`error: ${data.message || 'Assistant request failed'}`, 'error');
+    const line = data.code && data.message ? data.message : `error: ${data.message || 'Assistant request failed'}`;
+    appendAiTerminalLine(line, 'error');
   }
 }
 
@@ -411,7 +412,9 @@ async function submitAiAssistantPrompt(message) {
     const text = await response.text();
     try {
       const payload = JSON.parse(text);
-      appendAiTerminalLine(`error: ${payload.error || text}`, 'error');
+      // A limit (daily allowance, monthly budget, busy) is said as a plain sentence.
+      const line = payload.code && payload.error ? payload.error : `error: ${payload.error || text}`;
+      appendAiTerminalLine(line, 'error');
     } catch (error) {
       appendAiTerminalLine(`error: ${text || response.statusText}`, 'error');
     }
