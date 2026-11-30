@@ -92,6 +92,13 @@ ok    another client (a pod, through Traefik) was accepted and built while this 
 ok    this machine's two accepted builds both finished
 ```
 
+## Sustained load
+
+On 2026-11-30, with `BUILD_MAX_RUNNING=3` for the test, three clients sent builds of the contract
+template back to back for 25 minutes: 78 builds, all of them finished with their WASM. Each took
+48-92 s (median 59 s, 90% within 67 s); the slowest were each client's first build. dind used at
+most 1.9 CPU of its 3.7 limit. `BUILD_MAX_RUNNING` is back at 2.
+
 ## The loader on the node
 
 - Pull: kubelet pulled the loader in 7m31s.
