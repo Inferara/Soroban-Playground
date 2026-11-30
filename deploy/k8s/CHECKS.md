@@ -8,28 +8,29 @@ Last run on the dev cluster on 2026-11-30, with this branch's manifests applied 
 
 ## Deployed images
 
-- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:62cf8763c1a7cc89d7f1091af1228020e6a3ca0e64e65bac20e6045f13682d31`,
-  built from b71c8ac706e3409b58bf63895efc8e1466f9a0fc.
+- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0`,
+  built from 97d8e1d53ee0478517400a2b3b88aa284c88d331.
 - Egress proxy: the same server image, run with `--egress-proxy`.
 - dind: `docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac`.
 - Loader: `ghcr.io/inferara/soropg-sandbox@sha256:3191f90a0ea5d1625148a9b6d48de2ebd59c144c781d452f2cf2820b4b591497`
-  (5.07 GB, 37 layers).
+  (5.07 GB, 37 layers). Later loader builds of the same sandbox image load the same config, so
+  the pin stays and the node needs no new 5 GB pull.
 - Sandbox image in dind: `sha256:e8ee3acdf45e8c3c391204e359e915123e76bcb411d3d3d4af0cc87cca996531`, the config of
   `ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb`.
 
 ## verify.sh
 
 ```
-pod soropg-5c79489995-t7mz6
-egress proxy pod egress-proxy-5b67b8fc97-jqxst
+pod soropg-78cff966b6-mvpv7
+egress proxy pod egress-proxy-7688765fc6-v54q9
 ok    pinned: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:62cf8763c1a7cc89d7f1091af1228020e6a3ca0e64e65bac20e6045f13682d31
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0
 ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:3191f90a0ea5d1625148a9b6d48de2ebd59c144c781d452f2cf2820b4b591497
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:62cf8763c1a7cc89d7f1091af1228020e6a3ca0e64e65bac20e6045f13682d31
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:62cf8763c1a7cc89d7f1091af1228020e6a3ca0e64e65bac20e6045f13682d31
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0
 ok    dind has the sandbox image sha256:e8ee3acdf45e8c3c391204e359e915123e76bcb411d3d3d4af0cc87cca996531
 ok    ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb has config sha256:e8ee3acdf45e8c3c391204e359e915123e76bcb411d3d3d4af0cc87cca996531
-ok    server and gate run commit b71c8ac706e3409b58bf63895efc8e1466f9a0fc, on main and no older than b71c8ac706e3
+ok    server and gate run commit 97d8e1d53ee0478517400a2b3b88aa284c88d331, on main and no older than 97d8e1d53ee0
 ok    dind has no TCP listener
 ok    user namespace remap: container root is host uid 165536
 ok    the pod refers to no secret
@@ -91,6 +92,14 @@ ok    another client (a pod, through Traefik) was accepted and built while this 
 ok    this machine's two accepted builds both finished
 ```
 
+## Sustained load
+
+On 2026-11-30, with `BUILD_MAX_RUNNING=3` for the test, three clients sent builds of the contract
+template back to back for 25 minutes: 78 builds, all of them finished with their WASM. Each took
+48-92 s (median 59 s, 90% within 67 s); the slowest were each client's first build. dind used at
+most 1.9 CPU of its 3.7 limit, and the node's temperature stayed flat (40-41 °C).
+`BUILD_MAX_RUNNING` is back at 2.
+
 ## The loader on the node
 
 - Pull: kubelet pulled the loader in 7m31s.
@@ -144,6 +153,22 @@ no egress proxy                                  ... doesn't resolve / the egres
 ```
 
 With the policies enforced, the gate is ready (`verify.sh` above, "the gate's policy check
-passes now"). The gate's own check (`src/egress_check.rs`: no jobs while it fails, running ones
-stopped) is covered by unit tests, and runs on the cluster once the server image is pinned to a
-build that has it.
+passes now").
+
+The gate's own check (`src/egress_check.rs`), with the server image above. In the same scratch
+setup, with no policies, it refuses jobs:
+
+```
+egress check on control=("egress-proxy.stellar-ide-failclosed.svc.cluster.local.", 443) blocked=[("10.43.0.1", 443), ("1.1.1.1", 443)]
+egress check: no answer what=the egress proxy egress-proxy.stellar-ide-failclosed.svc.cluster.local.:443 isn't reachable
+egress check: the network policy isn't in force; refusing jobs what=10.43.0.1:443 connects
+```
+
+On the IDE pod, with the policies enforced (the first check ran while the egress proxy itself
+was restarting):
+
+```
+egress check on control=("egress-proxy.stellar-ide.svc.cluster.local.", 443) blocked=[("10.43.0.1", 443), ("1.1.1.1", 443)]
+egress check: no answer what=the egress proxy egress-proxy.stellar-ide.svc.cluster.local.:443 isn't reachable
+egress check: the network policy is in force
+```
