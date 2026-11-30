@@ -120,10 +120,14 @@ spec:
       ports:
         - protocol: TCP
           port: 443
-    # The dev node's proxy, which carries this pod's public traffic.
+    # The dev node's proxy, which carries this pod's public traffic. It listens on a port the
+    # node picks each time it starts, from the node's local port range (32768-60999), so the
+    # rule allows that range. It leaves out the node's fixed service ports (SSH, HTTPS, the
+    # API server, the kubelet) and the NodePort range (30000-32767).
     - to:
         - ipBlock:
             cidr: 10.42.0.1/32
       ports:
         - protocol: TCP
-          port: 34281
+          port: 32768
+          endPort: 60999

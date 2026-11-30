@@ -5,9 +5,9 @@
 #   deploy/k8s/policy-check.sh --self-test
 #
 # Policies add up: every policy that selects a pod adds to what it may do. So the namespace must
-# hold exactly the policies in 20-network-policies.yaml, each exactly as written there. The two
-# that keep sandbox traffic in (the IDE pod's egress and the egress proxy's ingress) must also
-# equal the specs written out below, so a change to the file can't widen them unnoticed.
+# hold exactly the policies in 20-network-policies.yaml, each exactly as written there. The three
+# that keep sandbox traffic in (the IDE pod's egress, and the egress proxy's ingress and egress)
+# must also equal the specs written out below, so a change to the file can't widen them unnoticed.
 
 policy_names="egress-proxy-egress egress-proxy-ingress soropg-egress soropg-ingress"
 policy_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -27,6 +27,18 @@ JSON
 {"podSelector": {"matchLabels": {"app": "egress-proxy"}}, "policyTypes": ["Ingress"], "ingress": [
   {"from": [{"podSelector": {"matchLabels": {"app": "soropg"}}}],
    "ports": [{"protocol": "TCP", "port": 8443}]}]}
+JSON
+            ;;
+        egress-proxy-egress) cat <<'JSON'
+{"podSelector": {"matchLabels": {"app": "egress-proxy"}}, "policyTypes": ["Egress"], "egress": [
+  {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+           "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+   "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+  {"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+           "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8", "88.201.225.137/32", "95.182.119.3/32"]}}],
+   "ports": [{"protocol": "TCP", "port": 443}]},
+  {"to": [{"ipBlock": {"cidr": "10.42.0.1/32"}}],
+   "ports": [{"protocol": "TCP", "port": 32768, "endPort": 60999}]}]}
 JSON
             ;;
         *) return 1 ;;
@@ -68,7 +80,7 @@ check_live_policies() {
             fail "$name differs from 20-network-policies.yaml"
         fi
     done
-    for name in soropg-egress egress-proxy-ingress; do
+    for name in soropg-egress egress-proxy-ingress egress-proxy-egress; do
         if spec_is "$name" "$(jq -c --arg n "$name" '.[$n]' <<<"$live")"; then
             pass "$name allows exactly what it should"
         else
@@ -84,7 +96,7 @@ self_test() {
     }
     specs=$(file_specs) || { echo "FAIL  couldn't read 20-network-policies.yaml"; return 1; }
     check "$(jq -r 'keys | join(" ")' <<<"$specs")" "$policy_names" "the file has exactly the expected policies"
-    for name in soropg-egress egress-proxy-ingress; do
+    for name in soropg-egress egress-proxy-ingress egress-proxy-egress; do
         spec_is "$name" "$(jq -c --arg n "$name" '.[$n]' <<<"$specs")" && verdict=same || verdict=different
         check "$verdict" same "the file's $name is the expected spec"
     done
@@ -96,7 +108,7 @@ self_test() {
     done <<'CASES'
 any namespace as a peer|.egress[1].to += [{"namespaceSelector": {}}]
 any pod as a peer|.egress[1].to += [{"podSelector": {}}]
-a rule with ports only|.egress += [{"ports": [{"protocol": "TCP", "port": 34281}]}]
+a rule with ports only|.egress += [{"ports": [{"protocol": "TCP", "port": 32768}]}]
 an empty rule (allow all)|.egress += [{}]
 an address rule|.egress += [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}]
 another port to the proxy|.egress[1].ports += [{"protocol": "TCP", "port": 22}]
@@ -112,6 +124,20 @@ any namespace as a peer|.ingress[0].from += [{"namespaceSelector": {}}]
 an address peer|.ingress[0].from += [{"ipBlock": {"cidr": "0.0.0.0/0"}}]
 an empty rule (allow all)|.ingress += [{}]
 no ports|del(.ingress[0].ports)
+CASES
+    spec=$(jq -c '."egress-proxy-egress"' <<<"$specs")
+    while IFS='|' read -r label change; do
+        spec_is egress-proxy-egress "$(jq -c "$change" <<<"$spec")" && verdict=passed || verdict=caught
+        check "$verdict" caught "egress-proxy-egress with $label is caught"
+    done <<'CASES'
+the node's port range opened to the top|.egress[2].ports[0].endPort = 65535
+the node's port range down to the NodePorts|.egress[2].ports[0].port = 30000
+the node's port range without its end|del(.egress[2].ports[0].endPort)
+the whole pod network instead of the node|.egress[2].to[0].ipBlock.cidr = "10.42.0.0/16"
+a private range no longer excepted|.egress[1].to[0].ipBlock.except -= ["192.168.0.0/16"]
+our own address no longer excepted|.egress[1].to[0].ipBlock.except -= ["88.201.225.137/32"]
+another public port|.egress[1].ports += [{"protocol": "TCP", "port": 80}]
+an empty rule (allow all)|.egress += [{}]
 CASES
     return $failed
 }
