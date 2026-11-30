@@ -219,8 +219,9 @@ pub struct Gate {
     connections: Arc<Semaphore>,
     write_timeout: Duration,
     deadline: fn(&Validated) -> Duration,
-    /// Whether the pod's network policy is in force; jobs run only while it is.
-    egress: watch::Receiver<bool>,
+    /// Whether the pod's network policy is in force, when something checks it; jobs run only
+    /// while it is. A channel whose checking task has gone counts as not in force.
+    egress: Option<watch::Receiver<bool>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -269,18 +270,21 @@ impl Gate {
             connections: Arc::new(Semaphore::new(limits.max_connections)),
             write_timeout: OUTPUT_WRITE_TIMEOUT,
             deadline: Validated::deadline,
-            egress: watch::channel(true).1,
+            egress: None,
         }
     }
 
     /// Runs jobs only while `egress` says the pod's network policy is in force.
     pub fn with_egress(mut self, egress: watch::Receiver<bool>) -> Self {
-        self.egress = egress;
+        self.egress = Some(egress);
         self
     }
 
     fn egress_open(&self) -> bool {
-        !*self.egress.borrow()
+        match &self.egress {
+            None => false,
+            Some(egress) => egress.has_changed().is_err() || !*egress.borrow(),
+        }
     }
 
     /// Writes one frame to the server, giving up if it isn't read in time.
@@ -390,11 +394,15 @@ impl Gate {
     }
 }
 
-/// Resolves once `egress` says the pod's network policy isn't in force; never, if nothing
-/// checks it.
-async fn egress_closes(mut egress: watch::Receiver<bool>) {
-    if egress.wait_for(|in_force| !*in_force).await.is_err() {
-        std::future::pending::<()>().await;
+/// Resolves once `egress` says the pod's network policy isn't in force, or its checking task has
+/// gone; never, if nothing checks it.
+async fn egress_closes(egress: Option<watch::Receiver<bool>>) {
+    match egress {
+        // An error means the sender is gone: no more checks, so treat it as closed.
+        Some(mut egress) => {
+            let _ = egress.wait_for(|in_force| !*in_force).await;
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -937,7 +945,7 @@ mod tests {
     async fn no_job_runs_until_the_egress_check_passes() {
         let (gate, calls, release) = gate(limits());
         let (egress, rx) = watch::channel(false);
-        let gate = Arc::new(Gate { egress: rx, ..Gate::new(gate.runner.clone(), limits()) });
+        let gate = Arc::new(Gate { egress: Some(rx), ..Gate::new(gate.runner.clone(), limits()) });
         for request in [job_request(), GateRequest::Interface { network: "testnet".into(), contract_id: CONTRACT.into() }] {
             let refused = call(connect(&gate), &request, None).await;
             assert!(refused.is_err_and(|e| e == EGRESS_CLOSED), "both kinds are refused");
@@ -955,7 +963,7 @@ mod tests {
         let one = GateLimits { max_jobs: 1, max_connections: 3 };
         let (gate, calls, _release) = gate(one);
         let (egress, rx) = watch::channel(true);
-        let gate = Arc::new(Gate { egress: rx, ..Gate::new(gate.runner.clone(), one) });
+        let gate = Arc::new(Gate { egress: Some(rx), ..Gate::new(gate.runner.clone(), one) });
         let running = {
             let gate = gate.clone();
             tokio::spawn(async move { call(connect(&gate), &job_request(), None).await })

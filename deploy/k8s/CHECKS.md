@@ -20,7 +20,7 @@ Last run on the dev cluster on 2026-11-30, with this branch's manifests applied 
 ## verify.sh
 
 ```
-pod soropg-75dc5bcbc5-g4nlm
+pod soropg-5c79489995-t7mz6
 egress proxy pod egress-proxy-5b67b8fc97-jqxst
 ok    pinned: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
 ok    pinned: ghcr.io/inferara/soropg-server@sha256:62cf8763c1a7cc89d7f1091af1228020e6a3ca0e64e65bac20e6045f13682d31
@@ -82,8 +82,8 @@ ok    https://stellar-ide.world-access.ru serves the page with a valid certifica
 
 ## load-check.sh client-address
 
-The first run after the last restart lost the slow build's connection from this machine after
-25 s (the server saw the stream close at its first heartbeat; the pod stayed ready). The rerun:
+One dropped connection at the first heartbeat in 5 runs, not reproduced; the home link was
+congested at the time. Each of the other four runs:
 
 ```
 ok    claimed addresses are ignored: the third build from this machine was refused
@@ -95,7 +95,7 @@ ok    this machine's two accepted builds both finished
 
 - Pull: kubelet pulled the loader in 7m31s.
 - Load: the loader init container (`docker load` and the image ID check) took 4m48s on an idle
-  node, and 8m00s and 9m23s on a loaded one.
+  node, and 7m19s to 9m23s on a loaded one.
 - Disk: the node's filesystem went from 501.2 GiB used / 507.5 GiB free to 524.7 GiB used /
   484.0 GiB free (53%), so the new loader takes about 23.5 GiB (compressed and unpacked).
 - A first pull of a new loader needs a stable DNS path on the node. A pull that fails part way

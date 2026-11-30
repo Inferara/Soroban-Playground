@@ -123,8 +123,10 @@ that it does. From the pod's network it connects to the egress proxy, which must
 the targets in `EGRESS_CHECK_BLOCKED` (the cluster's API Service and a public address), which
 the policy must block. Only a working proxy and every target refused or timed out counts as
 enforced. A target that connects, a name that doesn't resolve, or any other error counts as not
-enforced. Two things act on it, every 10 seconds:
-- the gate container's readiness probe, so the pod leaves its Service and the site serves
-  nothing while the check fails;
-- the gate itself (`src/egress_check.rs`): it runs no jobs until its first check passes, and
-  while one fails it refuses new requests and those waiting for a slot, and stops running jobs.
+enforced, and so does an `EGRESS_CHECK_BLOCKED` with no target. Two things act on it, every 10
+seconds:
+- the gate container's readiness probe: after three failed checks in a row (about 30 s) the pod
+  leaves its Service and the site serves nothing;
+- the gate itself (`src/egress_check.rs`): it runs no jobs until its first check passes. A
+  target that connects, or three checks in a row without an answer, make it refuse new requests
+  and those waiting for a slot, and stop running jobs.

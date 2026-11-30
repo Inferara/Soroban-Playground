@@ -173,7 +173,7 @@ check_live_policies "$ns"
 # the gate is ready (so it is, right now).
 gate_probe=$(spec '{.spec.initContainers[?(@.name=="gate")].readinessProbe.exec.command}')
 gate_targets=$(spec '{.spec.initContainers[?(@.name=="gate")].env[?(@.name=="EGRESS_CHECK_BLOCKED")].value}')
-if [[ "$gate_probe" == *EGRESS_CHECK_BLOCKED* && "$gate_probe" == *SANDBOX_EGRESS_PROXY* && -n "$gate_targets" ]]; then
+if [[ "$gate_probe" == *EGRESS_CHECK_BLOCKED* && "$gate_probe" == *SANDBOX_EGRESS_PROXY* && -n "${gate_targets//[ ,]/}" ]]; then
     pass "the gate's readiness probe checks the policy (blocked: $gate_targets)"
 else
     fail "the gate has no readiness probe that checks the policy"

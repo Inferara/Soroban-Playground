@@ -138,14 +138,23 @@ spec:
             failureThreshold: 60
           # Ready only while the network policy is in force, by the same rules as the gate's
           # own check (src/egress_check.rs): the egress proxy must connect, and each target in
-          # EGRESS_CHECK_BLOCKED must be refused or time out. A name that doesn't resolve, any
-          # other error, or a target that connects (whoever answers) means not ready.
+          # EGRESS_CHECK_BLOCKED must be refused or time out. No target, a name that doesn't
+          # resolve, any other error, or a target that connects (whoever answers) means not
+          # ready. Three failures in a row (about 30 s) take the pod out of its Service, so one
+          # slow lookup doesn't. A unit test in src/egress_check.rs runs this script.
           readinessProbe:
             exec:
               command:
                 - bash
                 - -c
                 - |
+                  set -f
+                  targets=()
+                  for target in ${EGRESS_CHECK_BLOCKED//,/ }; do
+                    [[ "$target" =~ ^[^:]+:[0-9]+$ ]] || { echo "EGRESS_CHECK_BLOCKED: $target isn't host:port"; exit 1; }
+                    targets+=("$target")
+                  done
+                  [ "${#targets[@]}" -gt 0 ] || { echo "EGRESS_CHECK_BLOCKED lists no target"; exit 1; }
                   probe() {
                     local ip out rc
                     ip=$(timeout 2 getent ahostsv4 "$1" | awk 'NR == 1 {print $1}')
@@ -158,10 +167,11 @@ spec:
                     echo "$1:$2: $out"
                     return 2
                   }
-                  probe "${SANDBOX_EGRESS_PROXY:?}" 443
+                  # The trailing dot: a full name, which the cluster's DNS answers itself, so no
+                  # search domain is tried and nothing goes to an upstream resolver.
+                  probe "${SANDBOX_EGRESS_PROXY:?}." 443
                   [ $? -eq 0 ] || { echo "the egress proxy isn't reachable"; exit 1; }
-                  [ -n "${EGRESS_CHECK_BLOCKED:-}" ] || { echo "no EGRESS_CHECK_BLOCKED"; exit 1; }
-                  for target in ${EGRESS_CHECK_BLOCKED//,/ }; do
+                  for target in "${targets[@]}"; do
                     probe "${target%:*}" "${target##*:}"
                     case $? in
                       0) echo "$target connects"; exit 1 ;;
@@ -171,7 +181,8 @@ spec:
                   done
             periodSeconds: 10
             timeoutSeconds: 9
-            failureThreshold: 1
+            successThreshold: 1
+            failureThreshold: 3
           securityContext:
             runAsUser: 10001
             runAsGroup: 10001
