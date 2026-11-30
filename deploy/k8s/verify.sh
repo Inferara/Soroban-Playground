@@ -6,6 +6,8 @@
 #
 #   KUBECONFIG=... deploy/k8s/verify.sh [https://stellar-ide.world-access.ru]
 set -uo pipefail
+# Git Bash on Windows would otherwise turn the container paths below into Windows paths.
+export MSYS_NO_PATHCONV=1
 
 ns=stellar-ide
 url=${1:-https://stellar-ide.world-access.ru}
@@ -23,15 +25,39 @@ in_dind() { kubectl -n "$ns" exec "$pod" -c dind -- "$@"; }
 in_server() { kubectl -n "$ns" exec "$pod" -c server -- "$@"; }
 sandbox=$(spec '{.spec.initContainers[?(@.name=="gate")].env[?(@.name=="SANDBOX_IMAGE")].value}')
 pod_ip=$(spec '{.status.podIP}')
+. "$(dirname "$0")/images.sh"
 
-# --- Images are pinned by digest, including the sandbox image the server starts.
-for image in $(spec '{.spec.initContainers[*].image} {.spec.containers[*].image}') "$sandbox"; do
+# --- Images are pinned by digest.
+proxy_pod=$(kubectl -n "$ns" get pod -l app=egress-proxy -o jsonpath='{.items[0].metadata.name}')
+[ -n "$proxy_pod" ] || { echo "no egress-proxy pod"; exit 1; }
+echo "egress proxy pod $proxy_pod"
+proxy_images=$(kubectl -n "$ns" get pod "$proxy_pod" -o jsonpath='{.spec.containers[*].image}' 2>/dev/null)
+for image in $(spec '{.spec.initContainers[*].image} {.spec.containers[*].image}') $proxy_images; do
     case "$image" in *@sha256:*) pass "pinned: $image" ;; *) fail "not pinned by digest: $image" ;; esac
 done
 
+# --- The sandbox image dind runs is the pinned build: dind has it under the image ID in
+# images.sh, and that ID is the config digest of the pinned image on ghcr.io (asked without
+# credentials).
+if [ "$sandbox" != "$sandbox_config_id" ]; then
+    fail "the gate's SANDBOX_IMAGE $sandbox is not sandbox_config_id $sandbox_config_id from images.sh"
+elif [ "$(in_dind docker image inspect --format '{{.Id}}' "$sandbox" 2>/dev/null)" != "$sandbox" ]; then
+    fail "dind has no image $sandbox"
+else
+    pass "dind has the sandbox image $sandbox"
+fi
+registry_token=$(curl -fsS --max-time 15 "https://ghcr.io/token?scope=repository:${sandbox_repo#ghcr.io/}:pull" | jq -r .token)
+pinned_config=$(curl -fsS --max-time 15 -H "Authorization: Bearer $registry_token" \
+    -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+    "https://ghcr.io/v2/${sandbox_repo#ghcr.io/}/manifests/$sandbox_digest" | jq -r .config.digest)
+if [ "$pinned_config" = "$sandbox_config_id" ]; then
+    pass "$sandbox_repo@$sandbox_digest has config $sandbox_config_id"
+else
+    fail "$sandbox_repo@$sandbox_digest has config ${pinned_config:-unknown}, not $sandbox_config_id"
+fi
+
 # --- The server and the gate run an image built from a commit on main, no older than
 # min_server_commit (images.sh). The image records its commit when it is built.
-. "$(dirname "$0")/images.sh"
 server_commit=$(in_server cat /usr/local/share/soropg-source-commit 2>/dev/null)
 gate_commit=$(kubectl -n "$ns" exec "$pod" -c gate -- cat /usr/local/share/soropg-source-commit 2>/dev/null)
 if ! [[ "$min_server_commit" =~ ^[0-9a-f]{40}$ ]]; then
@@ -50,9 +76,10 @@ else
     pass "server and gate run commit $server_commit, on $source_branch and no older than ${min_server_commit:0:12}"
 fi
 
-# --- The Docker daemon listens on its unix socket only.
+# --- The Docker daemon listens on its unix socket only. The pod's containers share one network
+# namespace, so the server's own port 8080 shows up here too and is left out.
 if listening=$(in_dind netstat -ltn 2>&1); then
-    tcp=$(printf '%s\n' "$listening" | awk '$1 ~ /^tcp/ {print $4}')
+    tcp=$(printf '%s\n' "$listening" | awk '$1 ~ /^tcp/ && $4 !~ /:8080$/ {print $4}')
     if [ -z "$tcp" ]; then pass "dind has no TCP listener"; else fail "dind listens on: $tcp"; fi
 else
     fail "could not list dind's listeners: $listening"
@@ -86,7 +113,7 @@ found=$(in_server sh -c 'env | grep -E "^DOCKER_(CONFIG|AUTH)" ; for d in /etc/d
 if [ -z "$found" ]; then pass "no docker config or credential path in the server container"; else fail "credential traces in the server container: $found"; fi
 
 # --- The server never talks to Docker: it has no socket to the daemon and sends its work to
-# the gate. The gate is the only container besides the puller that mounts dind's socket.
+# the gate. The gate is the only container besides the loader that mounts dind's socket.
 case " $server_mounts " in
     *" docker-socket "*) fail "the server mounts the Docker daemon's socket" ;;
     *) pass "the server doesn't mount the Docker daemon's socket" ;;
@@ -94,7 +121,7 @@ esac
 for c in $(spec '{.spec.initContainers[*].name}'); do
     mounts=$(spec "{.spec.initContainers[?(@.name==\"$c\")].volumeMounts[*].name}")
     case " $mounts " in
-        *" docker-socket "*) case "$c" in dind|gate|puller) ;; *) fail "$c mounts the Docker daemon's socket" ;; esac ;;
+        *" docker-socket "*) case "$c" in dind|gate|loader) ;; *) fail "$c mounts the Docker daemon's socket" ;; esac ;;
     esac
 done
 server_env=$(spec '{.spec.containers[?(@.name=="server")].env[*].name}')
@@ -136,16 +163,50 @@ else
     fail "the server doesn't answer on 127.0.0.1:8080 inside the pod"
 fi
 
-# The egress deny list holds our own public address: the one the IDE's name points at.
-denied=$(kubectl -n "$ns" get networkpolicy soropg-egress -o jsonpath='{.spec.egress[*].to[*].ipBlock.except}')
+# --- Egress. The namespace holds exactly the IDE's network policies, each as in
+# 20-network-policies.yaml: the IDE pod may reach DNS and the egress proxy, nothing else, and
+# only the IDE pod may connect to the proxy (see policy-check.sh).
+. "$(dirname "$0")/policy-check.sh"
+check_live_policies "$ns"
+
+# --- The pod fails closed: the gate's readiness probe checks that the policy is in force, and
+# the gate is ready (so it is, right now).
+gate_probe=$(spec '{.spec.initContainers[?(@.name=="gate")].readinessProbe.exec.command}')
+gate_targets=$(spec '{.spec.initContainers[?(@.name=="gate")].env[?(@.name=="EGRESS_CHECK_BLOCKED")].value}')
+if [[ "$gate_probe" == *EGRESS_CHECK_BLOCKED* && "$gate_probe" == *SANDBOX_EGRESS_PROXY* && -n "${gate_targets//[ ,]/}" ]]; then
+    pass "the gate's readiness probe checks the policy (blocked: $gate_targets)"
+else
+    fail "the gate has no readiness probe that checks the policy"
+fi
+if [ "$(spec '{.status.initContainerStatuses[?(@.name=="gate")].ready}')" = true ]; then
+    pass "the gate's policy check passes now"
+else
+    fail "the gate isn't ready: its policy check doesn't pass"
+fi
+
+# The proxy's own settings: its deny list holds our public addresses (the one the IDE's name
+# points at among them), and it started with that list and the expected names.
+proxy_env() { kubectl -n "$ns" get pod "$proxy_pod" -o jsonpath="{.spec.containers[0].env[?(@.name==\"$1\")].value}"; }
+proxy_deny=$(proxy_env EGRESS_DENY)
+proxy_hosts=$(proxy_env EGRESS_ALLOW_HOSTS)
 addresses=$(kubectl -n "$ns" exec "$probe_pod" -- nslookup stellar-ide.world-access.ru 2>/dev/null | awk '/^Address/ && $NF !~ /#/ {print $NF}' | grep -E '^[0-9.]+$')
 [ -n "$addresses" ] || fail "stellar-ide.world-access.ru resolved to no address, so the deny list can't be checked"
 for address in $addresses; do
-    case "$denied" in
-        *"$address/32"*) pass "our public address $address is in the egress deny list" ;;
-        *) fail "our public address $address is NOT in the egress deny list; update 20-network-policies.yaml" ;;
+    case ",$proxy_deny," in
+        *",$address/32,"*) pass "our public address $address is in the egress proxy's EGRESS_DENY" ;;
+        *) fail "our public address $address is NOT in the egress proxy's EGRESS_DENY; update 10-soropg.yaml" ;;
     esac
 done
+started=$(kubectl -n "$ns" logs "$proxy_pod" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep 'egress proxy listening' | tail -n 1)
+denied_ranges=$(printf '%s\n' "$started" | grep -oE 'denied_ranges=[0-9]+' | cut -d= -f2)
+expected_ranges=$(printf '%s\n' "$proxy_deny" | tr ',' '\n' | grep -c .)
+if [ -z "$started" ]; then
+    fail "the egress proxy's log has no start line"
+elif [ "${denied_ranges:-0}" -lt 1 ] || [ "$denied_ranges" != "$expected_ranges" ]; then
+    fail "the egress proxy started with ${denied_ranges:-no} denied ranges, not the $expected_ranges in EGRESS_DENY"
+else
+    pass "the egress proxy started with its $denied_ranges denied ranges"
+fi
 
 # The controls only mean something if the probe pod itself has network.
 if from_probe index.crates.io 443; then
@@ -154,9 +215,15 @@ else
     fail "the probe pod can't reach index.crates.io:443, so no blocked result below proves anything"
 fi
 
-# Egress from a container with network (like the fetch step): public HTTPS only.
+# Direct egress from a container with network (like the fetch step), without the proxy: the
+# cluster, the node, the router, our own addresses, any public address, GitHub and even the
+# allowed hosts are all blocked. (The node's other ports are checked by the policy above, not
+# dialled.)
 from_sandbox() { in_dind docker run --rm --network bridge --entrypoint bash "$sandbox" -c "timeout 6 bash -c '</dev/tcp/$1/$2'" >/dev/null 2>&1; }
-for target in 10.43.0.1:443 192.168.0.55:443 192.168.0.55:10250 192.168.0.1:80 88.201.225.137:443 95.182.119.3:443 1.1.1.1:80 1.1.1.1:53; do
+proxy_ip=$(kubectl -n "$ns" get pod "$proxy_pod" -o jsonpath='{.status.podIP}')
+for target in 10.43.0.1:443 192.168.0.55:443 192.168.0.55:22 192.168.0.55:6443 192.168.0.55:10250 \
+    192.168.0.1:80 192.168.0.1:443 88.201.225.137:443 95.182.119.3:443 1.1.1.1:443 1.1.1.1:80 \
+    140.82.121.34:443 index.crates.io:443 soroban-testnet.stellar.org:443; do
     host=${target%:*} port=${target#*:}
     if ! from_probe "$host" "$port"; then
         note "egress to $target: not reachable even without the policy, so it proves nothing"
@@ -166,11 +233,55 @@ for target in 10.43.0.1:443 192.168.0.55:443 192.168.0.55:10250 192.168.0.1:80 8
         pass "egress to $target blocked (reachable without the policy)"
     fi
 done
-for target in index.crates.io:443 static.crates.io:443 ghcr.io:443 soroban-testnet.stellar.org:443 friendbot.stellar.org:443; do
-    if from_sandbox "${target%:*}" "${target#*:}"; then pass "egress to $target open"; else fail "egress to $target blocked"; fi
+if from_probe "$proxy_ip" 8443; then
+    fail "a pod other than the IDE reaches the egress proxy"
+else
+    pass "other pods can't reach the egress proxy"
+fi
+
+# Through the proxy, as the gate sets it up (--add-host to the proxy's Service): a TLS
+# handshake with each allowed host succeeds (with the real certificate), and with anything
+# else it fails. That a listed name resolving to a refused address is refused is covered by
+# the proxy's unit tests.
+proxy_service=$(kubectl -n "$ns" get service egress-proxy -o jsonpath='{.spec.clusterIP}')
+allowed=$(printf '%s\n' "$proxy_hosts" | tr ',' ' ')
+refused="github.com example.com index.crates.io.example.com"
+add_hosts=$(for name in $allowed $refused; do printf -- '--add-host %s:%s ' "$name" "$proxy_service"; done)
+handshake='
+import socket, ssl, sys
+proxy = sys.argv[1]
+def tls(name):
+    ctx = ssl.create_default_context()
+    if name is None:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((name or proxy, 443), timeout=10) as raw:
+            with ctx.wrap_socket(raw, server_hostname=name):
+                return "open"
+    except Exception:
+        return "refused"
+for name in sys.argv[2:]:
+    print(name, tls(name))
+print("no-server-name", tls(None))
+'
+# shellcheck disable=SC2086
+results=$(in_dind docker run --rm --network bridge $add_hosts --entrypoint python3 "$sandbox" \
+    -c "$handshake" "$proxy_service" $allowed $refused 2>&1)
+for name in $allowed; do
+    case "$(printf '%s\n' "$results" | awk -v n="$name" '$1 == n {print $2}')" in
+        open) pass "through the proxy: $name is reachable" ;;
+        *) fail "through the proxy: $name is not reachable" ;;
+    esac
+done
+for name in $refused no-server-name; do
+    case "$(printf '%s\n' "$results" | awk -v n="$name" '$1 == n {print $2}')" in
+        refused) pass "through the proxy: $name is refused" ;;
+        *) fail "through the proxy: $name is not refused ($(printf '%s\n' "$results" | grep "^$name " || echo no answer))" ;;
+    esac
 done
 
 # --- The page is served with a valid certificate.
-if curl -fsS -o /dev/null --max-time 15 "$url/"; then pass "$url serves the page with a valid certificate"; else fail "$url is not reachable with a valid certificate"; fi
+if curl -fsS --max-time 15 "$url/" >/dev/null; then pass "$url serves the page with a valid certificate"; else fail "$url is not reachable with a valid certificate"; fi
 
 exit $failed

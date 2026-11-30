@@ -1272,6 +1272,15 @@ impl InterfaceNetwork {
         }
     }
 
+    /// Why a lookup on this network can't run here, if it can't: with an egress proxy, only the
+    /// networks whose RPC host the deployment allows (testnet and mainnet) are offered.
+    fn unavailable(self, config: &SandboxConfig) -> Option<String> {
+        match (self, config.egress_proxy.is_some()) {
+            (Self::Futurenet, true) => Some("Futurenet isn't available on this server".to_string()),
+            _ => None,
+        }
+    }
+
     /// The RPC host a lookup on this network connects to (for testnet, the CLI's default).
     fn rpc_host(self) -> &'static str {
         match self {
@@ -1314,6 +1323,9 @@ pub async fn run_contract_interface_locally(network: InterfaceNetwork, contract_
     }
     let network_args = network.cli_args();
     let config = SandboxConfig::from_env();
+    if let Some(reason) = network.unavailable(&config) {
+        return Err(reason);
+    }
     let name = container_name();
     let mut args = isolation_args(&name, &INTERFACE_LIMITS, SANDBOX_TOOLCHAIN);
     args.extend(egress_args(&config, &[network.rpc_host()]).await?);
@@ -1746,6 +1758,27 @@ mod tests {
         );
         config.egress_proxy = Some("no-such-egress-proxy.invalid".into());
         assert!(egress_args(&config, FETCH_HOSTS).await.is_err(), "a proxy that doesn't resolve fails the job");
+    }
+
+    #[test]
+    fn futurenet_lookups_are_refused_behind_the_egress_proxy() {
+        let mut config = SandboxConfig {
+            image: "img".into(),
+            registry_volume: "reg".into(),
+            registry_max_mb: 1,
+            registry_prune_every: Duration::ZERO,
+            egress_proxy: None,
+        };
+        for network in [InterfaceNetwork::Testnet, InterfaceNetwork::Futurenet, InterfaceNetwork::Mainnet] {
+            assert_eq!(network.unavailable(&config), None, "{network:?} without a proxy");
+        }
+        config.egress_proxy = Some("10.43.7.8".into());
+        assert_eq!(InterfaceNetwork::Testnet.unavailable(&config), None);
+        assert_eq!(InterfaceNetwork::Mainnet.unavailable(&config), None);
+        assert_eq!(
+            InterfaceNetwork::Futurenet.unavailable(&config).as_deref(),
+            Some("Futurenet isn't available on this server")
+        );
     }
 
     #[test]

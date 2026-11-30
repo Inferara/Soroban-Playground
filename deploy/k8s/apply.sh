@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Applies the IDE's network policies and pod to the cluster it is meant for, after checking
+# Applies the IDE's network policies and pods to the cluster it is meant for, after checking
 # that 10-soropg.yaml is ready to deploy: every image pinned by a real digest, the gate and the
-# puller on the same sandbox image, the registry volume named after it, and a minimum server
-# commit set in images.sh. The namespace (00-namespace.yaml) is set up once, by hand.
+# loader on the same sandbox image (the image ID in images.sh), the registry volume named after
+# it, a minimum server commit set in images.sh, and the egress proxy set up with our own
+# addresses denied. The namespace (00-namespace.yaml) is set up by hand.
 #
 # It only runs against an explicit kubeconfig (KUBECONFIG, one file, never one named for
 # production) whose API server is the one named in DEPLOY_API_SERVER, and only into the
@@ -32,15 +33,29 @@ stop() { echo "refused: $*" >&2; exit 1; }
 
 # --- The manifest is ready to deploy.
 images=$(awk '$1 == "image:" {print $2}' "$manifest")
-sandboxes=$(awk '/name: SANDBOX_IMAGE$/ {getline; print $2}' "$manifest" | sort -u)
-for image in $images $sandboxes; do
+for image in $images; do
     [[ "$image" =~ @sha256:[0-9a-f]{64}$ ]] || refuse "not pinned by a digest: $image"
 done
-[ "$(printf '%s\n' "$sandboxes" | wc -l)" -eq 1 ] || refuse "the gate and the puller name different sandbox images"
+# The sandbox image is named by its image ID (the loader loads it into dind).
+sandboxes=$(awk '/name: SANDBOX_IMAGE$/ {getline; print $2}' "$manifest" | sort -u)
+[ "$(printf '%s\n' "$sandboxes" | wc -l)" -eq 1 ] || refuse "the gate and the loader name different sandbox images"
+[[ "$sandbox_config_id" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "sandbox_config_id in images.sh is not set"
+[[ "$sandbox_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "sandbox_digest in images.sh is not set"
+[ "$sandboxes" = "$sandbox_config_id" ] || refuse "SANDBOX_IMAGE $sandboxes is not sandbox_config_id from images.sh"
 volume=$(awk '/name: SANDBOX_REGISTRY_VOLUME$/ {getline; print $2}' "$manifest")
-digest=${sandboxes##*@sha256:}
-[ "$volume" = "soropg-registry-${digest:0:12}" ] || refuse "SANDBOX_REGISTRY_VOLUME $volume doesn't match the sandbox digest"
+config=${sandbox_config_id#sha256:}
+[ "$volume" = "soropg-registry-${config:0:12}" ] || refuse "SANDBOX_REGISTRY_VOLUME $volume doesn't match the sandbox image ID"
 [[ "$min_server_commit" =~ ^[0-9a-f]{40}$ ]] || refuse "min_server_commit in images.sh is not set"
+# Containers with network go through the egress proxy, and the proxy refuses our own public
+# addresses (the ones the policies list).
+[ -n "$(awk '/name: SANDBOX_EGRESS_PROXY$/ {getline; print $2}' "$manifest")" ] || refuse "SANDBOX_EGRESS_PROXY is not set"
+# The gate and the pod's readiness check that the policy is in force (see 10-soropg.yaml).
+check_targets=$(awk '/name: EGRESS_CHECK_BLOCKED$/ {getline; sub(/^ *value: */, ""); gsub(/"/, ""); print}' "$manifest")
+[ -n "$(tr -d ' ,' <<<"$check_targets")" ] || refuse "EGRESS_CHECK_BLOCKED lists no target"
+deny=$(awk '/name: EGRESS_DENY$/ {getline; print $2}' "$manifest")
+for own in $(awk '$1 == "-" && $2 ~ /^[0-9.]+\/32$/ {print $2}' "$policies" | sort -u); do
+    case ",$deny," in *",$own,"*) ;; *) refuse "EGRESS_DENY doesn't hold $own" ;; esac
+done
 others=$(awk '$1 == "namespace:" && $2 != "'"$ns"'" {print $2}' "$manifest" "$policies")
 [ -z "$others" ] || refuse "the manifests name other namespaces: $others"
 [ "$bad" -eq 0 ] || exit 1

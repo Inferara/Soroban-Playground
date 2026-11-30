@@ -41,8 +41,8 @@ const UPSTREAM_PORT: u16 = 443;
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
 const MAX_CONNECTIONS_CEILING: usize = 256;
 
-/// Names (and their subdomains) the allow-list refuses at startup. Keep this list in step with
-/// the domains the dev node's network sends out directly: update both together.
+/// Names (and their subdomains) that must not be reachable through this proxy; the allow-list
+/// refuses them at startup. Keep in step with the deployment's routing notes.
 pub const REFUSED_SUFFIXES: &[&str] = &[
     "github.com",
     "ghcr.io",

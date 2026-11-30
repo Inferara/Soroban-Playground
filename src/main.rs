@@ -14,6 +14,7 @@
 */
 mod client_address;
 mod docker;
+mod egress_check;
 mod egress_proxy;
 mod gate;
 mod models;

@@ -6,11 +6,13 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | File | What it sets up |
 |---|---|
 | `00-namespace.yaml` | the namespace, its resource quota and container defaults |
-| `10-soropg.yaml` | the IDE pod (dind and Docker gate sidecars, image puller, server), its Service and Ingress |
-| `20-network-policies.yaml` | who may reach the pod (Traefik only) and where it may connect (DNS, public HTTPS) |
-| `images.sh` | where images come from, and the oldest server commit that may be deployed |
+| `10-soropg.yaml` | the IDE pod (dind and Docker gate sidecars, image loader, server), its Service and Ingress, and the egress proxy |
+| `20-network-policies.yaml` | who may reach the IDE pod (Traefik only) and the egress proxy (the IDE pod only), and where each may connect |
+| `images.sh` | where images come from, the oldest server commit that may be deployed, and the pinned sandbox image |
 | `apply.sh` | checks that `10-soropg.yaml` is ready to deploy and runs a server-side dry run; with `--apply`, then applies it and the network policies |
 | `verify.sh` | checks a running deployment |
+| `policy-check.sh` | the exact network policies `verify.sh` requires; `--self-test` checks that check offline |
+| `prune-loader-images.sh` | lists (or, with `--prune`, removes) loader images on the node that the deployment no longer uses |
 | `load-check.sh` | checks from outside that client addresses can't be claimed and that real clients are told apart, and puts the node under load |
 | `CHECKS.md` | what `verify.sh` and `load-check.sh` reported on the deployed IDE |
 
@@ -19,24 +21,36 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 1. `kubectl apply -f deploy/k8s/00-namespace.yaml`
 2. The images on ghcr.io are public, so there is no pull secret to create.
 3. `10-soropg.yaml` pins the image digests the publish runs on main reported ("Published
-   ghcr.io/...@sha256:..." in the run summary). To upgrade, replace both digests, and the
-   first 12 characters of the sandbox digest in `SANDBOX_REGISTRY_VOLUME`, which names its
-   registry cache volume. When the gate's limits change, also raise `min_server_commit` in
-   `images.sh` to the commit that changed them.
+   ghcr.io/...@sha256:..." in the run summaries):
+   - the server image, for the server, the gate and the egress proxy;
+   - the sandbox's loader image (`load-sha-<commit>`) for the loader.
+
+   The sandbox run also reports the image config it loads ("The loader loads image config
+   sha256:..."). That is `SANDBOX_IMAGE`, and `sandbox_config_id` in `images.sh`, next to the
+   sandbox image's own digest (`sandbox_digest`). Its first 12 hex characters name the registry
+   cache volume (`SANDBOX_REGISTRY_VOLUME`). When the gate's limits or the egress proxy change,
+   also raise `min_server_commit` in `images.sh` to the commit that changed them.
 4. `KUBECONFIG=<the cluster's kubeconfig> DEPLOY_API_SERVER=<its API server URL> deploy/k8s/apply.sh`
    runs a server-side dry run; add `--apply` (as the only argument) to apply. Both variables
    are required; there are no defaults.
    `kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'` prints the URL.
    It refuses:
    - a manifest with a placeholder or unpinned image, mismatched sandbox settings, no
-     `min_server_commit`, or a namespace other than `stellar-ide`;
+     `min_server_commit`, no egress proxy for the gate, an egress proxy that doesn't deny our
+     own public addresses, or a namespace other than `stellar-ide`;
    - a kubeconfig named for production, or one whose API server isn't `DEPLOY_API_SERVER`;
    - a cluster without the `stellar-ide` namespace and quota.
 
    With `--apply` it still runs the dry run first, and applies only if that passes.
-5. `deploy/k8s/verify.sh` (it also checks that the server image was built from a commit on main
-   no older than `min_server_commit`; the image records its commit), then `deploy/k8s/load-check.sh client-address` from outside the
-   cluster.
+5. `deploy/k8s/verify.sh`, then `deploy/k8s/load-check.sh client-address` from outside the
+   cluster. Besides the pod itself, `verify.sh` checks:
+   - that the server image was built from a commit on main no older than
+     `min_server_commit` (the image records its commit);
+   - that dind's sandbox image is the pinned build;
+   - what a sandbox container can reach, directly and through the egress proxy.
+6. After an apply that changed the loader image, `deploy/k8s/prune-loader-images.sh` lists the
+   node's older loader images, and `--prune` removes them. Each one takes about 21 GB on the
+   node, and kubelet's own image garbage collection only starts when the disk is 85% full.
 
 ## How the pod is put together
 
@@ -46,7 +60,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
     users are unprivileged users on the node.
   - It listens only on a unix socket in an emptyDir shared with the other two containers.
   - `/var/lib/docker` is an emptyDir limited to 40 Gi. If it grows past that, kubelet evicts
-    the pod rather than letting it fill the node. The sandbox image is then pulled again when
+    the pod rather than letting it fill the node. The sandbox image is then loaded again when
     the pod restarts.
 - **gate** is the server binary started with `--docker-gate`, as a second native sidecar. It is
   the only part that talks to Docker. It takes typed requests on a socket of its own, and has
@@ -62,8 +76,10 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
   Closing a connection, not reading the output for 30 seconds, or not taking all of it by the
   request's deadline (the longest its job can run, plus a minute) stops that job's container.
   The job's slot stays taken until its containers are removed.
-- **puller** pulls the sandbox image by digest into dind, then exits.
-- **server** starts once the puller is done.
+- **loader** runs the loader image: the sandbox image saved as files, which kubelet pulls like
+  any other image. It loads them into dind (`docker load`), checks that the image ID is
+  `SANDBOX_IMAGE`, and exits. The pod never pulls an image itself.
+- **server** starts once the loader is done.
   - No credential and no Docker socket: it sends its sandbox work to the gate
     (`SANDBOX_GATE_SOCKET`) and never talks to Docker. It runs as uid 10001 with a read-only
     root, no capabilities and the runtime's default seccomp profile.
@@ -75,8 +91,42 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
     address. That's accepted as a low risk, since only processes on the node could use it.
   - The AI assistant is off: `OPENROUTER_API_KEY` isn't set, and won't be until sign-in is in
     place.
-- The egress policy applies to the whole pod. That includes every container dind starts, since
-  they leave through the pod's address. It allows DNS and HTTPS to public addresses, and nothing
-  in private, cluster, node, link-local or loopback ranges, or our own public addresses. The
-  home address in that list is the one the IDE's name points at. `verify.sh` checks that it
-  still matches, so a change of home address shows up there.
+- The IDE pod's egress policy applies to the whole pod. That includes every container dind
+  starts, since they leave through the pod's address. It allows DNS and the egress proxy, and
+  nothing else.
+
+## The egress proxy
+
+A separate pod (`egress-proxy`), running the server binary with `--egress-proxy`, is the only way
+out for the two kinds of sandbox container that have network: the dependency fetch and the
+interface lookup. The gate starts each of them with `--add-host` entries that point the hosts
+its job needs at the proxy's Service:
+- the fetch: `index.crates.io` and `static.crates.io`;
+- the interface lookup: the network's RPC host. Testnet and mainnet are on the allow-list;
+  Futurenet isn't, so the gate refuses Futurenet lookups ("Futurenet isn't available on this
+  server").
+
+The proxy reads the TLS server name and forwards the connection only to a name on
+`EGRESS_ALLOW_HOSTS`. It resolves the name itself, refuses it if any of its addresses is private
+or special or is in `EGRESS_DENY`, and connects to the address it checked. It never reads the
+traffic, so TLS runs end to end. `EGRESS_DENY` holds our own public addresses and the node, pod
+and service ranges. The home address in it is the one the IDE's name points at. `verify.sh`
+checks that it still matches, so a change of home address shows up there.
+
+Only the IDE pod may connect to the proxy. The proxy's own egress policy allows DNS and HTTPS to
+public addresses (not ours), plus the dev node's proxy on the node's local port range.
+
+## Failing closed
+
+All of this holds only while the cluster enforces the IDE pod's egress policy, so the pod checks
+that it does. From the pod's network it connects to the egress proxy, which must work, and to
+the targets in `EGRESS_CHECK_BLOCKED` (the cluster's API Service and a public address), which
+the policy must block. Only a working proxy and every target refused or timed out counts as
+enforced. A target that connects, a name that doesn't resolve, or any other error counts as not
+enforced, and so does an `EGRESS_CHECK_BLOCKED` with no target. Two things act on it, every 10
+seconds:
+- the gate container's readiness probe: after three failed checks in a row (about 30 s) the pod
+  leaves its Service and the site serves nothing;
+- the gate itself (`src/egress_check.rs`): it runs no jobs until its first check passes. A
+  target that connects, or three checks in a row without an answer, make it refuse new requests
+  and those waiting for a slot, and stop running jobs.
