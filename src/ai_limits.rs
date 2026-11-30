@@ -30,6 +30,8 @@ const HOUR_SECS: u64 = 60 * 60;
 pub const SPEND_REFRESH_SECS: u64 = 5 * 60;
 /// How soon a failed read is tried again.
 pub const SPEND_RETRY_SECS: u64 = 30;
+/// How long after the start of a UTC month OpenRouter's monthly figure isn't believed.
+pub const MONTH_START_GRACE_SECS: u64 = 15 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AiLimitConfig {
@@ -297,10 +299,18 @@ impl AiLimits {
 
     /// Takes the key's `usage_monthly` as OpenRouter reported it. `month` is the UTC month the
     /// read started in: a figure from before a month change is for the old month and is dropped.
+    ///
+    /// In the first MONTH_START_GRACE_SECS of a month the figure is dropped too: OpenRouter's
+    /// clock may not have moved to the new month yet, and the old month's total, kept by the
+    /// max below, would hold all month. A server that already knew the spend carries on from
+    /// 0 plus its own costs; one that has just started waits for the grace to pass.
     pub fn record_reported_usage(&self, month: i64, usd: f64, now: u64) {
         let mut state = self.lock();
         state.roll(now);
         if month != state.month || !usd.is_finite() || usd < 0.0 {
+            return;
+        }
+        if secs_since_month_start(now) < MONTH_START_GRACE_SECS {
             return;
         }
         state.spent_usd = state.spent_usd.max(usd);
@@ -324,6 +334,11 @@ pub fn now_unix() -> u64 {
 pub fn month_key(unix_secs: u64) -> i64 {
     let (year, month, _) = civil_from_days((unix_secs / DAY_SECS) as i64);
     year * 12 + i64::from(month) - 1
+}
+
+fn secs_since_month_start(now: u64) -> u64 {
+    let (year, month, _) = civil_from_days((now / DAY_SECS) as i64);
+    now.saturating_sub(days_from_civil(year, month, 1) as u64 * DAY_SECS)
 }
 
 fn secs_to_next_month(now: u64) -> u64 {
@@ -452,6 +467,29 @@ mod tests {
         let next = NOV_30_NOON + 12 * HOUR_SECS;
         limits.record_reported_usage(month, 30.0, next);
         assert_eq!(limits.spend(next).0, 0.0);
+    }
+
+    #[test]
+    fn the_first_minutes_of_a_month_dont_take_the_reported_figure() {
+        let dec_1 = NOV_30_NOON + 12 * HOUR_SECS;
+        let december = month_key(dec_1);
+        assert_eq!(secs_since_month_start(dec_1 + 300), 300);
+
+        // A server that knew November's spend carries on from 0 in December.
+        let running = limits(AiLimitConfig::default());
+        running.record_cost(Some(30.0), NOV_30_NOON);
+        running.record_reported_usage(december, 30.0, dec_1 + 300);
+        assert_eq!(running.spend(dec_1 + 300), (0.0, true));
+        assert!(running.admit("a", dec_1 + 300).is_ok());
+        running.record_reported_usage(december, 2.0, dec_1 + MONTH_START_GRACE_SECS);
+        assert_eq!(running.spend(dec_1 + MONTH_START_GRACE_SECS), (2.0, true));
+
+        // One that has just started waits until the grace is over.
+        let fresh = AiLimits::new(AiLimitConfig::default());
+        fresh.record_reported_usage(december, 30.0, dec_1 + 300);
+        assert_eq!(fresh.admit("a", dec_1 + 300).err(), Some(Refusal::BudgetUnknown));
+        fresh.record_reported_usage(december, 1.0, dec_1 + MONTH_START_GRACE_SECS);
+        assert_eq!(fresh.spend(dec_1 + MONTH_START_GRACE_SECS), (1.0, true));
     }
 
     #[test]

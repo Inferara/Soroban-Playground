@@ -1,4 +1,4 @@
-use std::{env, fs, net::SocketAddr, sync::Arc, time::Duration};
+use std::{env, fs, future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use actix_web::{
     post,
@@ -31,6 +31,11 @@ const KEY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MODEL_TURNS: usize = 6;
 const MAX_TOOL_CALLS: usize = 12;
 const MAX_USER_MESSAGE_BYTES: usize = 12 * 1024;
+const KEEPALIVE: Duration = Duration::from_secs(5);
+/// How much of one tool result goes into the next model call, and how much of all of them in
+/// one request: every byte is input the next call pays for.
+const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
+const MAX_TOOL_RESULTS_BYTES: usize = 128 * 1024;
 const CONTEXT_PATH: &str = "ai-context.md";
 
 const NOT_SET_UP: &str = "The AI assistant isn't set up on this server.";
@@ -111,10 +116,12 @@ struct OpenRouterKeyData {
 }
 
 /// Why a model call failed: the budget on OpenRouter's side (a key limit or no credits left,
-/// HTTP 402), or anything else. The details go to the log, never to the user.
+/// HTTP 402), or anything else. The details go to the log, never to the user. `billed` is set
+/// when the call may have been charged: it was sent and how it ended is unknown (a timeout, or
+/// an answer that couldn't be read or parsed).
 enum CallError {
     OutOfCredit,
-    Failed(String),
+    Failed { error: String, billed: bool },
 }
 
 #[derive(Deserialize)]
@@ -254,8 +261,14 @@ async fn run_assistant_task(
         },
     ];
     let mut tool_calls_used = 0usize;
+    let mut tool_bytes_left = MAX_TOOL_RESULTS_BYTES;
 
     for _turn in 0..MAX_MODEL_TURNS {
+        // Nobody is reading any more (the page was closed): stop, which frees the client's
+        // running slot, rather than spend on an answer no one sees.
+        if tx.is_closed() {
+            return;
+        }
         // The budget is checked before every model call, so a long request stops as soon as
         // it is reached.
         if let Err(refusal) = limits.may_call(now_unix()) {
@@ -267,7 +280,13 @@ async fn run_assistant_task(
             "status",
             json!({ "message": "Thinking with OpenRouter" }),
         );
-        let response = match call_openrouter(&client, &api_key, &api_origin, &messages).await {
+        let call = call_openrouter(&client, &api_key, &api_origin, &messages);
+        let Some(result) = unless_gone(&tx, call).await else {
+            // The call was sent and is abandoned: it may still be charged.
+            limits.record_cost(None, now_unix());
+            return;
+        };
+        let response = match result {
             Ok(response) => response,
             Err(CallError::OutOfCredit) => {
                 tracing::warn!("AI assistant: OpenRouter refused a call for lack of credit (HTTP 402)");
@@ -275,8 +294,13 @@ async fn run_assistant_task(
                 send_event(&tx, "error", json!({ "message": refusal.message(), "code": refusal.code() }));
                 return;
             }
-            Err(CallError::Failed(error)) => {
-                tracing::warn!("AI assistant: {error}");
+            Err(CallError::Failed { error, billed }) => {
+                if billed {
+                    let charged = limits.record_cost(None, now_unix());
+                    tracing::warn!("AI assistant: {error}; counted the call as ${charged}");
+                } else {
+                    tracing::warn!("AI assistant: {error}");
+                }
                 send_event(&tx, "error", json!({ "message": SERVICE_FAILED, "code": "ai_service_failed" }));
                 return;
             }
@@ -315,6 +339,9 @@ async fn run_assistant_task(
         }
 
         for tool_call in tool_calls {
+            if tx.is_closed() {
+                return;
+            }
             tool_calls_used = tool_calls_used.saturating_add(1);
             if tool_calls_used > MAX_TOOL_CALLS {
                 send_event(
@@ -326,15 +353,18 @@ async fn run_assistant_task(
             }
             let tool_name = tool_call.function.name.clone();
             send_event(&tx, "tool_start", json!({ "name": tool_name }));
-            let tool_result = execute_tool_call(
+            let tool = execute_tool_call(
                 &mcp_state,
                 &user_key,
                 &queue_client,
                 &active_workspace_id,
                 &tool_call.function.name,
                 &tool_call.function.arguments,
-            )
-            .await;
+            );
+            // Dropping a tool that is building stops its sandbox, as when a build page closes.
+            let Some(tool_result) = unless_gone(&tx, tool).await else {
+                return;
+            };
             let content = match tool_result {
                 Ok(value) => {
                     send_event(&tx, "tool_result", json!({ "name": tool_name, "ok": true }));
@@ -351,6 +381,7 @@ async fn run_assistant_task(
                     json!({ "ok": false, "error": error }).to_string()
                 }
             };
+            let content = limit_tool_result(content, &mut tool_bytes_left);
             messages.push(ChatMessage {
                 role: "tool".to_string(),
                 content: Some(content),
@@ -391,20 +422,33 @@ async fn call_openrouter(
         .body(body.to_string())
         .send()
         .await
-        .map_err(|error| CallError::Failed(format!("OpenRouter request failed: {}", error)))?;
+        .map_err(|error| CallError::Failed {
+            // Only a connection that never opened is sure not to have reached OpenRouter.
+            billed: !error.is_connect(),
+            error: format!("OpenRouter request failed: {}", error),
+        })?;
     let status = response.status();
     let text = response
         .text()
         .await
-        .map_err(|error| CallError::Failed(format!("OpenRouter response read failed: {}", error)))?;
+        .map_err(|error| CallError::Failed {
+            billed: true,
+            error: format!("OpenRouter response read failed: {}", error),
+        })?;
     if status == reqwest::StatusCode::PAYMENT_REQUIRED {
         return Err(CallError::OutOfCredit);
     }
     if !status.is_success() {
-        return Err(CallError::Failed(format!("OpenRouter returned {}: {}", status, excerpt(&text))));
+        return Err(CallError::Failed {
+            billed: false,
+            error: format!("OpenRouter returned {}: {}", status, excerpt(&text)),
+        });
     }
     serde_json::from_str(&text)
-        .map_err(|error| CallError::Failed(format!("OpenRouter response parse failed: {}", error)))
+        .map_err(|error| CallError::Failed {
+            billed: true,
+            error: format!("OpenRouter response parse failed: {}", error),
+        })
 }
 
 fn api_base() -> String {
@@ -498,6 +542,34 @@ fn refusal_response(refusal: &Refusal) -> HttpResponse {
         body["retryAfterSeconds"] = json!(secs);
     }
     response.json(body)
+}
+
+/// Cuts a tool result to what the next model call may take: at most MAX_TOOL_RESULT_BYTES of
+/// it, and nothing past what is left of the request's MAX_TOOL_RESULTS_BYTES. The model is told
+/// when something was cut.
+fn limit_tool_result(content: String, bytes_left: &mut usize) -> String {
+    if *bytes_left == 0 {
+        return json!({
+            "ok": false,
+            "error": "This request has used up its room for tool results. Answer with what you have."
+        })
+        .to_string();
+    }
+    let room = MAX_TOOL_RESULT_BYTES.min(*bytes_left);
+    if content.len() <= room {
+        *bytes_left -= content.len();
+        return content;
+    }
+    let mut end = room;
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    *bytes_left -= end;
+    format!(
+        "{}\n[cut here: {} more bytes of this tool result were left out]",
+        &content[..end],
+        content.len() - end
+    )
 }
 
 /// The start of an error body, for the log.
@@ -756,6 +828,25 @@ fn with_project_id(mut properties: Value, required: Vec<&str>) -> Value {
     })
 }
 
+/// Runs `work` until it is done, or until the page that asked goes away (then `None`, and
+/// `work` is dropped). The server only learns that the connection closed when it next writes
+/// to it, so while `work` runs a blank line goes out every few seconds; the page skips blank
+/// lines.
+async fn unless_gone<T>(tx: &mpsc::UnboundedSender<Bytes>, work: impl Future<Output = T>) -> Option<T> {
+    tokio::pin!(work);
+    let mut keepalive = tokio::time::interval(KEEPALIVE);
+    keepalive.tick().await; // the first tick fires at once
+    loop {
+        tokio::select! {
+            _ = tx.closed() => return None,
+            _ = keepalive.tick() => {
+                let _ = tx.send(Bytes::from_static(b"\n"));
+            }
+            done = &mut work => return Some(done),
+        }
+    }
+}
+
 fn send_event(tx: &mpsc::UnboundedSender<Bytes>, event: &str, data: Value) {
     let line = json!({ "event": event, "data": data }).to_string() + "\n";
     let _ = tx.send(Bytes::from(line));
@@ -809,6 +900,27 @@ mod tests {
 
         let unknown = refusal_response(&Refusal::BudgetUnknown);
         assert_eq!(unknown.status(), actix_web::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn tool_results_are_cut_to_what_the_next_call_may_take() {
+        let mut left = MAX_TOOL_RESULTS_BYTES;
+        assert_eq!(limit_tool_result("small".into(), &mut left), "small");
+        assert_eq!(left, MAX_TOOL_RESULTS_BYTES - 5);
+
+        let big = "é".repeat(MAX_TOOL_RESULT_BYTES); // twice the room, in 2-byte chars
+        let cut = limit_tool_result(big, &mut left);
+        let (kept, note) = cut.split_once("\n[cut here: ").unwrap();
+        assert!(kept.len() <= MAX_TOOL_RESULT_BYTES && kept.chars().all(|c| c == 'é'));
+        assert_eq!(note, format!("{} more bytes of this tool result were left out]", MAX_TOOL_RESULT_BYTES));
+
+        // Past the request's total, results are replaced by a note.
+        let mut left = 10;
+        let cut = limit_tool_result("x".repeat(25), &mut left);
+        assert!(cut.starts_with("xxxxxxxxxx\n[cut here: 15 more bytes"));
+        assert_eq!(left, 0);
+        let none = limit_tool_result("more".into(), &mut left);
+        assert!(none.contains("used up its room for tool results"));
     }
 
     #[test]

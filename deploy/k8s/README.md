@@ -149,7 +149,15 @@ environment (a value that doesn't parse stops the server):
   the key's `usage_monthly` from `GET /api/v1/key` before a request, at most every 5 minutes,
   and keeps the larger figure, so a restart doesn't start the month over. Until that read has
   worked once, it takes no AI requests ("can't check its monthly budget"). The key's figure
-  counts everything spent with that key, so give the IDE a key of its own.
+  counts everything spent with that key, so give the IDE a key of its own. A new key starts
+  at 0, so rotating the key (and restarting the pod to pick it up) starts the month's count
+  over: the OpenRouter key limit below is what still holds then. In the first 15 minutes of a
+  month the reported figure isn't believed, in case it is still last month's; a pod that
+  starts then takes no AI requests until they're over.
+- A model call that was sent but whose outcome isn't known (a timeout, an answer that can't be
+  read) counts as `AI_UNPRICED_CALL_USD`. A request stops when the page that asked for it goes
+  away. A tool result goes into the next model call only up to 32 KB, and 128 KB for all of a
+  request's tool results; the model is told what was cut.
 - The budget is checked before every model call, so a request stops as soon as the budget is
   reached. Calls already running still finish, so the month can go over by at most
   `AI_MAX_RUNNING` calls (each is capped at 8192 output tokens). An OpenRouter key limit set to
