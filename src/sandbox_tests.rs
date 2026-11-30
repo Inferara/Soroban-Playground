@@ -189,9 +189,10 @@ async fn sandbox_builds_tests_and_audits_both_templates() {
         .expect("scout analyses the known-bad contract");
     let report = String::from_utf8_lossy(&scout.output);
     for detector in SCOUT_CHECK_EXPECTED.split_whitespace() {
-        let lint = detector.replace('-', "_");
+        // As rustc prints the lint that fired, not just the name somewhere in the output.
+        let finding = format!("#[warn({})]", detector.replace('-', "_"));
         assert!(
-            report.contains(detector) || report.contains(&lint),
+            report.contains(&finding),
             "Scout did not report {detector} on the known-bad contract:\n{report}"
         );
     }
