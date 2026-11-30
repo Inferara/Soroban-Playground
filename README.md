@@ -37,7 +37,7 @@ You can modify the Cargo.toml file directly in the workspace and import whatever
 - stellar-fee-abstraction
 - stellar-governance
 
-Full version info: [frontend/templates/Cargo.toml](frontend/templates/Cargo.toml) (default) and [frontend/templates/sdk30/Cargo.toml](frontend/templates/sdk30/Cargo.toml) (plain). The sandbox image pins stellar-cli 30.0.1 and Scout 0.3.16.
+Full version info: [frontend/templates/Cargo.toml](frontend/templates/Cargo.toml) (default) and [frontend/templates/sdk30/Cargo.toml](frontend/templates/sdk30/Cargo.toml) (plain). The sandbox image pins stellar-cli 30.0.1 and Scout 0.3.17.
 
 If you want something else submit a pull request (preferably with a link to a 3rd party audit).
 

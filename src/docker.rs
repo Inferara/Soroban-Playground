@@ -51,7 +51,7 @@ const SANDBOX_TOOLCHAIN: &str = "nightly-2026-11-25";
 
 /// Scout runs on the dated nightly its detectors are built for (ARG SCOUT_NIGHTLY in
 /// Dockerfile.sandbox); it picks its detectors by the active toolchain.
-const SCOUT_TOOLCHAIN: &str = "nightly-2025-08-07";
+const SCOUT_TOOLCHAIN: &str = "nightly-2025-09-18";
 
 /// The Scout job. Scout hides two failures behind a clean-looking report, so the script turns
 /// them into errors:
