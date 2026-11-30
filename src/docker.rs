@@ -69,7 +69,12 @@ const SCOUT_SCRIPT: &str = concat!(
     "{ status=0; ",
     "CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly || status=$?; ",
     "echo \"$status\" > \"${TMPDIR:-/tmp}/scout-status\"; } 2>&1 | tee \"${TMPDIR:-/tmp}/scout-output\"; ",
-    "if grep -q -e 'Compilation errors' -e 'Nothing was analyzed' \"${TMPDIR:-/tmp}/scout-output\"; then ",
+    // Only Scout's own words count: its summary row for a crate ("| name | Compilation errors |")
+    // and its whole "Nothing was analyzed" line, colours removed. The same phrase quoted from
+    // the contract's source by the compiler doesn't.
+    "plain=$(sed 's/\\x1b\\[[0-9;]*m//g' \"${TMPDIR:-/tmp}/scout-output\"); ",
+    "if printf '%s\\n' \"$plain\" | grep -qE '^\\|[^|]*\\| *Compilation errors *\\|' ",
+    "|| printf '%s\\n' \"$plain\" | grep -qxF 'Nothing was analyzed. Check your build system for errors.'; then ",
     "echo \"", "Scout couldn't analyse this contract: it doesn't compile with the Rust toolchain Scout uses, ",
     "so the report above is incomplete. Build and Test aren't affected.", "\"; ",
     "exit 1; fi; ",
@@ -2112,9 +2117,18 @@ echo base-1 > "$1/baseline.txt""#;
         assert!(said.contains("its analyzer isn't installed correctly"), "{said}");
         assert!(!said.contains(clean), "Scout doesn't run without its driver: {said}");
 
-        let (ok, said) = run_scout_script(true, "| project | Compilation errors | 0 | 0 | 0 | 0 |", 0);
+        // Scout colours its table; the row still counts.
+        let coloured = "| \x1b[mproject\x1b[39;49m | \x1b[31mCompilation errors\x1b[39;49m | N/A | N/A |";
+        let (ok, said) = run_scout_script(true, coloured, 0);
         assert!(!ok);
         assert!(said.contains("doesn't compile with the Rust toolchain Scout uses"), "{said}");
+
+        // The same words quoted from the contract by the compiler are not Scout's verdict.
+        let quoted = "12 |     // Compilation errors | Nothing was analyzed. Check your build system for errors.\n\
+                      warning: Nothing was analyzed. Check your build system for errors.\n\
+                      | project | Analyzed | 0 | 0 | 0 | 0 |";
+        let (ok, said) = run_scout_script(true, quoted, 0);
+        assert!(ok, "{said}");
 
         let (ok, said) = run_scout_script(true, "Nothing was analyzed. Check your build system for errors.", 1);
         assert!(!ok);
@@ -2208,6 +2222,17 @@ echo base-1 > "$1/baseline.txt""#;
         .err()
         .expect("timeout is an error");
         assert!(!error.contains("compiling-something"), "streamed logs are not repeated: {error}");
+    }
+
+    /// verify.sh runs Scout on the known-bad contract through the IDE's own endpoint, so the
+    /// contract must pass the same checks any submitted project does.
+    #[test]
+    fn the_known_bad_contract_for_the_scout_check_is_accepted_like_any_project() {
+        let lib = include_str!("../frontend/templates/scout-check/lib.rs");
+        let mut files = HashMap::new();
+        files.insert("Cargo.toml".to_string(), include_str!("../frontend/templates/Cargo.toml").to_string());
+        files.insert("src/lib.rs".to_string(), lib.to_string());
+        Project::prepare(lib, Some(files)).expect("the IDE accepts the known-bad contract");
     }
 
     #[test]

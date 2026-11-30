@@ -20,9 +20,13 @@ test -n "$dylint_version"
 
 pkg=$(mktemp -d)
 mkdir -p "$pkg/src"
+# The package dylint generates, under a fixed name (dylint names it after the toolchain), so the
+# lockfile next to this script fits any toolchain. The lockfile pins the driver's dependencies;
+# when Scout moves to another dylint version, `--locked` stops the build until it is regenerated
+# (cargo generate-lockfile on this Cargo.toml).
 cat > "$pkg/Cargo.toml" <<EOF
 [package]
-name = "dylint_driver-$toolchain"
+name = "dylint_driver_build"
 version = "0.1.0"
 edition = "2018"
 
@@ -69,15 +73,17 @@ git -C "$mirror" symbolic-ref HEAD refs/heads/master
 git_config="$pkg/gitconfig"
 git config --file "$git_config" "url.$mirror.insteadOf" https://github.com/rust-lang/rust-clippy
 
+cp "$(dirname "$0")/dylint-driver.Cargo.lock" "$pkg/Cargo.lock"
+
 sysroot=$(rustc +"$channel" --print sysroot)
 (
     cd "$pkg"
     GIT_CONFIG_GLOBAL="$git_config" RUSTUP_TOOLCHAIN="$channel" CARGO_TARGET_DIR="$pkg/target" \
-        CARGO_BUILD_JOBS=2 RUSTFLAGS="-C link-args=-Wl,-rpath,$sysroot/lib" cargo build
+        CARGO_BUILD_JOBS=2 RUSTFLAGS="-C link-args=-Wl,-rpath,$sysroot/lib" cargo build --locked
 )
 
 mkdir -p "$drivers/$toolchain"
-cp "$pkg/target/debug/dylint_driver-$toolchain" "$drivers/$toolchain/dylint-driver"
+cp "$pkg/target/debug/dylint_driver_build" "$drivers/$toolchain/dylint-driver"
 version=$("$drivers/$toolchain/dylint-driver" -V)
 echo "$version"
 case "$version" in

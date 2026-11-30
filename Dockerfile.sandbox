@@ -68,9 +68,9 @@ RUN set -eux; \
 # builds it (dylint/src/driver_builder.rs), for the dylint version scout-driver links, and the
 # build stops unless it answers to -V with that version.
 ENV DYLINT_DRIVER_PATH=/opt/dylint-drivers
-COPY scripts/build-dylint-driver.sh /tmp/build-dylint-driver.sh
-RUN sh /tmp/build-dylint-driver.sh "nightly-${SCOUT_NIGHTLY}" /scout-audit/apps/cargo-scout-audit/Cargo.lock /opt/dylint-drivers "${CLIPPY_COMMIT}" \
-    && rm -f /tmp/build-dylint-driver.sh
+COPY scripts/build-dylint-driver.sh scripts/dylint-driver.Cargo.lock /tmp/dylint-driver/
+RUN sh /tmp/dylint-driver/build-dylint-driver.sh "nightly-${SCOUT_NIGHTLY}" /scout-audit/apps/cargo-scout-audit/Cargo.lock /opt/dylint-drivers "${CLIPPY_COMMIT}" \
+    && rm -rf /tmp/dylint-driver /usr/local/cargo/registry /usr/local/cargo/git
 
 # The unprivileged user jobs run as.
 RUN groupadd --gid 10001 sandbox \

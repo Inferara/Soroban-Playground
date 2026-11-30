@@ -16,6 +16,7 @@ on:
       - src/gate.rs
       - scripts/scan-image-secrets.sh
       - scripts/build-dylint-driver.sh
+      - scripts/dylint-driver.Cargo.lock
       - scripts/scout-check.sh
       - .github/workflows/sandbox-image.yml
   push:
@@ -28,6 +29,7 @@ on:
       - src/gate.rs
       - scripts/scan-image-secrets.sh
       - scripts/build-dylint-driver.sh
+      - scripts/dylint-driver.Cargo.lock
       - scripts/scout-check.sh
       - .github/workflows/sandbox-image.yml
   workflow_dispatch:

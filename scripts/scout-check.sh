@@ -9,6 +9,9 @@ set -eu
 
 expected=$1
 report=$2
+# An empty or missing list would check nothing.
+[ -n "$(tr -d '\r[:space:]' < "$expected")" ] || { echo "no expected findings in $expected" >&2; exit 1; }
+[ -f "$report" ] || { echo "no Scout report at $report" >&2; exit 1; }
 missing=
 for detector in $(tr -d '\r' < "$expected"); do
     lint=$(printf '%s' "$detector" | tr - _)
