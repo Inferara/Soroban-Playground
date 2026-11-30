@@ -50,11 +50,22 @@ pub fn main() -> Result<()> {
 }
 EOF
 
+# dylint_driver's build script clones rust-clippy and looks up its `master` branch, which
+# rust-clippy no longer has (its default branch is `main`), so the build fails. It clones with
+# the git CLI, so a local mirror whose HEAD is a `master` branch (pointing where `main` does) is
+# put in its place through url.insteadOf, in a git config used for this build only.
+mirror="$pkg/rust-clippy.git"
+git clone --quiet --bare https://github.com/rust-lang/rust-clippy "$mirror"
+git -C "$mirror" branch master main
+git -C "$mirror" symbolic-ref HEAD refs/heads/master
+git_config="$pkg/gitconfig"
+git config --file "$git_config" "url.$mirror.insteadOf" https://github.com/rust-lang/rust-clippy
+
 sysroot=$(rustc +"$channel" --print sysroot)
 (
     cd "$pkg"
-    RUSTUP_TOOLCHAIN="$channel" CARGO_TARGET_DIR="$pkg/target" CARGO_BUILD_JOBS=2 \
-        RUSTFLAGS="-C link-args=-Wl,-rpath,$sysroot/lib" cargo build
+    GIT_CONFIG_GLOBAL="$git_config" RUSTUP_TOOLCHAIN="$channel" CARGO_TARGET_DIR="$pkg/target" \
+        CARGO_BUILD_JOBS=2 RUSTFLAGS="-C link-args=-Wl,-rpath,$sysroot/lib" cargo build
 )
 
 mkdir -p "$drivers/$toolchain"
