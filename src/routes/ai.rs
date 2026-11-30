@@ -32,6 +32,10 @@ const MAX_MODEL_TURNS: usize = 6;
 const MAX_TOOL_CALLS: usize = 12;
 const MAX_USER_MESSAGE_BYTES: usize = 12 * 1024;
 const KEEPALIVE: Duration = Duration::from_secs(5);
+/// What of the project the system prompt (sent with every model call) may hold.
+const MAX_PROMPT_NAME_CHARS: usize = 100;
+const MAX_PROMPT_PATH_CHARS: usize = 200;
+const MAX_PROMPT_FILES: usize = 100;
 /// How much of one tool result goes into the next model call, and how much of all of them in
 /// one request: every byte is input the next call pays for.
 const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
@@ -676,7 +680,9 @@ fn build_system_prompt<'a>(
 ) -> String {
     let custom_context = fs::read_to_string(CONTEXT_PATH)
         .unwrap_or_else(|_| "No custom server context file was found.".to_string());
-    let files = file_paths.cloned().collect::<Vec<_>>().join("\n- ");
+    let project_name = prompt_text(project_name, MAX_PROMPT_NAME_CHARS);
+    let project_id = prompt_text(project_id, MAX_PROMPT_NAME_CHARS);
+    let files = prompt_file_list(file_paths);
     format!(
         r#"You are the SoroPG in-browser AI assistant. You help users edit Stellar Soroban smart contracts in the active browser workspace.
 
@@ -710,6 +716,36 @@ Custom server context:
 {custom_context}
 "#
     )
+}
+
+/// `text` as one line of at most `max_chars` characters (control characters become spaces), with
+/// a mark when it was cut. The project name, id and file paths come from the browser, and the
+/// prompt goes into every model call of a request.
+fn prompt_text(text: &str, max_chars: usize) -> String {
+    let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if clean.chars().count() <= max_chars {
+        return clean;
+    }
+    let cut: String = clean.chars().take(max_chars).collect();
+    format!("{cut}… (cut)")
+}
+
+/// The project's file paths for the prompt: at most MAX_PROMPT_FILES of them, each cut to
+/// MAX_PROMPT_PATH_CHARS, with a line saying how many were left out.
+fn prompt_file_list<'a>(paths: impl Iterator<Item = &'a String>) -> String {
+    let paths: Vec<&String> = paths.collect();
+    let mut lines: Vec<String> = paths
+        .iter()
+        .take(MAX_PROMPT_FILES)
+        .map(|path| prompt_text(path, MAX_PROMPT_PATH_CHARS))
+        .collect();
+    if paths.len() > MAX_PROMPT_FILES {
+        lines.push(format!(
+            "({} more files not listed; use soropg_list_files)",
+            paths.len() - MAX_PROMPT_FILES
+        ));
+    }
+    lines.join("\n- ")
 }
 
 fn tool_definitions() -> Value {
@@ -921,6 +957,27 @@ mod tests {
         assert_eq!(left, 0);
         let none = limit_tool_result("more".into(), &mut left);
         assert!(none.contains("used up its room for tool results"));
+    }
+
+    #[test]
+    fn the_prompt_holds_only_so_much_of_the_project() {
+        assert_eq!(prompt_text("vault", 100), "vault");
+        assert_eq!(prompt_text("a\nb\tc", 100), "a b c");
+        let long_name = "n".repeat(5000);
+        let name = prompt_text(&long_name, MAX_PROMPT_NAME_CHARS);
+        assert_eq!(name, format!("{}… (cut)", "n".repeat(MAX_PROMPT_NAME_CHARS)));
+
+        let paths: Vec<String> = (0..250).map(|i| format!("src/{}{i}.rs", "p".repeat(300))).collect();
+        let list = prompt_file_list(paths.iter());
+        let lines: Vec<&str> = list.split("\n- ").collect();
+        assert_eq!(lines.len(), MAX_PROMPT_FILES + 1);
+        assert!(lines[..MAX_PROMPT_FILES].iter().all(|l| l.chars().count() <= MAX_PROMPT_PATH_CHARS + 8));
+        assert_eq!(lines[MAX_PROMPT_FILES], "(150 more files not listed; use soropg_list_files)");
+
+        // The whole prompt stays small whatever the browser sends.
+        let prompt = build_system_prompt(&long_name, &long_name, paths.iter());
+        assert!(prompt.len() < 40 * 1024, "prompt is {} bytes", prompt.len());
+        assert!(!prompt.contains(&"n".repeat(MAX_PROMPT_NAME_CHARS + 1)));
     }
 
     #[test]
