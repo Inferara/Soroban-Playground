@@ -39,10 +39,14 @@ ARG STELLAR_CLI_VERSION=30.0.1
 RUN cargo +${RUST_STABLE} install --locked --root /usr/local stellar-cli --version ${STELLAR_CLI_VERSION} \
     && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 
-ARG SCOUT_VERSION=0.3.16
-ARG SCOUT_NIGHTLY=2025-08-07
-# The head of Scout's release/0.3.16 branch (that release has no tag).
-ARG SCOUT_COMMIT=e4bc39272cb4bee93102e080ed5ba1b971f5610b
+ARG SCOUT_VERSION=0.3.17
+ARG SCOUT_NIGHTLY=2025-09-18
+# The head of Scout's release/0.3.17 branch (that release has no tag).
+ARG SCOUT_COMMIT=089f4a511e35188aff4b85d1ea018beab85d9f98
+# The rust-clippy commit where clippy moved to the Scout nightly: the commit dylint_driver's
+# build script looks for, for that toolchain (the first-parent commit that set
+# rust-toolchain.toml to it; see scripts/build-dylint-driver.sh). Change it with SCOUT_NIGHTLY.
+ARG CLIPPY_COMMIT=20ce69b9a63bcd2756cd906fe0964d1e901e042a
 RUN CARGO_BUILD_JOBS=2 cargo install --locked --debug --root /usr/local cargo-scout-audit --version ${SCOUT_VERSION} \
     && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 RUN git init -q /scout-audit \
@@ -57,6 +61,16 @@ RUN set -eux; \
     mkdir -p /opt/scout-prebuilt; \
     cp -f /tmp/scout-build/debug/scout-driver /tmp/scout-build/debug/detector-helper /opt/scout-prebuilt/; \
     rm -rf /usr/local/cargo/registry /usr/local/cargo/git /tmp/scout-build
+
+# The dylint driver that Scout's analysis runs through. dylint builds it on first use, which
+# needs the network (it clones rust-clippy), so a job without network can't, and Scout then
+# reports "0 findings" for every contract instead of an error. It is built here the way dylint
+# builds it (dylint/src/driver_builder.rs), for the dylint version scout-driver links, and the
+# build stops unless it answers to -V with that version.
+ENV DYLINT_DRIVER_PATH=/opt/dylint-drivers
+COPY scripts/build-dylint-driver.sh scripts/dylint-driver.Cargo.lock /tmp/dylint-driver/
+RUN sh /tmp/dylint-driver/build-dylint-driver.sh "nightly-${SCOUT_NIGHTLY}" /scout-audit/apps/cargo-scout-audit/Cargo.lock /opt/dylint-drivers "${CLIPPY_COMMIT}" \
+    && rm -rf /tmp/dylint-driver /usr/local/cargo/registry /usr/local/cargo/git
 
 # The unprivileged user jobs run as.
 RUN groupadd --gid 10001 sandbox \
@@ -76,6 +90,8 @@ COPY frontend/templates/lib.rs /templates/default/src/lib.rs
 COPY frontend/templates/test.rs /templates/default/src/test.rs
 COPY frontend/templates/lib.rs /templates/sdk30/src/lib.rs
 COPY frontend/templates/test.rs /templates/sdk30/src/test.rs
+COPY frontend/templates/scout-check /templates/scout-check
+COPY scripts/scout-check.sh /templates/scout-check/scout-check.sh
 # The same CARGO_HOME as the job prologue (JOB_PROLOGUE in src/docker.rs); Scout looks for
 # rustup in $CARGO_HOME/bin. /opt/registry-baseline.txt lists the crates the image comes with,
 # which the fetch step never prunes.
@@ -99,7 +115,11 @@ RUN set -eux; \
     export RUSTUP_TOOLCHAIN=nightly-${SCOUT_NIGHTLY}; \
     cargo scout-audit --toolchain; \
     CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly; \
-    cd /; rm -rf /workspace/project /tmp/cargo-home; \
+    cp /templates/scout-check/lib.rs src/lib.rs; rm -f src/test.rs; \
+    CARGO_BUILD_JOBS=2 cargo scout-audit --debug --scout-source /scout-audit --local-detectors /scout-audit/nightly > /tmp/scout-check.txt 2>&1 || true; \
+    cat /tmp/scout-check.txt; \
+    sh /templates/scout-check/scout-check.sh /templates/scout-check/expected.txt /tmp/scout-check.txt; \
+    cd /; rm -rf /workspace/project /tmp/cargo-home /tmp/scout-check.txt; \
     find /cargo-registry/registry/src -mindepth 2 -maxdepth 2 -type d -printf '%f\n' | sort -u > /opt/registry-baseline.txt; \
     test -s /opt/registry-baseline.txt
 # Everything a job may write to starts out owned by the job user; everything else stays root's.

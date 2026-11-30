@@ -1,0 +1,3 @@
+unsafe-unwrap
+divide-before-multiply
+unprotected-update-current-contract-wasm

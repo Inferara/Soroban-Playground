@@ -149,7 +149,7 @@ async function runScoutAudit() {
     runningPrefix: 'Running Scout audit...',
     errorMarker: 'Scout Audit Errors:',
     successStatus: 'Scout audit completed',
-    errorStatus: 'Scout audit reported issues'
+    errorStatus: "Scout couldn't finish the audit"
   });
 }
 
