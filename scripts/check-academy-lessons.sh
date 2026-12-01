@@ -40,13 +40,21 @@ for lesson in "$@"; do
         [ -f "$file" ] || { echo "$lesson: missing $file" >&2; exit 1; }
     done
     cp "$lesson_dir/src/test.rs" "$work/src/test.rs"
+    # Every run must account for all the lesson's tests, so a run where none ran can't pass.
+    count=$(grep -c '^#\[test\]' "$lesson_dir/src/test.rs")
+    [ "$count" -gt 0 ] || { echo "$lesson: src/test.rs has no tests" >&2; exit 1; }
 
     echo "== $lesson: as shipped"
     cp "$lesson_dir/src/lib.rs" "$work/src/lib.rs"
     (cd "$work" && cargo test 2>&1 | tee "$work/shipped.log") >/dev/null || true
-    if ! grep -q '^test result: FAILED' "$work/shipped.log"; then
+    # "<passed> <failed>" from cargo's summary line; empty when the run didn't fail.
+    shipped=$(sed -n 's/^test result: FAILED\. \([0-9][0-9]*\) passed; \([0-9][0-9]*\) failed;.*/\1 \2/p' "$work/shipped.log")
+    if ! [[ "$shipped" =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
         echo "$lesson: the shipped code should fail some tests, but it didn't fail (or didn't build):" >&2
         tail -30 "$work/shipped.log" >&2
+        status=1
+    elif [ "$((BASH_REMATCH[1] + BASH_REMATCH[2]))" -ne "$count" ]; then
+        echo "$lesson: the shipped code ran ${BASH_REMATCH[1]} passed + ${BASH_REMATCH[2]} failed tests, not $count" >&2
         status=1
     elif ! diff <(failed_tests "$work/shipped.log") <(sort "$expected"); then
         echo "$lesson: the shipped code fails other tests than $expected lists (diff above)" >&2
@@ -58,8 +66,8 @@ for lesson in "$@"; do
     echo "== $lesson: with the fix"
     cp "$solution" "$work/src/lib.rs"
     if (cd "$work" && cargo test 2>&1 | tee "$work/fixed.log") >/dev/null \
-        && grep -q '^test result: ok' "$work/fixed.log"; then
-        echo "all tests pass"
+        && grep -q "^test result: ok\. $count passed; 0 failed;" "$work/fixed.log"; then
+        echo "all $count tests pass"
     else
         echo "$lesson: with the fix, tests should all pass:" >&2
         tail -30 "$work/fixed.log" >&2

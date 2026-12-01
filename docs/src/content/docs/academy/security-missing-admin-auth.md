@@ -8,7 +8,7 @@ Most contracts have functions only one address should call: change a fee, pause 
 This lesson is built on real audit findings published on the [Stellar Security Portal](https://stellarsecurityportal.com):
 
 - [Missing admin authorization in set_invocation_costs_config() allows anyone to set invocation costs](https://stellarsecurityportal.com/vulnerability/735) (High, Reflector, Code4rena). The function's own comment says "Requires admin authorization", but the body only stores the new configuration. Anyone could raise the fee that every price consumer pays.
-- [Unauthorized fee draining from flash loan receivers](https://stellarsecurityportal.com/vulnerability/807) (High, Alula, Halborn). A variant of the same mistake: `flash_loan` requires the caller's signature, but never the receiver's, whose tokens pay the fee. Anyone could start flash loans against a receiver and drain it fee by fee. The question is always whose signature the action needs, not just whether some signature was given.
+- [Unauthorized fee draining from flash loan receivers](https://stellarsecurityportal.com/vulnerability/807) (High, Alula, Halborn). A variant of the same mistake: `flash_loan` requires the caller's signature, but never the receiver's, whose tokens pay the fee. Once a receiver contract had approved the market to pull its tokens (an allowance, which flash loan receivers give so the loan and fee can be repaid), anyone could start flash loans against it and drain it fee by fee. The question is always whose signature the action needs, not just whether some signature was given.
 
 ## Start the lesson
 
