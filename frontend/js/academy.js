@@ -158,7 +158,7 @@ function renderAcademyWelcome() {
 
     card.innerHTML = `
       <span class="academy-course-icon">
-        <img src="/img/academy-icons/${lesson.number}.png" alt="" loading="lazy">
+        <img src="/img/academy-icons/${lesson.icon || lesson.number}.png" alt="" loading="lazy">
         <span>${lesson.number}</span>
       </span>
       <span class="academy-course-card-copy">
@@ -192,6 +192,25 @@ function renderAcademyList(listId, items = []) {
   items.forEach((item) => {
     list.appendChild(createAcademyElement('li', '', item));
   });
+}
+
+// Audit findings on the Stellar Security Portal that a lesson is built on: each links to its
+// public page there.
+function renderAcademyFindings(findings) {
+  const section = document.getElementById('academy-findings');
+  const list = document.getElementById('academy-findings-list');
+  if (!section || !list) return;
+  list.replaceChildren(...findings.map((finding) => {
+    const item = document.createElement('li');
+    const link = document.createElement('a');
+    link.href = `${PORTAL_URL}/vulnerability/${encodeURIComponent(finding.id)}`;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = finding.title;
+    item.append(link, ` (${finding.severity}, ${finding.protocol}, audited by ${finding.auditor})`);
+    return item;
+  }));
+  section.hidden = findings.length === 0;
 }
 
 function renderAcademyTooling(lesson) {
@@ -297,6 +316,7 @@ function renderAcademyCourse() {
 
   renderAcademyList('academy-objectives-list', lesson.objectives || ['This course is planned and will be added soon.']);
   renderAcademyList('academy-practice-list', lesson.practice || ['Course material will be available when this chapter launches.']);
+  renderAcademyFindings(lesson.portalFindings || []);
   setAcademyStepState('academy-video-progress', videoStarted, 'Started', 'Not started');
   setAcademyStepState('academy-import-progress', codeImported, getAcademyPrimaryProgressLabel(lesson), getAcademyPrimaryPendingLabel(lesson));
   setAcademyStepState(
@@ -448,19 +468,40 @@ function openAcademyPrimaryTool() {
   importAcademyLessonCode();
 }
 
+// A lesson whose code ships with the IDE (frontend/academy/<projectDir>): its source files on
+// top of the default template, so it builds with the same Cargo.toml as a new workspace.
+const ACADEMY_PROJECT_FILES = Object.freeze(['src/lib.rs', 'src/test.rs']);
+
+async function loadAcademyProject(lesson) {
+  const projectFiles = await loadDefaultFiles();
+  for (const path of ACADEMY_PROJECT_FILES) {
+    const response = await fetch(`/academy/${encodeURIComponent(lesson.projectDir)}/${path}?v=0.8.2`);
+    if (!response.ok) {
+      throw new Error(`Couldn't load the lesson's ${path} (${response.status}).`);
+    }
+    projectFiles[path] = await response.text();
+  }
+  await createWorkspace(lesson.title, projectFiles, { type: 'academy', lesson: lesson.id });
+  setWorkspaceStatus(`Loaded the ${lesson.title} lesson.`);
+}
+
 async function importAcademyLessonCode() {
   const lesson = getAcademyLesson();
   if (lesson.comingSoon) {
     setAcademyStatus('This course is coming soon.');
     return;
   }
-  if (!lesson.githubUrl) return;
+  if (!lesson.githubUrl && !lesson.projectDir) return;
 
   const button = document.getElementById('academy-import-code');
   if (button) button.disabled = true;
-  setAcademyStatus(`Importing ${lesson.title} from GitHub...`);
+  setAcademyStatus(lesson.projectDir ? `Loading ${lesson.title}...` : `Importing ${lesson.title} from GitHub...`);
   try {
-    await loadWorkspaceFromGithub(lesson.githubUrl, { createNew: true });
+    if (lesson.projectDir) {
+      await loadAcademyProject(lesson);
+    } else {
+      await loadWorkspaceFromGithub(lesson.githubUrl, { createNew: true });
+    }
     setAcademyLessonProgress(lesson.id, { codeImportedAt: Date.now() });
     setWorkspaceStatus('Academy lesson code imported.');
     activatePanel('create-panel', { resetSplit: true });

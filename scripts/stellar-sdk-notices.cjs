@@ -34,6 +34,34 @@ if (bundled.size === 0) {
   process.exit(1);
 }
 
+// A package that names its licence but ships no text for it: the copyright line comes from
+// its author field, and for MIT the standard licence text follows.
+const MIT_TEXT = `Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.`;
+
+function licenceWithoutFile(pkg, licenceField) {
+  const author = typeof pkg.author === 'string' ? pkg.author : pkg.author?.name;
+  const copyright = author ? `Copyright (c) ${author}` : "Copyright (c) the package's authors";
+  const lines = [`The package ships no licence file; its package.json names the ${licenceField} licence.`, '', copyright];
+  if (licenceField === 'MIT') lines.push('', MIT_TEXT);
+  return lines.join('\n');
+}
+
 const sections = [];
 const problems = [];
 for (const [name, bundledVersion] of [...bundled].sort(([a], [b]) => a.localeCompare(b))) {
@@ -52,7 +80,7 @@ for (const [name, bundledVersion] of [...bundled].sort(([a], [b]) => a.localeCom
   const heading = `${name} ${bundledVersion || pkg.version}${licenceField ? ` (${licenceField})` : ''}`;
   const text = licenceFile
     ? fs.readFileSync(path.join(dir, licenceFile), 'utf8').trim()
-    : `Licensed under ${licenceField}; the package ships no licence text.`;
+    : licenceWithoutFile(pkg, licenceField);
   sections.push(`${heading}\n${'-'.repeat(heading.length)}\n\n${text}\n`);
 }
 if (problems.length) {

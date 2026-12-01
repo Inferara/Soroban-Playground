@@ -1,0 +1,2 @@
+a_stranger_cannot_change_the_fee
+changing_the_fee_asks_for_the_admins_signature

@@ -13,6 +13,12 @@ Academy progress is stored in your browser. Completing a course on one browser o
 - [AI-Assisted Contract Development](./ai-assisted-contract-development/) shows how to use the built-in assistant as a focused coding partner while keeping every change reviewable.
 - [SoroPG + Agentic AI via MCP](./agentic-ai-mcp/) explains how to connect Codex, Claude Code, or another MCP client to the live browser workspace.
 
+Three security lessons are each built on real audit findings published on the [Stellar Security Portal](https://stellarsecurityportal.com). Each lesson ships a small contract with the flaw, plus tests that describe the fixed behaviour. You fix the contract until the tests pass:
+
+- [The Admin Check That Was Never There](./security-missing-admin-auth/): an admin-only setter without `require_auth`, and why `mock_all_auths()` hides it.
+- [Initialize Once](./security-reinitialization/): an initializer anyone can call again, the guard that stops it, and why `__constructor` is better for new contracts.
+- [Arithmetic That Fails Quietly](./security-silent-math-failures/): `checked_*` followed by `unwrap_or(0)`, and how to return errors instead.
+
 ## How to use Academy
 
 1. Open the **Academy** tab in SoroPG.
@@ -24,4 +30,4 @@ Academy progress is stored in your browser. Completing a course on one browser o
 
 ## Coming soon
 
-Future Academy chapters will cover Soroban storage, authorization, tokens, events, testing, security, and production readiness. Coming-soon chapters appear in the Academy list so you can see the intended path, but their action buttons remain disabled until the course material is ready.
+Future Academy chapters will cover Soroban storage, authorization, tokens, events, testing, and production readiness. Coming-soon chapters appear in the Academy list so you can see the intended path, but their action buttons remain disabled until the course material is ready.

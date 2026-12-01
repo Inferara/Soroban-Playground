@@ -48,6 +48,9 @@ export default defineConfig({
 						{ label: 'Hello World', slug: 'academy/hello-world-build-test-deploy' },
 						{ label: 'AI-Assisted Development', slug: 'academy/ai-assisted-contract-development' },
 						{ label: 'Agentic AI via MCP', slug: 'academy/agentic-ai-mcp' },
+						{ label: 'Security: Missing Admin Check', slug: 'academy/security-missing-admin-auth' },
+						{ label: 'Security: Initialize Once', slug: 'academy/security-reinitialization' },
+						{ label: 'Security: Quiet Arithmetic Failures', slug: 'academy/security-silent-math-failures' },
 					],
 				},
 				{
