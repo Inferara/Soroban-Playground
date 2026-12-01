@@ -1264,8 +1264,10 @@ pub async fn run_command(
 }
 
 /// Runs a command's job and counts it in `pending`: invalid when the sandbox won't take the
-/// project, else ok or failed. If the caller goes away while it runs, `pending` is dropped
-/// unfinished and counts as abandoned.
+/// project, else ok or failed. An MCP client that disconnects doesn't stop the handler (actix
+/// keeps running it), so its command still runs to the end and counts as ok or failed;
+/// `pending` only counts as abandoned if its future is dropped unfinished, as when the AI
+/// assistant's page closes while one of its tools runs.
 async fn run_mcp_job(
     job: Job,
     code: &str,
