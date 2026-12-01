@@ -3,34 +3,34 @@
 What `verify.sh` and `load-check.sh` reported on the deployed IDE. Re-run them after any change
 to the manifests or the images, and replace the output below.
 
-Last run on the dev cluster on 2026-11-30, with this branch's manifests applied by
-`apply.sh --apply`. Addresses on the node's LAN are left out below.
+Last run on the dev cluster on 2026-11-30 (verify.sh) with main at 7f3d086 applied by
+`apply.sh --apply`; the other sections are from earlier runs, as dated. Addresses on the node's LAN are left out below.
 
 ## Deployed images
 
-- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0`,
-  built from 97d8e1d53ee0478517400a2b3b88aa284c88d331.
+- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:acd1ee420bb9f0a97cdcbac284fc1813c031246ca389b7f32ac44c5a4d69df96`,
+  built from 817feeba703a7f3e55f9c27dcb395a799776c16d.
 - Egress proxy: the same server image, run with `--egress-proxy`.
 - dind: `docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac`.
-- Loader: `ghcr.io/inferara/soropg-sandbox@sha256:3191f90a0ea5d1625148a9b6d48de2ebd59c144c781d452f2cf2820b4b591497`
-  (5.07 GB, 37 layers). Later loader builds of the same sandbox image load the same config, so
-  the pin stays and the node needs no new 5 GB pull.
-- Sandbox image in dind: `sha256:e8ee3acdf45e8c3c391204e359e915123e76bcb411d3d3d4af0cc87cca996531`, the config of
-  `ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb`.
+- Loader: `ghcr.io/inferara/soropg-sandbox@sha256:d6acb8359ae3beb6dcd72c18dde8d0fdb22c08039adb4bd4007f6997a49dc8e9`
+  (5.2 GB, `load-sha-817feeb`).
+- Sandbox image in dind: `sha256:033e94528be19085848ff7621674e22b8c6fda5b87bbcf613384b9f0c6d89d4d`, the config of
+  `ghcr.io/inferara/soropg-sandbox@sha256:ec1e4059cd67dff55e637c066fc804c1df3fb9d849cd235630fd9525f4527d80`
+  (Scout 0.3.17 with its dylint driver built in).
 
 ## verify.sh
 
 ```
-pod soropg-78cff966b6-mvpv7
-egress proxy pod egress-proxy-7688765fc6-v54q9
+pod soropg-7cf65c69cb-znmzx
+egress proxy pod egress-proxy-5d555fbb-jxkzt
 ok    pinned: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0
-ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:3191f90a0ea5d1625148a9b6d48de2ebd59c144c781d452f2cf2820b4b591497
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:4db38804471cbb68a712d670fdcaabbff4d7cdfc593bc0aa69141b4fcac4aee0
-ok    dind has the sandbox image sha256:e8ee3acdf45e8c3c391204e359e915123e76bcb411d3d3d4af0cc87cca996531
-ok    ghcr.io/inferara/soropg-sandbox@sha256:e3cbc12559361d31f51f833f3a73ff57b17b70d7ab550c430fbf326aa47b1cdb has config sha256:e8ee3acdf45e8c3c391204e359e915123e76bcb411d3d3d4af0cc87cca996531
-ok    server and gate run commit 97d8e1d53ee0478517400a2b3b88aa284c88d331, on main and no older than 97d8e1d53ee0
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:acd1ee420bb9f0a97cdcbac284fc1813c031246ca389b7f32ac44c5a4d69df96
+ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:d6acb8359ae3beb6dcd72c18dde8d0fdb22c08039adb4bd4007f6997a49dc8e9
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:acd1ee420bb9f0a97cdcbac284fc1813c031246ca389b7f32ac44c5a4d69df96
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:acd1ee420bb9f0a97cdcbac284fc1813c031246ca389b7f32ac44c5a4d69df96
+ok    dind has the sandbox image sha256:033e94528be19085848ff7621674e22b8c6fda5b87bbcf613384b9f0c6d89d4d
+ok    ghcr.io/inferara/soropg-sandbox@sha256:ec1e4059cd67dff55e637c066fc804c1df3fb9d849cd235630fd9525f4527d80 has config sha256:033e94528be19085848ff7621674e22b8c6fda5b87bbcf613384b9f0c6d89d4d
+ok    server and gate run commit 817feeba703a7f3e55f9c27dcb395a799776c16d, on main and no older than 817feeba703a
 ok    dind has no TCP listener
 ok    user namespace remap: container root is host uid 165536
 ok    the pod refers to no secret
@@ -79,6 +79,7 @@ ok    through the proxy: example.com is refused
 ok    through the proxy: index.crates.io.example.com is refused
 ok    through the proxy: no-server-name is refused
 ok    https://stellar-ide.world-access.ru serves the page with a valid certificate
+ok    Scout reports unsafe-unwrap divide-before-multiply unprotected-update-current-contract-wasm on the known-bad contract
 ```
 
 ## load-check.sh client-address
@@ -102,9 +103,12 @@ most 1.9 CPU of its 3.7 limit, and the node's temperature stayed flat (40-41 °C
 
 ## The loader on the node
 
-- Pull: kubelet pulled the loader in 7m31s.
+- Pull: for the 817feeb loader (2026-11-30), a short-lived pod with that image pulled it before
+  the pin changed: 14m43s for 5.2 GB, so the IDE pod found it on the node. The earlier loader
+  took kubelet 7m31s.
 - Load: the loader init container (`docker load` and the image ID check) took 4m48s on an idle
-  node, and 7m19s to 9m23s on a loaded one.
+  node, and 7m19s to 9m23s on a loaded one; for the 817feeb loader, about 7 minutes (the pod was
+  Ready about 8 minutes after the apply).
 - Disk: the node's filesystem went from 501.2 GiB used / 507.5 GiB free to 524.7 GiB used /
   484.0 GiB free (53%), so the new loader takes about 23.5 GiB (compressed and unpacked).
 - A first pull of a new loader needs a stable DNS path on the node. A pull that fails part way
@@ -116,8 +120,8 @@ most 1.9 CPU of its 3.7 limit, and the node's temperature stayed flat (40-41 °C
   `prune-loader-images.sh` removes it. Its listing after this deploy:
 
   ```
-  keeping ghcr.io/inferara/soropg-sandbox@sha256:3191f90a0ea5d1625148a9b6d48de2ebd59c144c781d452f2cf2820b4b591497
-  no other loader images on the node
+  keeping ghcr.io/inferara/soropg-sandbox@sha256:d6acb8359ae3beb6dcd72c18dde8d0fdb22c08039adb4bd4007f6997a49dc8e9
+  no other loader images on andreysrv1
   ```
 
 ## Network policies

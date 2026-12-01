@@ -132,10 +132,21 @@ seconds:
 
 ## AI assistant limits
 
-The assistant (`src/routes/ai.rs`, limits in `src/ai_limits.rs`) is off until `OPENROUTER_API_KEY`
-is set, and then answers "The AI assistant isn't set up on this server." The key comes only from
-a Kubernetes Secret, never from the manifests or the image. The limits, all from the
-environment (a value that doesn't parse stops the server):
+The assistant (`src/routes/ai.rs`, limits in `src/ai_limits.rs`) uses one model service, chosen
+by `AI_PROVIDER`:
+- `openrouter` (the default): the OpenAI-style API at openrouter.ai, key `OPENROUTER_API_KEY`,
+  priced per call, so it keeps to a monthly spend budget (below).
+- `kimi`: Kimi's coding API (`KIMI_API_BASE`, default `https://api.kimi.com/coding`), which speaks
+  the Anthropic Messages API (`src/routes/ai_anthropic.rs` converts), key `KIMI_API_KEY`, model
+  `KIMI_MODEL` (default `k3.1-pro`). It is a flat fee and reports no cost per call, so
+  `AI_MONTHLY_REQUESTS` caps the requests per UTC month in place of the spend budget. Without
+  it the assistant isn't set up; with `openrouter` it is a startup error. Kimi's own limit
+  (HTTP 429) shows as "The AI assistant is busy right now. Try again in 5 minutes."
+
+Until the provider's key is set, the assistant answers "The AI assistant isn't set up on this
+server." Keys come only from a Kubernetes Secret, never from the manifests or the image, and
+never appear in logs or answers. The limits, all from the environment (a value that doesn't
+parse stops the server):
 
 | Variable | Default | What |
 |----------|---------|------|
@@ -144,6 +155,10 @@ environment (a value that doesn't parse stops the server):
 | `AI_GLOBAL_HOURLY_REQUESTS` | 300 | requests per rolling hour, for the whole server |
 | `AI_MAX_RUNNING` | 4 | requests running at once (one per client) |
 | `AI_UNPRICED_CALL_USD` | 0.05 | what a model call counts as when OpenRouter's answer has no cost |
+| `AI_MONTHLY_REQUESTS` | none | `kimi` only: requests per UTC month, for the whole server. A request admitted under it may finish; it counts in memory, so a pod restart starts the month over |
+
+The spend items below are OpenRouter's; the daily allowance, the hourly and running caps and
+everything from "A request stops when the page…" on hold for both.
 
 - The spend is the sum of OpenRouter's `usage.cost` over every model call. The server also reads
   the key's `usage_monthly` from `GET /api/v1/key` before a request, at most every 5 minutes,
@@ -166,6 +181,7 @@ environment (a value that doesn't parse stops the server):
   one allowance. The per-client counts live in memory and start over when the pod restarts.
 - What the user sees: "You've used today's 50 AI requests. They reset at 00:00 UTC." and "The
   AI assistant is paused for this month (budget reached). Building and testing still work."
-- With `AI_EGRESS_PROXY` set to the egress proxy's Service name, the server reaches
-  openrouter.ai through that proxy, so `openrouter.ai` must be on `EGRESS_ALLOW_HOSTS`.
-  `OPENROUTER_API_BASE` replaces OpenRouter's API address (for a stand-in in tests).
+- With `AI_EGRESS_PROXY` set to the egress proxy's Service name, the server reaches the
+  provider's host (openrouter.ai, or api.kimi.com) through that proxy, so that host must be on
+  `EGRESS_ALLOW_HOSTS`, and only the one in use. `OPENROUTER_API_BASE` and `KIMI_API_BASE`
+  replace the providers' API addresses (for stand-ins in tests).

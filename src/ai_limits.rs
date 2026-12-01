@@ -45,6 +45,9 @@ pub struct AiLimitConfig {
     pub monthly_budget_usd: f64,
     /// What a model call costs when OpenRouter's answer doesn't say, in USD.
     pub unpriced_call_usd: f64,
+    /// For a flat-fee provider that reports no cost (Kimi): requests the whole server takes per
+    /// UTC month, in place of the spend budget. `None`: the spend budget applies.
+    pub monthly_requests: Option<u32>,
 }
 
 impl Default for AiLimitConfig {
@@ -55,13 +58,15 @@ impl Default for AiLimitConfig {
             max_running: 4,
             monthly_budget_usd: 50.0,
             unpriced_call_usd: 0.05,
+            monthly_requests: None,
         }
     }
 }
 
 impl AiLimitConfig {
     /// Reads `AI_USER_DAILY_REQUESTS`, `AI_GLOBAL_HOURLY_REQUESTS`, `AI_MAX_RUNNING`,
-    /// `AI_MONTHLY_BUDGET_USD` and `AI_UNPRICED_CALL_USD`; unset ones keep their defaults.
+    /// `AI_MONTHLY_BUDGET_USD`, `AI_UNPRICED_CALL_USD` and `AI_MONTHLY_REQUESTS`; unset ones keep
+    /// their defaults (`AI_MONTHLY_REQUESTS`: none, see `monthly_requests`).
     /// A value that doesn't parse is an error, so a typo can't quietly lift a limit.
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|name| env::var(name).ok())
@@ -94,6 +99,13 @@ impl AiLimitConfig {
             max_running: count("AI_MAX_RUNNING", defaults.max_running as u64)? as usize,
             monthly_budget_usd: usd("AI_MONTHLY_BUDGET_USD", defaults.monthly_budget_usd)?,
             unpriced_call_usd: usd("AI_UNPRICED_CALL_USD", defaults.unpriced_call_usd)?,
+            monthly_requests: match get("AI_MONTHLY_REQUESTS") {
+                None => None,
+                Some(_) => Some(
+                    u32::try_from(count("AI_MONTHLY_REQUESTS", 0)?)
+                        .map_err(|_| "AI_MONTHLY_REQUESTS is too large".to_string())?,
+                ),
+            },
         })
     }
 }
@@ -104,6 +116,7 @@ pub enum Refusal {
     DailyLimit { limit: u32, retry_after: u64 },
     BudgetReached { retry_after: u64 },
     BudgetUnknown,
+    MonthlyRequests { retry_after: u64 },
     Busy { retry_after: u64 },
     AlreadyRunning,
 }
@@ -121,6 +134,11 @@ impl Refusal {
             Refusal::BudgetUnknown => "The AI assistant can't check its monthly budget right now. \
                  Try again in a few minutes."
                 .to_string(),
+            Refusal::MonthlyRequests { .. } => {
+                "The AI assistant has used this month's requests. It's back on the 1st (UTC). \
+                 Building and testing still work."
+                    .to_string()
+            }
             Refusal::Busy { retry_after } => {
                 let minutes = retry_after.div_ceil(60).max(1);
                 let unit = if minutes == 1 { "minute" } else { "minutes" };
@@ -137,6 +155,7 @@ impl Refusal {
             Refusal::DailyLimit { .. } => "ai_daily_limit",
             Refusal::BudgetReached { .. } => "ai_budget_reached",
             Refusal::BudgetUnknown => "ai_budget_unknown",
+            Refusal::MonthlyRequests { .. } => "ai_monthly_requests",
             Refusal::Busy { .. } => "ai_busy",
             Refusal::AlreadyRunning => "ai_already_running",
         }
@@ -146,6 +165,7 @@ impl Refusal {
         match self {
             Refusal::DailyLimit { retry_after, .. }
             | Refusal::BudgetReached { retry_after }
+            | Refusal::MonthlyRequests { retry_after }
             | Refusal::Busy { retry_after } => Some(*retry_after),
             Refusal::BudgetUnknown => Some(SPEND_RETRY_SECS),
             Refusal::AlreadyRunning => None,
@@ -164,6 +184,8 @@ struct LimitState {
     month: i64,
     spent_usd: f64,
     spend_known: bool,
+    /// Requests admitted this month (counted only with a monthly request cap).
+    month_requests: u32,
     /// When the spend should next be read from OpenRouter (Unix seconds); 0 = now.
     next_refresh: u64,
     running: HashSet<String>,
@@ -183,6 +205,7 @@ impl LimitState {
         if month != self.month {
             self.month = month;
             self.spent_usd = 0.0;
+            self.month_requests = 0;
         }
         while self.recent.front().is_some_and(|t| now.saturating_sub(*t) >= HOUR_SECS) {
             self.recent.pop_front();
@@ -222,7 +245,14 @@ impl AiLimits {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn budget_refusal(&self, state: &LimitState, now: u64) -> Option<Refusal> {
+    /// Why the budget stops a new request (`admitting`) or the next model call of a running one.
+    /// A monthly request cap counts requests, so it only turns new ones away: a request admitted
+    /// under the cap may finish.
+    fn budget_refusal(&self, state: &LimitState, now: u64, admitting: bool) -> Option<Refusal> {
+        if let Some(cap) = self.config.monthly_requests {
+            return (admitting && state.month_requests >= cap)
+                .then(|| Refusal::MonthlyRequests { retry_after: secs_to_next_month(now) });
+        }
         if !state.spend_known {
             return Some(Refusal::BudgetUnknown);
         }
@@ -237,7 +267,7 @@ impl AiLimits {
     pub fn admit(self: &Arc<Self>, client: &str, now: u64) -> Result<AiPermit, Refusal> {
         let mut state = self.lock();
         state.roll(now);
-        if let Some(refusal) = self.budget_refusal(&state, now) {
+        if let Some(refusal) = self.budget_refusal(&state, now, true) {
             return Err(refusal);
         }
         if state.running.contains(client) {
@@ -259,6 +289,7 @@ impl AiLimits {
         }
         state.user_counts.insert(client.to_string(), used + 1);
         state.recent.push_back(now);
+        state.month_requests = state.month_requests.saturating_add(1);
         state.running.insert(client.to_string());
         Ok(AiPermit { limits: Arc::clone(self), client: client.to_string() })
     }
@@ -267,7 +298,7 @@ impl AiLimits {
     pub fn may_call(&self, now: u64) -> Result<(), Refusal> {
         let mut state = self.lock();
         state.roll(now);
-        match self.budget_refusal(&state, now) {
+        match self.budget_refusal(&state, now, false) {
             Some(refusal) => Err(refusal),
             None => Ok(()),
         }
@@ -276,6 +307,9 @@ impl AiLimits {
     /// Adds what one model call cost. `cost` is OpenRouter's `usage.cost`; when it is missing
     /// or not a sensible number, the call counts as `unpriced_call_usd`. Returns what was added.
     pub fn record_cost(&self, cost: Option<f64>, now: u64) -> f64 {
+        if self.config.monthly_requests.is_some() {
+            return 0.0;
+        }
         let usd = match cost {
             Some(cost) if cost.is_finite() && cost >= 0.0 => cost,
             _ => self.config.unpriced_call_usd,
@@ -289,6 +323,9 @@ impl AiLimits {
     /// Whether the monthly spend should be read from OpenRouter now. Marks the read as started,
     /// so callers at the same moment don't all go.
     pub fn refresh_due(&self, now: u64) -> bool {
+        if self.config.monthly_requests.is_some() {
+            return false;
+        }
         let mut state = self.lock();
         if now < state.next_refresh {
             return false;
@@ -517,6 +554,24 @@ mod tests {
     }
 
     #[test]
+    fn a_monthly_request_cap_replaces_the_spend_budget() {
+        // No spend read is needed, and none is made: a flat-fee provider reports no cost.
+        let limits = AiLimits::new(AiLimitConfig { monthly_requests: Some(2), ..Default::default() });
+        assert!(!limits.refresh_due(NOV_30_NOON));
+        drop(limits.admit("a", NOV_30_NOON).unwrap());
+        assert_eq!(limits.record_cost(Some(100.0), NOV_30_NOON), 0.0, "costs don't count");
+        assert!(limits.may_call(NOV_30_NOON).is_ok());
+        drop(limits.admit("b", NOV_30_NOON).unwrap());
+        let refusal = limits.admit("c", NOV_30_NOON).err().unwrap();
+        assert_eq!(refusal, Refusal::MonthlyRequests { retry_after: 12 * HOUR_SECS });
+        assert_eq!(refusal.code(), "ai_monthly_requests");
+        assert!(refusal.message().contains("this month's requests"), "{}", refusal.message());
+        assert!(limits.may_call(NOV_30_NOON).is_ok(), "a request admitted under the cap may finish");
+        // A new UTC month starts over.
+        assert!(limits.admit("c", NOV_30_NOON + 12 * HOUR_SECS).is_ok());
+    }
+
+    #[test]
     fn the_server_takes_only_so_many_requests_an_hour() {
         let limits = limits(AiLimitConfig { global_hourly: 2, ..Default::default() });
         drop(limits.admit("a", NOV_30_NOON).unwrap());
@@ -534,17 +589,21 @@ mod tests {
         let set = AiLimitConfig::from_lookup(|name| match name {
             "AI_USER_DAILY_REQUESTS" => Some("20".into()),
             "AI_MONTHLY_BUDGET_USD" => Some("12.5".into()),
+            "AI_MONTHLY_REQUESTS" => Some("3000".into()),
             _ => None,
         })
         .unwrap();
         assert_eq!(set.user_daily, 20);
         assert_eq!(set.monthly_budget_usd, 12.5);
+        assert_eq!(set.monthly_requests, Some(3000));
         for (name, value) in [
             ("AI_USER_DAILY_REQUESTS", "5O"),
             ("AI_USER_DAILY_REQUESTS", "0"),
             ("AI_MONTHLY_BUDGET_USD", "-1"),
             ("AI_MONTHLY_BUDGET_USD", "inf"),
             ("AI_MAX_RUNNING", ""),
+            ("AI_MONTHLY_REQUESTS", "0"),
+            ("AI_MONTHLY_REQUESTS", "lots"),
         ] {
             let result = AiLimitConfig::from_lookup(|n| (n == name).then(|| value.to_string()));
             assert!(result.is_err(), "{name}={value:?} should be refused");

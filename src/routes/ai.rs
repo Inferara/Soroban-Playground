@@ -21,9 +21,14 @@ use crate::routes::mcp::{
 };
 
 const OPENROUTER_MODEL: &str = "deepseek/deepseek-v4-flash";
-const OPENROUTER_HOST: &str = "openrouter.ai";
 /// OpenRouter's API. `OPENROUTER_API_BASE` replaces it (a stand-in for tests, or a gateway).
 const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
+/// Kimi's coding API, which speaks the Anthropic Messages API. `KIMI_API_BASE` replaces it.
+const KIMI_API_BASE: &str = "https://api.kimi.com/coding";
+const KIMI_MODEL: &str = "k3.1-pro";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// When to try again after the provider said it is at its own limit (HTTP 429).
+const PROVIDER_BUSY_RETRY_SECS: u64 = 5 * 60;
 /// The most one model call may write, which also bounds what one call can cost.
 const MAX_COMPLETION_TOKENS: u32 = 8192;
 const MODEL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -45,20 +50,79 @@ const CONTEXT_PATH: &str = "ai-context.md";
 const NOT_SET_UP: &str = "The AI assistant isn't set up on this server.";
 const SERVICE_FAILED: &str = "The AI service didn't answer. Try again in a minute.";
 
+/// Which model service the assistant uses (`AI_PROVIDER`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Provider {
+    /// OpenRouter: priced per call, so the assistant keeps to a monthly spend budget.
+    OpenRouter,
+    /// Kimi's coding API: flat fee and no cost per call, so a monthly request cap
+    /// (`AI_MONTHLY_REQUESTS`) takes the budget's place.
+    Kimi,
+}
+
+impl Provider {
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("openrouter") => Ok(Provider::OpenRouter),
+            Some("kimi") => Ok(Provider::Kimi),
+            Some(other) => Err(format!("AI_PROVIDER must be openrouter or kimi, not {other:?}")),
+        }
+    }
+
+    /// The environment variable that holds this provider's key (from a Kubernetes Secret).
+    fn key_variable(self) -> &'static str {
+        match self {
+            Provider::OpenRouter => "OPENROUTER_API_KEY",
+            Provider::Kimi => "KIMI_API_KEY",
+        }
+    }
+
+    fn api_base(self) -> String {
+        let (variable, default) = match self {
+            Provider::OpenRouter => ("OPENROUTER_API_BASE", OPENROUTER_API_BASE),
+            Provider::Kimi => ("KIMI_API_BASE", KIMI_API_BASE),
+        };
+        env::var(variable)
+            .ok()
+            .map(|base| base.trim().trim_end_matches('/').to_string())
+            .filter(|base| !base.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    }
+}
+
 pub struct AiState {
+    provider: Provider,
     limits: Arc<AiLimits>,
     /// One read of the monthly spend from OpenRouter at a time.
     spend_read: tokio::sync::Mutex<()>,
 }
 
 impl AiState {
-    /// The limits from the environment (see `ai_limits.rs`). Fails on a value that doesn't parse.
+    /// The provider and the limits from the environment (see `ai_limits.rs`). Fails on a value
+    /// that doesn't parse, and on a request cap set for OpenRouter, which would replace its
+    /// spend budget. Kimi without a request cap starts, but its assistant isn't set up.
     pub fn from_env() -> Result<Self, String> {
-        Ok(Self::new(AiLimitConfig::from_env()?))
+        Self::configure(env::var("AI_PROVIDER").ok().as_deref(), AiLimitConfig::from_env()?)
     }
 
-    pub fn new(config: AiLimitConfig) -> Self {
-        Self { limits: AiLimits::new(config), spend_read: tokio::sync::Mutex::new(()) }
+    fn configure(provider: Option<&str>, config: AiLimitConfig) -> Result<Self, String> {
+        let provider = Provider::parse(provider)?;
+        if provider == Provider::OpenRouter && config.monthly_requests.is_some() {
+            return Err("AI_MONTHLY_REQUESTS is for AI_PROVIDER=kimi; OpenRouter keeps to AI_MONTHLY_BUDGET_USD".into());
+        }
+        Ok(Self::new(provider, config))
+    }
+
+    pub fn new(provider: Provider, config: AiLimitConfig) -> Self {
+        Self { provider, limits: AiLimits::new(config), spend_read: tokio::sync::Mutex::new(()) }
+    }
+
+    /// Why the assistant can't run with this configuration, if it can't.
+    fn not_set_up(&self) -> Option<&'static str> {
+        if self.provider == Provider::Kimi && self.limits.config().monthly_requests.is_none() {
+            return Some("AI_PROVIDER=kimi needs AI_MONTHLY_REQUESTS: Kimi reports no cost to budget by");
+        }
+        None
     }
 }
 
@@ -120,12 +184,21 @@ struct OpenRouterKeyData {
 }
 
 /// Why a model call failed: the budget on OpenRouter's side (a key limit or no credits left,
-/// HTTP 402), or anything else. The details go to the log, never to the user. `billed` is set
+/// HTTP 402), the provider's own rate or plan limit (HTTP 429), or anything else. The details go to the log, never to the user. `billed` is set
 /// when the call may have been charged: it was sent and how it ended is unknown (a timeout, or
 /// an answer that couldn't be read or parsed).
 enum CallError {
     OutOfCredit,
+    Busy,
     Failed { error: String, billed: bool },
+}
+
+/// One model answer, whichever provider gave it.
+struct ModelReply {
+    content: String,
+    tool_calls: Vec<ToolCall>,
+    /// What the call cost, in USD, when the provider says (OpenRouter does, Kimi doesn't).
+    cost: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -165,7 +238,12 @@ pub async fn assistant(
             .json(json!({ "error": "active_workspace_id is required" }));
     }
 
-    let api_key = match env::var("OPENROUTER_API_KEY") {
+    let provider = ai_state.provider;
+    if let Some(reason) = ai_state.not_set_up() {
+        tracing::warn!("AI assistant: {reason}");
+        return HttpResponse::ServiceUnavailable().json(json!({ "error": NOT_SET_UP, "code": "ai_not_set_up" }));
+    }
+    let api_key = match env::var(provider.key_variable()) {
         Ok(key) if !key.trim().is_empty() => key,
         _ => {
             return HttpResponse::ServiceUnavailable()
@@ -178,7 +256,7 @@ pub async fn assistant(
         return HttpResponse::NotFound().json(json!({ "error": error }));
     }
 
-    let client = match openrouter_client().await {
+    let client = match provider_client(provider).await {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!("AI assistant: {error}");
@@ -186,7 +264,9 @@ pub async fn assistant(
                 .json(json!({ "error": SERVICE_FAILED, "code": "ai_service_failed" }));
         }
     };
-    refresh_monthly_spend(&ai_state, &client, &api_key).await;
+    if provider == Provider::OpenRouter {
+        refresh_monthly_spend(&ai_state, &client, &api_key).await;
+    }
 
     // Until sign-in exists, a client is its connection address: bearer tokens are chosen by
     // the client, so they can't carry a limit.
@@ -205,6 +285,7 @@ pub async fn assistant(
             mcp_state,
             limits,
             permit,
+            provider,
             client,
             user_key,
             queue_client,
@@ -229,6 +310,7 @@ async fn run_assistant_task(
     limits: Arc<AiLimits>,
     // Held until the request ends: while it exists, this client counts as running.
     _permit: AiPermit,
+    provider: Provider,
     client: reqwest::Client,
     user_key: String,
     queue_client: String,
@@ -279,22 +361,24 @@ async fn run_assistant_task(
             send_event(&tx, "error", json!({ "message": refusal.message(), "code": refusal.code() }));
             return;
         }
-        send_event(
-            &tx,
-            "status",
-            json!({ "message": "Thinking with OpenRouter" }),
-        );
-        let call = call_openrouter(&client, &api_key, &api_origin, &messages);
+        send_event(&tx, "status", json!({ "message": "Thinking" }));
+        let call = call_model(provider, &client, &api_key, &api_origin, &messages);
         let Some(result) = unless_gone(&tx, call).await else {
             // The call was sent and is abandoned: it may still be charged.
             limits.record_cost(None, now_unix());
             return;
         };
-        let response = match result {
-            Ok(response) => response,
+        let reply = match result {
+            Ok(reply) => reply,
             Err(CallError::OutOfCredit) => {
-                tracing::warn!("AI assistant: OpenRouter refused a call for lack of credit (HTTP 402)");
+                tracing::warn!("AI assistant: the provider refused a call for lack of credit (HTTP 402)");
                 let refusal = Refusal::BudgetReached { retry_after: 0 };
+                send_event(&tx, "error", json!({ "message": refusal.message(), "code": refusal.code() }));
+                return;
+            }
+            Err(CallError::Busy) => {
+                tracing::warn!("AI assistant: the provider is at its own limit (HTTP 429)");
+                let refusal = Refusal::Busy { retry_after: PROVIDER_BUSY_RETRY_SECS };
                 send_event(&tx, "error", json!({ "message": refusal.message(), "code": refusal.code() }));
                 return;
             }
@@ -309,18 +393,14 @@ async fn run_assistant_task(
                 return;
             }
         };
-        let cost = response.usage.as_ref().and_then(|usage| usage.cost);
-        let charged = limits.record_cost(cost, now_unix());
-        if cost.is_none() {
-            tracing::warn!("AI assistant: a model call came back without a cost; counted it as ${charged}");
+        if provider == Provider::OpenRouter {
+            let charged = limits.record_cost(reply.cost, now_unix());
+            if reply.cost.is_none() {
+                tracing::warn!("AI assistant: a model call came back without a cost; counted it as ${charged}");
+            }
         }
-        let Some(choice) = response.choices.into_iter().next() else {
-            tracing::warn!("AI assistant: OpenRouter returned no choices");
-            send_event(&tx, "error", json!({ "message": SERVICE_FAILED, "code": "ai_service_failed" }));
-            return;
-        };
-        let content = choice.message.content.unwrap_or_default();
-        let tool_calls = choice.message.tool_calls.unwrap_or_default();
+        let content = reply.content;
+        let tool_calls = reply.tool_calls;
         messages.push(ChatMessage {
             role: "assistant".to_string(),
             content: if content.is_empty() {
@@ -402,12 +482,51 @@ async fn run_assistant_task(
     );
 }
 
+async fn call_model(
+    provider: Provider,
+    client: &reqwest::Client,
+    api_key: &str,
+    api_origin: &str,
+    messages: &[ChatMessage],
+) -> Result<ModelReply, CallError> {
+    match provider {
+        Provider::OpenRouter => call_openrouter(client, api_key, api_origin, messages).await,
+        Provider::Kimi => call_kimi(client, api_key, messages).await,
+    }
+}
+
+/// Sends one model call and reads its answer. `name` is the provider, for the log. A 402 is the
+/// provider's budget, a 429 its own limit; any other failure is a `Failed`, `billed` when the
+/// call may have been charged (it was sent and how it ended is unknown).
+async fn send_call(name: &str, request: reqwest::RequestBuilder) -> Result<String, CallError> {
+    let response = request.timeout(MODEL_CALL_TIMEOUT).send().await.map_err(|error| CallError::Failed {
+        // Only a connection that never opened is sure not to have reached the provider.
+        billed: !error.is_connect(),
+        error: format!("{name} request failed: {error}"),
+    })?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| CallError::Failed {
+        billed: true,
+        error: format!("{name} response read failed: {error}"),
+    })?;
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        return Err(CallError::OutOfCredit);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(CallError::Busy);
+    }
+    if !status.is_success() {
+        return Err(CallError::Failed { billed: false, error: format!("{name} returned {status}: {}", excerpt(&text)) });
+    }
+    Ok(text)
+}
+
 async fn call_openrouter(
     client: &reqwest::Client,
     api_key: &str,
     api_origin: &str,
     messages: &[ChatMessage],
-) -> Result<OpenRouterResponse, CallError> {
+) -> Result<ModelReply, CallError> {
     let body = json!({
         "model": OPENROUTER_MODEL,
         "messages": messages,
@@ -416,71 +535,84 @@ async fn call_openrouter(
         "temperature": 0.2,
         "max_tokens": MAX_COMPLETION_TOKENS
     });
-    let response = client
-        .post(format!("{}/chat/completions", api_base()))
-        .timeout(MODEL_CALL_TIMEOUT)
+    let request = client
+        .post(format!("{}/chat/completions", Provider::OpenRouter.api_base()))
         .header("Authorization", format!("Bearer {}", api_key))
         .header("Content-Type", "application/json")
         .header("HTTP-Referer", api_origin)
         .header("X-Title", "SoroPG AI Assistant")
-        .body(body.to_string())
-        .send()
-        .await
-        .map_err(|error| CallError::Failed {
-            // Only a connection that never opened is sure not to have reached OpenRouter.
-            billed: !error.is_connect(),
-            error: format!("OpenRouter request failed: {}", error),
-        })?;
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| CallError::Failed {
-            billed: true,
-            error: format!("OpenRouter response read failed: {}", error),
-        })?;
-    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
-        return Err(CallError::OutOfCredit);
-    }
-    if !status.is_success() {
-        return Err(CallError::Failed {
-            billed: false,
-            error: format!("OpenRouter returned {}: {}", status, excerpt(&text)),
-        });
-    }
-    serde_json::from_str(&text)
-        .map_err(|error| CallError::Failed {
-            billed: true,
-            error: format!("OpenRouter response parse failed: {}", error),
-        })
+        .body(body.to_string());
+    let text = send_call("OpenRouter", request).await?;
+    let response: OpenRouterResponse = serde_json::from_str(&text).map_err(|error| CallError::Failed {
+        billed: true,
+        error: format!("OpenRouter response parse failed: {}", error),
+    })?;
+    let cost = response.usage.as_ref().and_then(|usage| usage.cost);
+    let Some(choice) = response.choices.into_iter().next() else {
+        return Err(CallError::Failed { billed: true, error: "OpenRouter returned no choices".into() });
+    };
+    Ok(ModelReply {
+        content: choice.message.content.unwrap_or_default(),
+        tool_calls: choice.message.tool_calls.unwrap_or_default(),
+        cost,
+    })
 }
 
-fn api_base() -> String {
-    env::var("OPENROUTER_API_BASE")
+/// Kimi's coding API, through the Anthropic Messages format (`ai_anthropic.rs`).
+async fn call_kimi(client: &reqwest::Client, api_key: &str, messages: &[ChatMessage]) -> Result<ModelReply, CallError> {
+    let chat = serde_json::to_value(messages)
         .ok()
-        .map(|base| base.trim().trim_end_matches('/').to_string())
-        .filter(|base| !base.is_empty())
-        .unwrap_or_else(|| OPENROUTER_API_BASE.to_string())
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    let model = env::var("KIMI_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| KIMI_MODEL.to_string());
+    let body = crate::routes::ai_anthropic::request_body(&model, MAX_COMPLETION_TOKENS, 0.2, &chat, &tool_definitions());
+    let request = client
+        .post(format!("{}/v1/messages", Provider::Kimi.api_base()))
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .header("Content-Type", "application/json")
+        .body(body.to_string());
+    let text = send_call("Kimi", request).await?;
+    let reply = crate::routes::ai_anthropic::parse_reply(&text)
+        .map_err(|error| CallError::Failed { billed: true, error: format!("Kimi response parse failed: {error}") })?;
+    Ok(ModelReply {
+        content: reply.text,
+        tool_calls: reply
+            .tool_uses
+            .into_iter()
+            .map(|tool| ToolCall {
+                id: tool.id,
+                tool_type: "function".to_string(),
+                function: ToolCallFunction { name: tool.name, arguments: tool.arguments },
+            })
+            .collect(),
+        cost: None,
+    })
 }
 
-/// The HTTP client for OpenRouter. With `AI_EGRESS_PROXY` set (the egress proxy's Service
-/// name), connections to openrouter.ai go to that proxy, which passes them through by their
-/// TLS server name; the certificate is still checked against openrouter.ai.
-async fn openrouter_client() -> Result<reqwest::Client, String> {
+/// The HTTP client for the provider. With `AI_EGRESS_PROXY` set (the egress proxy's Service
+/// name), connections to the provider's host go to that proxy, which passes them through by
+/// their TLS server name; the certificate is still checked against the provider's host.
+async fn provider_client(provider: Provider) -> Result<reqwest::Client, String> {
     let builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
     let builder = match env::var("AI_EGRESS_PROXY").ok().filter(|v| !v.trim().is_empty()) {
         None => builder,
         Some(proxy) => {
+            let base = provider.api_base();
+            let host = reqwest::Url::parse(&base)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string))
+                .ok_or_else(|| format!("the AI provider's address {base:?} has no host"))?;
             let proxy = proxy.trim().to_string();
             let address: SocketAddr = tokio::net::lookup_host((proxy.as_str(), 443))
                 .await
                 .map_err(|error| format!("can't resolve the egress proxy {proxy}: {error}"))?
                 .next()
                 .ok_or_else(|| format!("the egress proxy {proxy} has no address"))?;
-            builder.resolve(OPENROUTER_HOST, address)
+            builder.resolve(&host, address)
         }
     };
-    builder.build().map_err(|error| format!("can't build the OpenRouter client: {error}"))
+    builder.build().map_err(|error| format!("can't build the AI provider's client: {error}"))
 }
 
 /// Reads the key's spend for this UTC month from OpenRouter when it is due (see
@@ -510,7 +642,7 @@ async fn refresh_monthly_spend(state: &AiState, client: &reqwest::Client, api_ke
 
 async fn read_monthly_usage(client: &reqwest::Client, api_key: &str) -> Result<f64, String> {
     let response = client
-        .get(format!("{}/key", api_base()))
+        .get(format!("{}/key", Provider::OpenRouter.api_base()))
         .timeout(KEY_READ_TIMEOUT)
         .header("Authorization", format!("Bearer {}", api_key))
         .send()
@@ -978,6 +1110,24 @@ mod tests {
         let prompt = build_system_prompt(&long_name, &long_name, paths.iter());
         assert!(prompt.len() < 40 * 1024, "prompt is {} bytes", prompt.len());
         assert!(!prompt.contains(&"n".repeat(MAX_PROMPT_NAME_CHARS + 1)));
+    }
+
+    #[test]
+    fn the_provider_and_its_budget_come_from_the_environment() {
+        assert_eq!(Provider::parse(None), Ok(Provider::OpenRouter));
+        assert_eq!(Provider::parse(Some("openrouter")), Ok(Provider::OpenRouter));
+        assert_eq!(Provider::parse(Some(" kimi ")), Ok(Provider::Kimi));
+        assert!(Provider::parse(Some("Kimi2")).is_err(), "a typo is an error, not a fallback");
+        assert_eq!(Provider::Kimi.key_variable(), "KIMI_API_KEY");
+        assert_eq!(Provider::OpenRouter.key_variable(), "OPENROUTER_API_KEY");
+
+        let capped = AiLimitConfig { monthly_requests: Some(3000), ..Default::default() };
+        // OpenRouter keeps to its spend budget; a request cap would quietly replace it.
+        assert!(AiState::configure(Some("openrouter"), capped).is_err());
+        assert!(AiState::configure(Some("openrouter"), AiLimitConfig::default()).unwrap().not_set_up().is_none());
+        // Kimi reports no cost, so without a request cap it has no budget: not set up.
+        assert!(AiState::configure(Some("kimi"), AiLimitConfig::default()).unwrap().not_set_up().is_some());
+        assert!(AiState::configure(Some("kimi"), capped).unwrap().not_set_up().is_none());
     }
 
     #[test]
