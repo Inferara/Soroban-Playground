@@ -32,6 +32,8 @@ The setup panel shows the browser bridge state, API URL, active workspace, and t
 
 Generate a SoroPG MCP key from the setup panel. This key authorizes the local `soropg-mcp` process to reach your open browser session.
 
+Use the package the IDE itself serves, at `/mcp/soropg-mcp.tgz` on the IDE's address (for example `https://your-ide-address/mcp/soropg-mcp.tgz`). It is built from this IDE's source for this IDE's API. The `soropg-mcp` package on the npm registry is a separate build, made for a different server.
+
 Keep the key private. If you rotate or clear it, update your MCP client config.
 
 ## Confirm Node.js
@@ -41,7 +43,7 @@ The MCP server is started with `npx`, so your local machine needs Node.js 20 or 
 Run:
 
 ```bash
-npx soropg-mcp --help
+npx -y --package=https://your-ide-address/mcp/soropg-mcp.tgz soropg-mcp --help
 ```
 
 This checks that npm can fetch and start the package. Your MCP client will run the server automatically after configuration.
@@ -53,7 +55,7 @@ Add a SoroPG MCP server entry to `~/.codex/config.toml`:
 ```toml
 [mcp_servers.soropg]
 command = "npx"
-args = ["-y", "soropg-mcp"]
+args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp.tgz", "soropg-mcp"]
 env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "paste-your-soropg-api-key-here" }
 ```
 
@@ -64,7 +66,7 @@ For local SoroPG development, include the local server URL:
 ```toml
 [mcp_servers.soropg]
 command = "npx"
-args = ["-y", "soropg-mcp"]
+args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp.tgz", "soropg-mcp"]
 env = { SOROPG_API_URL = "http://127.0.0.1:3003", SOROPG_API_KEY = "paste-your-soropg-api-key-here" }
 ```
 
@@ -77,7 +79,7 @@ Add the MCP server to your Claude Code config:
   "mcpServers": {
     "soropg": {
       "command": "npx",
-      "args": ["-y", "soropg-mcp"],
+      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp.tgz", "soropg-mcp"],
       "env": {
         "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "paste-your-soropg-api-key-here"
@@ -130,6 +132,6 @@ If the agent cannot find projects, keep the SoroPG browser tab open and refresh 
 
 If the agent says the API key is missing, paste the current key into the MCP config and restart the client.
 
-If `npx soropg-mcp --help` fails, update Node.js or check npm access.
+If `npx -y --package=https://your-ide-address/mcp/soropg-mcp.tgz soropg-mcp --help` fails, update Node.js or check npm access.
 
 If you are using a local SoroPG server, set `SOROPG_API_URL` to the local origin.

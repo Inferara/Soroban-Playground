@@ -154,15 +154,13 @@ sudo setcap 'cap_net_bind_service=+ep' target/release/Soroban-Playground
 # Restart server
 sudo reboot
 ```
-# Updating NPM soropg-mcp
+# The soropg-mcp package
 
-npm login
-npm whoami
-npm test
-npm run build
-npm version patch
-npm pack --dry-run
-npm publish --access public
+The IDE serves its own build of the MCP server at `/mcp/soropg-mcp.tgz`, and every setup
+instruction points there. `scripts/pack-mcp.sh` bundles `mcp/` (installed from its lockfile)
+into one file with its notices and packs it; the server image runs it. Nothing is published to
+the npm registry: the `soropg-mcp` package there is upstream's. To change the server, edit
+`mcp/`, bump `version` in `mcp/package.json`, and run `npm test` there.
 
 ## Common Errors
 

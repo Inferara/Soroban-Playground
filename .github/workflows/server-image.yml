@@ -14,6 +14,8 @@ on:
       - scripts/docker-cli-memory.sh
       - scripts/vendor-frontend.sh
       - scripts/bundle-notices.cjs
+      - scripts/pack-mcp.sh
+      - mcp/**
       - Cargo.toml
       - Cargo.lock
       - src/**
@@ -30,6 +32,8 @@ on:
       - scripts/docker-cli-memory.sh
       - scripts/vendor-frontend.sh
       - scripts/bundle-notices.cjs
+      - scripts/pack-mcp.sh
+      - mcp/**
       - Cargo.toml
       - Cargo.lock
       - src/**
@@ -106,6 +110,16 @@ jobs:
           printf '%s' "$page" | grep -q "vendor/wallet-kit/wallet-kit-bundle.umd.js?v=$version"
           # The source map used for the notices isn't shipped.
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/vendor/wallet-kit/wallet-kit-bundle.umd.js.map)" = 404
+          # The MCP package the setup instructions point at: served, one bundled file plus its
+          # notices, and it starts and answers an MCP initialize (run the way npx runs it).
+          curl -fsS -o "$RUNNER_TEMP/soropg-mcp.tgz" http://127.0.0.1:8080/mcp/soropg-mcp.tgz
+          test "$(tar -tzf "$RUNNER_TEMP/soropg-mcp.tgz" | sort | tr '\n' ' ')" = \
+            "package/LICENSE package/THIRD-PARTY-NOTICES.txt package/package.json package/soropg-mcp.mjs "
+          mkdir -p "$RUNNER_TEMP/mcp-run"
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+            | (cd "$RUNNER_TEMP/mcp-run" && SOROPG_API_URL=http://127.0.0.1:9 SOROPG_API_KEY=ci-check-key-ci-check-key-ci-check-key \
+                timeout 120 npx -y --package=http://127.0.0.1:8080/mcp/soropg-mcp.tgz soropg-mcp) \
+            | grep -q '"serverInfo":{"name":"soropg-mcp"'
           # The docs run under the same no-inline-scripts rule (docs/scripts/external-scripts.mjs).
           docs=$(curl -fsS -D "$RUNNER_TEMP/docs-headers" http://127.0.0.1:8080/docs/)
           grep -qi "^content-security-policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval';" "$RUNNER_TEMP/docs-headers"

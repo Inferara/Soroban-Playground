@@ -6,6 +6,8 @@ the SoroPG API.
 
 ```text
 MCP client -> soropg-mcp over stdio -> SoroPG API -> open browser IDE workspace
+
+Use the package the IDE itself serves, at `/mcp/soropg-mcp.tgz` on the IDE's address (for example `https://your-ide-address/mcp/soropg-mcp.tgz`). It is built from this repository for this IDE's API. The `soropg-mcp` package on the npm registry is a separate build, made for a different server. `scripts/pack-mcp.sh` builds the package; the server image serves it.
 ```
 
 The server does not copy your project to disk and does not need to be run from
@@ -22,7 +24,7 @@ the Soroban Playground repository.
 Run this once to make sure Node can start the published MCP server:
 
 ```bash
-npx soropg-mcp --help
+npx -y --package=https://your-ide-address/mcp/soropg-mcp.tgz soropg-mcp --help
 ```
 
 You do not need to keep this command running. The command speaks MCP over stdio,
@@ -70,7 +72,7 @@ Add this to your Claude Code MCP configuration:
   "mcpServers": {
     "soropg": {
       "command": "npx",
-      "args": ["-y", "soropg-mcp"],
+      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp.tgz", "soropg-mcp"],
       "env": {
         "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "your-key-from-soropg"
@@ -87,7 +89,7 @@ Add this to `~/.codex/config.toml`:
 ```toml
 [mcp_servers.soropg]
 command = "npx"
-args = ["-y", "soropg-mcp"]
+args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp.tgz", "soropg-mcp"]
 env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "your-key-from-soropg" }
 ```
 
@@ -114,7 +116,7 @@ browser flow.
 
 ## Troubleshooting
 
-Run `npx soropg-mcp --help` to confirm Node can start the MCP server.
+Run `npx -y --package=https://your-ide-address/mcp/soropg-mcp.tgz soropg-mcp --help` to confirm Node can start the MCP server.
 
 If your MCP client says the server exited, check that `SOROPG_API_KEY` is set or
 that `~/.config/soropg-mcp/config.json` contains `apiKey`.
