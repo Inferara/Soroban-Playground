@@ -6,16 +6,19 @@ import { z } from "zod";
 import { loadConfig } from "./config.js";
 import { IdeClient } from "./ideClient.js";
 import { applyUnifiedPatch } from "./utils/patch.js";
+import { MCP_VERSION } from "./version.js";
 
 const SERVER_NAME = "soropg-mcp";
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = MCP_VERSION;
 
 function printHelp() {
   console.log(`SoroPG MCP Server
 
 Usage:
-  soropg-mcp
-  npx soropg-mcp
+  npx -y --package=<IDE address>/mcp/soropg-mcp-<hash>.tgz soropg-mcp
+
+Copy the exact command from AI > MCP Setup in your IDE. If the IDE needs a newer version
+of this server, its tools answer with the command to use instead.
 
 Environment:
   SOROPG_API_KEY      Required API key from the SoroPG AI / MCP settings panel.

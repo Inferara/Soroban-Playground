@@ -15,7 +15,7 @@ Primary documentation:
 - HTTP API reference: /docs/reference/http-api/
 
 MCP server:
-- Source: https://github.com/jamesbachini/Soroban-Playground/tree/main/mcp
+- Source: https://github.com/Inferara/Soroban-Playground/tree/main/mcp (served by the IDE as a package: the exact address is `mcpPackage` in `<IDE address>/api/features`)
 - Local package path after cloning: `mcp/`
 - Skill/instructions file: `mcp/skill.md`
 - Runtime: Node.js 20 or newer.
@@ -29,7 +29,7 @@ MCP setup summary:
 4. Run a quick npx check if you want to confirm Node can start the MCP server:
 
 ```bash
-npx soropg-mcp --help
+npx -y --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp --help
 ```
 
 You do not need to keep this command running. The MCP client starts `soropg-mcp` from its config.
@@ -37,7 +37,7 @@ You do not need to keep this command running. The MCP client starts `soropg-mcp`
 5. Configure the MCP client to run:
 
 ```bash
-npx -y soropg-mcp
+npx -y --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
 ```
 
 with these environment variables:
@@ -58,7 +58,7 @@ Generic MCP client config:
     "soropg": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "soropg-mcp"],
+      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"],
       "env": {
         "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "the-key-from-the-soropg-ai-tab"
@@ -74,7 +74,7 @@ Claude Code example:
 claude mcp add --transport stdio --scope user \
   --env SOROPG_API_URL=https://your-ide-address \
   --env SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
-  soropg -- npx -y soropg-mcp
+  soropg -- npx -y --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
 ```
 
 Codex `~/.codex/config.toml` example:
@@ -82,7 +82,7 @@ Codex `~/.codex/config.toml` example:
 ```toml
 [mcp_servers.soropg]
 command = "npx"
-args = ["-y", "soropg-mcp"]
+args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]
 env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
 ```
 
