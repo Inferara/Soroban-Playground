@@ -95,19 +95,39 @@ else
 fi
 
 # --- The server container holds no registry credential: the pod refers to no secret (pull
-# secrets, also ones its ServiceAccount adds; volumes; env), and there is no docker config in
-# the server's environment or the usual places.
+# secrets, also ones its ServiceAccount adds; volumes; env) except the server's own AI provider
+# keys, and there is no docker config in the server's environment or the usual places.
 server_mounts=$(spec '{.spec.containers[?(@.name=="server")].volumeMounts[*].name}')
 secret_refs='{.spec.imagePullSecrets[*].name} {.spec.volumes[?(@.secret)].name}'
 secret_refs+=' {.spec.volumes[*].projected.sources[*].secret.name} {.spec.volumes[*].csi.nodePublishSecretRef.name}'
 secret_refs+=' {.spec.initContainers[*].env[*].valueFrom.secretKeyRef.name} {.spec.containers[*].env[*].valueFrom.secretKeyRef.name}'
 secret_refs+=' {.spec.initContainers[*].envFrom[*].secretRef.name} {.spec.containers[*].envFrom[*].secretRef.name}'
-if ! refs=$(spec "$secret_refs"); then
+# The allowed references: the server container's KIMI_API_KEY and OPENROUTER_API_KEY, each
+# from stellar-ide-secrets under its own name. Anything else, or that Secret anywhere else
+# (another container, a volume, another variable), fails.
+ai_key_refs='{range .spec.containers[?(@.name=="server")].env[?(@.valueFrom.secretKeyRef)]}{.name}={.valueFrom.secretKeyRef.name}/{.valueFrom.secretKeyRef.key} {end}'
+if ! refs=$(spec "$secret_refs") || ! ai_refs=$(spec "$ai_key_refs"); then
     fail "couldn't read the pod's secret references"
-elif [ -z "${refs// /}" ]; then
-    pass "the pod refers to no secret"
 else
-    fail "the pod refers to secrets: $refs"
+    allowed=0
+    unexpected=
+    for ref in $ai_refs; do
+        case "$ref" in
+            KIMI_API_KEY=stellar-ide-secrets/KIMI_API_KEY|OPENROUTER_API_KEY=stellar-ide-secrets/OPENROUTER_API_KEY)
+                allowed=$((allowed + 1)) ;;
+            *) unexpected="$unexpected $ref" ;;
+        esac
+    done
+    # Every secret name the pod refers to must be one of the allowed references.
+    # shellcheck disable=SC2086 # one name per line
+    others=$(printf '%s\n' $refs | grep -vxF stellar-ide-secrets || true)
+    # shellcheck disable=SC2086
+    count=$(printf '%s\n' $refs | grep -cxF stellar-ide-secrets || true)
+    if [ -n "$unexpected" ] || [ -n "${others//[[:space:]]/}" ] || [ "$count" -ne "$allowed" ]; then
+        fail "the pod refers to secrets other than the server's AI provider keys: $refs$unexpected"
+    else
+        pass "the pod refers to no secret but the server's AI provider keys ($allowed)"
+    fi
 fi
 found=$(in_server sh -c 'env | grep -E "^DOCKER_(CONFIG|AUTH)" ; for d in /etc/docker-auth /tmp/.docker /root/.docker /home/*/.docker; do [ -e "$d" ] && echo "$d"; done; true' 2>&1)
 if [ -z "$found" ]; then pass "no docker config or credential path in the server container"; else fail "credential traces in the server container: $found"; fi
