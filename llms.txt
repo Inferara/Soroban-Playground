@@ -43,7 +43,7 @@ npx -y soropg-mcp
 with these environment variables:
 
 ```bash
-SOROPG_API_URL=https://soropg.com
+SOROPG_API_URL=https://your-ide-address
 SOROPG_API_KEY=the-key-from-the-soropg-ai-tab
 ```
 
@@ -60,7 +60,7 @@ Generic MCP client config:
       "command": "npx",
       "args": ["-y", "soropg-mcp"],
       "env": {
-        "SOROPG_API_URL": "https://soropg.com",
+        "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "the-key-from-the-soropg-ai-tab"
       }
     }
@@ -72,7 +72,7 @@ Claude Code example:
 
 ```bash
 claude mcp add --transport stdio --scope user \
-  --env SOROPG_API_URL=https://soropg.com \
+  --env SOROPG_API_URL=https://your-ide-address \
   --env SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
   soropg -- npx -y soropg-mcp
 ```
@@ -83,7 +83,7 @@ Codex `~/.codex/config.toml` example:
 [mcp_servers.soropg]
 command = "npx"
 args = ["-y", "soropg-mcp"]
-env = { SOROPG_API_URL = "https://soropg.com", SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
+env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
 ```
 
 Available MCP tools:

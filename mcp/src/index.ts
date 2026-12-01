@@ -19,7 +19,7 @@ Usage:
 
 Environment:
   SOROPG_API_KEY      Required API key from the SoroPG AI / MCP settings panel.
-  SOROPG_API_URL      Optional SoroPG API URL. Defaults to https://soropg.com.
+  SOROPG_API_URL      Required API URL of your IDE, from its AI / MCP settings panel.
   SOROPG_PROJECT_ID   Optional default workspace/project id.
   SOROPG_CONFIG       Optional path to a config JSON file.
 

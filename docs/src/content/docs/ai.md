@@ -33,7 +33,7 @@ Open `~/.codex/config.toml` and add:
 [mcp_servers.soropg]
 command = "npx"
 args = ["-y", "soropg-mcp"]
-env = { SOROPG_API_KEY = "paste-your-soropg-api-key-here" }
+env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "paste-your-soropg-api-key-here" }
 ```
 
 Restart Codex. You should see SoroPG tools such as `soropg_list_projects`, `soropg_read_file`, and `soropg_run_command`.
@@ -49,6 +49,7 @@ Add this MCP server to your Claude Code config:
       "command": "npx",
       "args": ["-y", "soropg-mcp"],
       "env": {
+        "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "paste-your-soropg-api-key-here"
       }
     }
@@ -60,16 +61,16 @@ Restart Claude Code after saving the config.
 
 ## Optional settings
 
-Most users only need `SOROPG_API_KEY`.
+Every config needs `SOROPG_API_URL` (the API URL on the IDE's AI page) and `SOROPG_API_KEY`.
 
 Use these only if needed:
 
 ```bash
-SOROPG_API_URL=https://soropg.com
+SOROPG_API_URL=https://your-ide-address
 SOROPG_PROJECT_ID=workspace-id
 ```
 
-- `SOROPG_API_URL` defaults to `https://soropg.com`.
+- `SOROPG_API_URL` is required: the address of the IDE you use, the API URL its AI page shows.
 - `SOROPG_PROJECT_ID` sets a default workspace. If you skip it, ask the assistant to run `soropg_list_projects` first.
 
 ## What the assistant can do
@@ -92,7 +93,7 @@ If the assistant says `SOROPG_API_KEY` is missing, check that the key is pasted 
 
 If no projects are found, keep the SoroPG browser tab open and ask the assistant to run `soropg_list_projects`.
 
-If you are running a local SoroPG development server, add `SOROPG_API_URL` to the MCP config:
+If you are running a local SoroPG development server, set `SOROPG_API_URL` to its local origin:
 
 ```toml
 env = { SOROPG_API_URL = "http://127.0.0.1:3003", SOROPG_API_KEY = "paste-your-soropg-api-key-here" }

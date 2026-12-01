@@ -213,6 +213,10 @@ function updateMcpConnectionUi(stateOverride = null, detailOverride = '') {
     dot.classList.toggle('error', resolvedState === 'error');
   }
   if (apiUrl) apiUrl.textContent = window.location.origin;
+  // The MCP server has to talk to this IDE, so the command names it: without SOROPG_API_URL
+  // the soropg-mcp package uses its own default address.
+  const mcpCommand = document.getElementById('mcp-command');
+  if (mcpCommand) mcpCommand.textContent = `SOROPG_API_URL=${window.location.origin} npx soropg-mcp`;
   if (workspaceCount) workspaceCount.textContent = String(workspaces.length);
   if (activeWorkspace) activeWorkspace.textContent = workspace?.name || '-';
   if (lastSync) lastSync.textContent = formatMcpTime(mcpLastSyncAt);

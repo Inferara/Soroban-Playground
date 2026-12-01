@@ -36,9 +36,14 @@ function normalizeApiUrl(value: string): string {
 
 export function loadConfig(): SoropgMcpConfig {
   const fileConfig = readConfigFile();
-  const apiUrl = process.env.SOROPG_API_URL || fileConfig.apiUrl || "https://soropg.com";
+  // No default address: the key belongs to one IDE, so the server must be told which one.
+  const apiUrl = process.env.SOROPG_API_URL || fileConfig.apiUrl;
   const apiKey = process.env.SOROPG_API_KEY || fileConfig.apiKey;
   const projectId = process.env.SOROPG_PROJECT_ID || fileConfig.projectId;
+
+  if (!apiUrl || !apiUrl.trim()) {
+    throw new Error("Set SOROPG_API_URL (or apiUrl in ~/.config/soropg-mcp/config.json) to the API URL shown in your IDE's AI / MCP settings panel.");
+  }
 
   if (!apiKey || apiKey.trim().length < 32) {
     throw new Error("Set SOROPG_API_KEY or ~/.config/soropg-mcp/config.json apiKey from the SoroPG AI / MCP settings panel.");

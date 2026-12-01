@@ -54,7 +54,7 @@ Add a SoroPG MCP server entry to `~/.codex/config.toml`:
 [mcp_servers.soropg]
 command = "npx"
 args = ["-y", "soropg-mcp"]
-env = { SOROPG_API_KEY = "paste-your-soropg-api-key-here" }
+env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "paste-your-soropg-api-key-here" }
 ```
 
 Restart Codex after saving the file.
@@ -79,6 +79,7 @@ Add the MCP server to your Claude Code config:
       "command": "npx",
       "args": ["-y", "soropg-mcp"],
       "env": {
+        "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "paste-your-soropg-api-key-here"
       }
     }
