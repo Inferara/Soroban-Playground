@@ -11,7 +11,7 @@ const {
 const TOKEN = 'github_pat_TEST0123456789abcdef';
 
 // A stand-in for api.github.com that records every request and answers like GitHub does.
-function fakeGithub({ failOn = {}, emptyRefAttempts = 0 } = {}) {
+function fakeGithub({ failOn = {}, emptyRefAttempts = 0, sameTree = false } = {}) {
   const calls = [];
   let refMisses = 0;
   const fetchImpl = async (url, options) => {
@@ -33,7 +33,7 @@ function fakeGithub({ failOn = {}, emptyRefAttempts = 0 } = {}) {
     }
     if (/\/git\/commits\/parent-sha$/.test(pathname)) return reply(200, { tree: { sha: 'base-tree' } });
     if (/\/git\/blobs$/.test(pathname)) return reply(201, { sha: `blob-${calls.length}` });
-    if (/\/git\/trees$/.test(pathname)) return reply(201, { sha: 'new-tree' });
+    if (/\/git\/trees$/.test(pathname)) return reply(201, { sha: sameTree ? 'base-tree' : 'new-tree' });
     if (/\/git\/commits$/.test(pathname)) return reply(201, { sha: 'new-commit', html_url: 'https://github.com/x/commit/new-commit' });
     if (/\/git\/refs\/heads\//.test(pathname) && options.method === 'PATCH') return reply(200, { object: { sha: body.sha } });
     return reply(404, { message: `unexpected ${key}` });
@@ -118,6 +118,52 @@ test('what GitHub refuses comes back as a plain message, without the token', asy
     publishWorkspaceToGithub({ token: TOKEN, files, target: { mode: 'existing', fullName: 'acme/gone' }, fetchImpl: missing.fetchImpl }),
     /Repository not found/,
   );
+});
+
+test('a refused workflow file names the Workflows permission, other refusals do not', async () => {
+  const existing = { mode: 'existing', fullName: 'acme/vault' };
+  const withWorkflow = { ...files, '.github/workflows/ci.yml': 'on: push\n' };
+  const push = 'PATCH /repos/acme/vault/git/refs/heads/trunk';
+  const refused = [
+    { [push]: { status: 403, data: { message: 'Resource not accessible by personal access token' } } },
+    { [push]: { status: 404, data: { message: 'refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope' } } },
+  ];
+  for (const failOn of refused) {
+    const github = fakeGithub({ failOn });
+    await assert.rejects(
+      publishWorkspaceToGithub({ token: TOKEN, files: withWorkflow, target: existing, includeGithubDir: true, fetchImpl: github.fetchImpl }),
+      (error) => /Workflows permission/.test(error.message) && /workflow scope/.test(error.message),
+    );
+  }
+  // The same refusal without a workflow file in the publish is about contents access.
+  const contents = fakeGithub({ failOn: refused[0] });
+  await assert.rejects(
+    publishWorkspaceToGithub({ token: TOKEN, files: { ...files, '.github/CODEOWNERS': '* @acme\n' }, target: existing, includeGithubDir: true, fetchImpl: contents.fetchImpl }),
+    (error) => /repository contents/.test(error.message) && !/Workflows/.test(error.message),
+  );
+  // Workflow files held back are not sent, so they are not blamed either.
+  const heldBack = fakeGithub({ failOn: refused[0] });
+  await assert.rejects(
+    publishWorkspaceToGithub({ token: TOKEN, files: withWorkflow, target: existing, fetchImpl: heldBack.fetchImpl }),
+    (error) => /repository contents/.test(error.message),
+  );
+});
+
+test('publishing files the branch already has makes no commit', async () => {
+  const github = fakeGithub({ sameTree: true });
+  const result = await publishWorkspaceToGithub({
+    token: TOKEN, files, target: { mode: 'existing', fullName: 'acme/vault' }, fetchImpl: github.fetchImpl,
+  });
+  assert.equal(result.unchanged, true);
+  assert.equal(result.files, 0);
+  assert.equal(result.repoUrl, 'https://github.com/acme/vault');
+  assert.ok(!github.calls.some((c) => c.method === 'POST' && c.url.endsWith('/git/commits')), 'no commit');
+  assert.ok(!github.calls.some((c) => c.method === 'PATCH'), 'the branch is not moved');
+
+  const changed = await publishWorkspaceToGithub({
+    token: TOKEN, files, target: { mode: 'existing', fullName: 'acme/vault' }, fetchImpl: fakeGithub().fetchImpl,
+  });
+  assert.equal(changed.unchanged, false);
 });
 
 test('bad input is refused before anything is sent', async () => {

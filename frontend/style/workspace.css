@@ -497,6 +497,11 @@
   color: var(--text-light);
 }
 
+/* display: flex above would otherwise show a row the page hides (the .github/ choice). */
+.ws-publish-choice[hidden] {
+  display: none;
+}
+
 .ws-publish-note {
   margin: 0;
   font-size: 11px;

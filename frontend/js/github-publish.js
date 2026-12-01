@@ -40,10 +40,18 @@ function isPublishablePath(path) {
   return path.split('/').every((part) => part && part !== '.' && part !== '..');
 }
 
-// What the user sees when GitHub says no. Never includes the token.
-function githubErrorMessage(status, data, step) {
+const WRITE_STEPS = new Set(['blob', 'tree', 'commit', 'push']);
+
+// What the user sees when GitHub says no. Never includes the token. `workflows` says the publish
+// writes files under .github/workflows/, which GitHub guards with a permission of its own.
+function githubErrorMessage(status, data, step, { workflows = false } = {}) {
   const detail = (data && (data.errors?.[0]?.message || data.message)) || '';
   if (status === 401) return "GitHub didn't accept this token. It may be mistyped or expired.";
+  if (workflows && WRITE_STEPS.has(step) && (status === 403 || /workflow/i.test(detail))) {
+    return 'GitHub refused the files under .github/workflows/. Changing GitHub Actions workflows needs the'
+      + " token's separate Workflows permission (on a fine-grained token: Workflows, read and write; on a"
+      + ' classic token: the workflow scope). Publish without .github/, or use a token that has it.';
+  }
   if (status === 403) {
     return 'This token is not allowed to do that. It needs read and write access to the repository contents'
       + (step === 'create' ? ', and permission to create repositories.' : '.');
@@ -109,6 +117,7 @@ async function publishWorkspaceToGithub({ token, files, target, message, include
 
   const entries = Object.entries(planGithubPublish(files, target, { includeGithubDir }).files);
   if (!entries.length) throw new GithubPublishError('The workspace has no files to publish.');
+  const workflows = entries.some(([path]) => path.startsWith('.github/workflows/'));
 
   const api = async (method, path, body, step) => {
     const response = await doFetch(`${GITHUB_API}${path}`, {
@@ -131,7 +140,7 @@ async function publishWorkspaceToGithub({ token, files, target, message, include
       data = null;
     }
     if (!response.ok) {
-      const failure = new GithubPublishError(githubErrorMessage(response.status, data, step));
+      const failure = new GithubPublishError(githubErrorMessage(response.status, data, step, { workflows }));
       failure.status = response.status;
       throw failure;
     }
@@ -182,6 +191,11 @@ async function publishWorkspaceToGithub({ token, files, target, message, include
   }
   // On top of the existing tree: files the workspace doesn't have stay as they are.
   const newTree = await api('POST', `${base}/git/trees`, { base_tree: parent.tree.sha, tree }, 'tree');
+  const repoUrl = `https://github.com/${owner}/${repo}`;
+  if (newTree.sha === parent.tree.sha) {
+    // The branch already has these files exactly: no empty commit.
+    return { login: user.login, owner, repo, branch, files: 0, unchanged: true, repoUrl };
+  }
   const commit = await api('POST', `${base}/git/commits`, {
     message: message || 'Update from the Stellar Security Portal IDE',
     tree: newTree.sha,
@@ -195,7 +209,8 @@ async function publishWorkspaceToGithub({ token, files, target, message, include
     repo,
     branch,
     files: tree.length,
-    repoUrl: `https://github.com/${owner}/${repo}`,
+    unchanged: false,
+    repoUrl,
     commitUrl: commit.html_url || `https://github.com/${owner}/${repo}/commit/${commit.sha}`,
   };
 }
@@ -455,7 +470,9 @@ async function setupGithubPublish() {
         message: `Update from the Stellar Security Portal IDE (${review.workspaceName})`,
       });
       secret = '';
-      setWorkspaceStatus(`Published ${result.files} files to ${result.owner}/${result.repo} (${result.branch}). `);
+      setWorkspaceStatus(result.unchanged
+        ? `Nothing to publish: ${result.owner}/${result.repo} (${result.branch}) already has these files. `
+        : `Published ${result.files} files to ${result.owner}/${result.repo} (${result.branch}). `);
       const link = document.createElement('a');
       link.href = result.repoUrl;
       link.target = '_blank';
@@ -465,6 +482,8 @@ async function setupGithubPublish() {
       close();
     } catch (error) {
       setWorkspaceStatus(error instanceof GithubPublishError ? error.message : 'Publishing to GitHub failed: the network or GitHub is unavailable.', true);
+      // The next review starts with .github/ held back again, as the first one did.
+      githubDirBox.checked = false;
       reviewed = null;
       showStep('form');
     } finally {
