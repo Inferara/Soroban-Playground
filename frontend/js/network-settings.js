@@ -176,7 +176,7 @@ async function fundAddressOnNetwork(pubKey, networkName) {
 async function resetCode() {
   if (confirm(`Are you sure you want reset the editor and lose all code changes and local wallets?`)) {
     localStorage.clear();
-    window.location = "https://soropg.com";
+    window.location = "/";
   }
 }
 

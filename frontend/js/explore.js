@@ -903,12 +903,25 @@ function renderMethodConsoleError(consoleDiv, error) {
   consoleDiv.replaceChildren(pre);
 }
 
+// portalDecompilerUrl is in portal-links.js.
+function updatePortalDecompilerLink(contractAddress) {
+  const link = document.getElementById('explore-portal-link');
+  if (!link) return;
+  const url = portalDecompilerUrl(contractAddress);
+  link.hidden = !url;
+  if (url) link.href = url;
+}
+
 function contractExplorerMarkup(contractAddress) {
   const explorerBase = getExplorerBaseUrl();
+  const decompiler = portalDecompilerUrl(contractAddress);
+  const portalLine = decompiler
+    ? `Decompile: <a href="${decompiler}" target="_blank" rel="noopener">Stellar Security Portal</a><br />`
+    : '';
   if (!explorerBase) {
-    return 'Block Explorer: Not available for local/custom network.<br />';
+    return `Block Explorer: Not available for local/custom network.<br />${portalLine}`;
   }
-  return `Block Explorer: <a href="${explorerBase}/contract/${contractAddress}" target="_blank">Stellar.Expert</a><br />`;
+  return `Block Explorer: <a href="${explorerBase}/contract/${contractAddress}" target="_blank">Stellar.Expert</a><br />${portalLine}`;
 }
 
 async function pollTransactionResult(hash, methodName, consoleDiv, spec) {
@@ -1147,6 +1160,7 @@ async function loadContract(contractId) {
   activatePanel('explore-panel', { splitRatio: 0.25 });
   const exploreForm = document.getElementById('explore-form');
   document.getElementById('explore-contract-id').value = contractId;
+  updatePortalDecompilerLink(contractId);
   // Save to local storage
   localStorage.setItem('last-contract-id', contractId);
   persistNetworkSelection(network);

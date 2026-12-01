@@ -1,81 +1,85 @@
-@import url('https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;700&display=swap');
-
 :root {
-  --bg-dark: #1e1e1e;
-  --bg-darker: #121212;
-  --bg-menu: #1f222b;
-  --tabs: #1e1f24;
-  --accent-color: #6c72c8;
-  --gradient: linear-gradient(135deg, #4b64d2, #5451a6);
-  --button-bg: #6c72c8;
-  --button-bg-hover: #7b82d2;
-  --button-shadow: 0 2px 6px rgba(70, 86, 190, 0.25);
-  --button-shadow-hover: 0 4px 12px rgba(70, 86, 190, 0.35);
-  --button-border: rgba(135, 145, 220, 0.3);
-  --text-light: #e0e0e0;
-  --text-dim: #9e9e9e;
-  --section-bg: #1e1f24;
-  --border-color: #3e3e3e;
-  --editor-bg: #1e1e1e;
+  --bg-dark: #0b0b14;
+  --bg-darker: #08080f;
+  --bg-menu: #13131c;
+  --tabs: #101019;
+  --accent-color: #7d93ff;
+  --gradient: linear-gradient(135deg, #2D4EFF, #1a3fd9);
+  --button-bg: #2D4EFF;
+  --button-bg-hover: #4762ff;
+  --button-shadow: 0 2px 6px rgba(var(--accent-rgb), 0.25);
+  --button-shadow-hover: 0 4px 12px rgba(var(--accent-rgb), 0.35);
+  --button-border: rgba(var(--accent-rgb), 0.3);
+  --text-light: #F2F2F2;
+  --text-dim: #b9c0d4;
+  --section-bg: #13131c;
+  --border-color: rgba(255, 255, 255, 0.10);
+  --editor-bg: #0b0b14;
   --text-strong: #ffffff;
   --input-text: #f2f2f2;
-  --panel-control-bg: #1a1d24;
-  --panel-control-hover-bg: #242934;
+  --panel-control-bg: #13131c;
+  --panel-control-hover-bg: #1c1c28;
   --panel-control-icon: #888;
   --panel-control-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
   --surface-shadow: inset 0px 0px 5px #00000088;
   --interactive-hover-bg: rgba(255, 255, 255, 0.1);
-  --card-bg: #1a1d24;
+  --card-bg: #13131c;
   --card-outline: inset 0 0 0 1px rgba(255, 255, 255, 0.02);
   --danger-color: #e05b5b;
   --success-color: #3ddc6b;
-  --button-text: #0d1220;
+  --button-text: #ffffff;
   --button-disabled-bg: #3b3f4a;
   --button-disabled-text: #a5acba;
-  --wallet-menu-toggle-bg: #1a1d24;
+  --wallet-menu-toggle-bg: #13131c;
   --wallet-menu-toggle-text: #d0d0d0;
-  --wallet-menu-toggle-hover-bg: #222733;
-  --wallet-menu-panel-bg: #11141a;
+  --wallet-menu-toggle-hover-bg: #1c1c28;
+  --wallet-menu-panel-bg: #0f0f18;
   --wallet-menu-item-text: #e6e6e6;
-  --wallet-menu-item-hover-bg: rgba(138, 147, 212, 0.2);
+  --wallet-menu-item-hover-bg: rgba(var(--accent-rgb), 0.2);
   --wallet-disabled-text: #666;
   --wallet-muted-text: #9aa0a6;
   --wallet-key-text: #c7c7c7;
   --console-bg: #000000;
   --console-text: #00cc00;
   --console-link: #00ff00;
-  --method-border: #2a2d36;
-  --method-box-bg: linear-gradient(135deg, rgba(115, 124, 202, 0.08), rgba(0, 0, 0, 0) 45%);
+  --method-border: rgba(255, 255, 255, 0.08);
+  --method-box-bg: linear-gradient(135deg, rgba(var(--accent-rgb), 0.08), rgba(0, 0, 0, 0) 45%);
   --method-box-shadow: 0 10px 24px rgba(0, 0, 0, 0.25);
-  --method-left-bg: #1a1d24;
-  --method-right-bg: #14161c;
-  --method-console-bg: #0b0d12;
-  --scrollbar-thumb: #444;
-  --scrollbar-track: #222;
-  --scrollbar-thumb-hover: #666;
+  --method-left-bg: #13131c;
+  --method-right-bg: #0f0f18;
+  --method-console-bg: #08080f;
+  --scrollbar-thumb: #2c2c3c;
+  --scrollbar-track: #0b0b14;
+  --scrollbar-thumb-hover: #45455c;
   --method-title-width: 180px;
+  /* The Stellar Security Portal palette (its UI/src/theme): blue for actions, gold for the
+     brand. --accent-rgb is the blue as r, g, b, for tints. */
+  --accent-rgb: 45, 78, 255;
+  --brand-gold: #D4A23C;
+  --brand-gold-bright: #E9C46A;
+  --brand-gold-gradient: linear-gradient(135deg, #F5D98B 0%, #D9A441 48%, #B5861F 100%);
 }
 
 body[data-theme="light"] {
   --bg-dark: #ffffff;
-  --bg-darker: #f4f6fb;
-  --bg-menu: #f2f4f9;
-  --tabs: #f8f9fc;
-  --text-light: #1c2333;
-  --text-dim: #647086;
-  --section-bg: #f6f8fc;
-  --border-color: #d7ddea;
+  --bg-darker: #eef2ff;
+  --bg-menu: #f3f0ff;
+  --tabs: #f7f8ff;
+  --text-light: #15151f;
+  --text-dim: #4a4a5e;
+  --section-bg: #f7f8ff;
+  --border-color: rgba(20, 20, 50, 0.12);
   --editor-bg: #ffffff;
-  --text-strong: #111827;
-  --input-text: #182131;
+  --text-strong: #15151f;
+  --input-text: #15151f;
   --panel-control-bg: #ffffff;
-  --panel-control-hover-bg: #eef2fb;
+  --panel-control-hover-bg: #eef2ff;
   --panel-control-icon: #607089;
   --panel-control-shadow: 0 8px 18px rgba(105, 122, 153, 0.18);
   --surface-shadow: inset 0px 0px 5px rgba(176, 187, 207, 0.28);
-  --interactive-hover-bg: rgba(108, 114, 200, 0.12);
+  --interactive-hover-bg: rgba(var(--accent-rgb), 0.12);
   --card-bg: #ffffff;
-  --card-outline: inset 0 0 0 1px rgba(108, 114, 200, 0.08);
+  --card-outline: inset 0 0 0 1px rgba(var(--accent-rgb), 0.08);
   --danger-color: #c74646;
   --success-color: #178f4d;
   --button-text: #ffffff;
@@ -83,31 +87,37 @@ body[data-theme="light"] {
   --button-disabled-text: #7b869c;
   --wallet-menu-toggle-bg: #ffffff;
   --wallet-menu-toggle-text: #233047;
-  --wallet-menu-toggle-hover-bg: #eef2fb;
+  --wallet-menu-toggle-hover-bg: #eef2ff;
   --wallet-menu-panel-bg: #ffffff;
   --wallet-menu-item-text: #1f2a3f;
-  --wallet-menu-item-hover-bg: rgba(108, 114, 200, 0.12);
+  --wallet-menu-item-hover-bg: rgba(var(--accent-rgb), 0.12);
   --wallet-disabled-text: #8b95a9;
   --wallet-muted-text: #5f6b82;
   --wallet-key-text: #2c374d;
   --console-bg: #f7f9fc;
   --console-text: #176b34;
   --console-link: #1b61cf;
-  --method-border: #d9dfeb;
-  --method-box-bg: linear-gradient(135deg, rgba(108, 114, 200, 0.1), rgba(255, 255, 255, 0) 55%);
+  --method-border: rgba(20, 20, 50, 0.10);
+  --method-box-bg: linear-gradient(135deg, rgba(var(--accent-rgb), 0.1), rgba(255, 255, 255, 0) 55%);
   --method-box-shadow: 0 10px 24px rgba(148, 163, 184, 0.16);
   --method-left-bg: #ffffff;
-  --method-right-bg: #f8faff;
-  --method-console-bg: #f3f6fb;
+  --method-right-bg: #f7f8ff;
+  --method-console-bg: #f3f5ff;
   --scrollbar-thumb: #bcc6d6;
   --scrollbar-track: #eef2f8;
   --scrollbar-thumb-hover: #98a7bc;
+  --accent-color: #2D4EFF;
+  --button-bg: #2D4EFF;
+  --button-bg-hover: #1a3fd9;
+  --brand-gold: #A8740A;
+  --brand-gold-bright: #8B6914;
+  --brand-gold-gradient: linear-gradient(135deg, #C9942A 0%, #B5861F 50%, #8a6514 100%);
 }
 
 html, body { 
   margin: 0; 
   height: 100%; 
-  font-family: "Noto Sans", monospace, sans-serif;
+  font-family: Roboto, Rubik, Inter, system-ui, "Segoe UI", Helvetica, Arial, sans-serif;
   background-color: var(--bg-dark);
   color: var(--text-light);
   overflow: hidden;
@@ -250,6 +260,17 @@ textarea::placeholder {
 
 .brand-name {
   font-size: 12px;
+  font-weight: 700;
+  background: var(--brand-gold-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.brand-ide {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-color);
 }
 
 .version-text {
@@ -643,7 +664,7 @@ button:hover:not(:disabled) {
 }
 
 button:active:not(:disabled) {
-  box-shadow: 0 1px 3px rgba(70, 86, 190, 0.2);
+  box-shadow: 0 1px 3px rgba(var(--accent-rgb), 0.2);
 }
 
 button:disabled {
@@ -702,4 +723,25 @@ h1 {
   #header-menu {
     display: none;
   }
+}
+
+/* Links from a Scout report to related vulnerabilities on the Stellar Security Portal. */
+.portal-related {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-color);
+  font-family: Roboto, Rubik, Inter, system-ui, "Segoe UI", Helvetica, Arial, sans-serif;
+  white-space: normal;
+}
+
+.portal-related-title {
+  color: var(--brand-gold-bright);
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.portal-related a {
+  display: inline-block;
+  margin: 2px 12px 2px 0;
+  color: var(--accent-color);
 }

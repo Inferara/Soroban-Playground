@@ -328,7 +328,7 @@ document.querySelectorAll('.sidebar-icon').forEach(icon => {
       return;
     }
     if (panelId === 'github-panel') {
-      window.open("https://github.com/jamesbachini/Soroban-Playground", "_blank");
+      window.open("https://github.com/Inferara/Soroban-Playground", "_blank", "noopener");
       return;
     }
     const resetSplit = panelId === 'create-panel';
