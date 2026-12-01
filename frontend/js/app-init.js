@@ -40,11 +40,20 @@ async function init() {
   const urlParams = new URLSearchParams(window.location.search);
   const codeUrl = urlParams.get("codeUrl");
   if (codeUrl) {
-    try {
-      await loadWorkspaceFromUrl(codeUrl, { createNew: false });
-    } catch (error) {
-      alert(error?.message || 'Failed to fetch shared code.');
+    // A shared link opens as a new workspace, and only if the user says so: it never replaces
+    // the workspace they were working in.
+    const open = confirm(`Open the shared project from\n${codeUrl}\nas a new workspace?`);
+    if (open) {
+      try {
+        await loadWorkspaceFromUrl(codeUrl, { createNew: true });
+      } catch (error) {
+        alert(error?.message || 'Failed to fetch shared code.');
+      }
     }
+    // Either way the link has been handled: a reload shouldn't ask again.
+    urlParams.delete('codeUrl');
+    const rest = urlParams.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}${rest ? `?${rest}` : ''}${window.location.hash}`);
   }
 
   const newWorkspaceButton = document.getElementById('new-workspace');

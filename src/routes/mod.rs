@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod ai_anthropic;
 pub mod compile;
+pub mod features;
 pub mod friendbot;
 pub mod interface;
 pub mod jobs;

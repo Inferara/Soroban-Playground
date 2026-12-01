@@ -503,3 +503,42 @@
   line-height: 1.4;
   color: var(--text-dim);
 }
+
+.ws-publish-step {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ws-publish-step[hidden],
+.ws-import-group[hidden] {
+  display: none;
+}
+
+/* The token shows as dots without being a password field, so browsers don't offer to save it. */
+.ws-publish-secret {
+  -webkit-text-security: disc;
+  text-security: disc;
+}
+
+.ws-publish-files {
+  margin: 0;
+  padding: 4px 4px 4px 22px;
+  max-height: 160px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+}
+
+.ws-publish-warning span {
+  color: var(--danger-color);
+  line-height: 1.35;
+}
+
+.ws-publish-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}

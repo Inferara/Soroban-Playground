@@ -5,6 +5,7 @@ const {
   publishWorkspaceToGithub,
   exportedProjectFiles,
   isPublishablePath,
+  planGithubPublish,
 } = require('../../frontend/js/github-publish.js');
 
 const TOKEN = 'github_pat_TEST0123456789abcdef';
@@ -49,7 +50,7 @@ test('a new repository gets the workspace as one commit', async () => {
     fetchImpl: github.fetchImpl, sleep: async () => {},
   });
   assert.equal(result.repoUrl, 'https://github.com/alice/my-vault');
-  assert.equal(result.files, 2);
+  assert.equal(result.files, 3, 'the two files and a .gitignore for the new repository');
   const steps = github.calls.map((c) => `${c.method} ${new URL(c.url).pathname}`);
   assert.deepEqual(steps, [
     'GET /user',
@@ -58,14 +59,16 @@ test('a new repository gets the workspace as one commit', async () => {
     'GET /repos/alice/my-vault/git/commits/parent-sha',
     'POST /repos/alice/my-vault/git/blobs',
     'POST /repos/alice/my-vault/git/blobs',
+    'POST /repos/alice/my-vault/git/blobs',
     'POST /repos/alice/my-vault/git/trees',
     'POST /repos/alice/my-vault/git/commits',
     'PATCH /repos/alice/my-vault/git/refs/heads/main',
   ]);
   assert.equal(github.calls[1].body.private, true);
-  assert.equal(github.calls[6].body.base_tree, 'base-tree', 'files the workspace lacks stay');
-  assert.deepEqual(github.calls[7].body.parents, ['parent-sha']);
-  assert.equal(github.calls[8].body.force, false, 'never a forced push');
+  assert.equal(github.calls[7].body.base_tree, 'base-tree', 'files the workspace lacks stay');
+  assert.deepEqual(github.calls[7].body.tree.map((e) => e.path).sort(), ['.gitignore', 'Cargo.toml', 'src/lib.rs']);
+  assert.deepEqual(github.calls[8].body.parents, ['parent-sha']);
+  assert.equal(github.calls[9].body.force, false, 'never a forced push');
 });
 
 test('the token goes only to api.github.com, only in the Authorization header', async () => {
@@ -140,4 +143,37 @@ test('only relative, clean paths are published; exports get a .gitignore', () =>
   assert.match(exported['CONTINUE-LOCALLY.md'], /stellar contract build/);
   assert.equal(exportedProjectFiles({ ...files, '.gitignore': 'mine' })['.gitignore'], 'mine');
   assert.ok(!('CONTINUE-LOCALLY.md' in exportedProjectFiles(files)));
+});
+
+test("an existing repository's own .gitignore is never replaced by ours", async () => {
+  const github = fakeGithub();
+  const result = await publishWorkspaceToGithub({
+    token: TOKEN, files: { 'src/lib.rs': '#![no_std]\n' }, target: { mode: 'existing', fullName: 'acme/vault' },
+    fetchImpl: github.fetchImpl,
+  });
+  assert.equal(result.files, 1);
+  const tree = github.calls.find((c) => c.url.endsWith('/git/trees')).body.tree;
+  assert.deepEqual(tree.map((e) => e.path), ['src/lib.rs']);
+});
+
+test('.github/ is held back unless the user asked for it, and the plan is what gets sent', async () => {
+  const withWorkflow = { ...files, '.github/workflows/ci.yml': 'on: push\n', '.githubish': 'x' };
+  const plan = planGithubPublish(withWorkflow, { mode: 'existing', fullName: 'acme/vault' });
+  assert.deepEqual(plan.paths, ['.githubish', 'Cargo.toml', 'src/lib.rs']);
+  assert.deepEqual(plan.heldBack, ['.github/workflows/ci.yml']);
+  const newPlan = planGithubPublish(withWorkflow, { mode: 'new', name: 'v' }, { includeGithubDir: true });
+  assert.deepEqual(newPlan.paths, ['.github/workflows/ci.yml', '.githubish', '.gitignore', 'Cargo.toml', 'src/lib.rs']);
+  assert.deepEqual(newPlan.heldBack, []);
+
+  for (const includeGithubDir of [false, true]) {
+    const github = fakeGithub();
+    await publishWorkspaceToGithub({
+      token: TOKEN, files: withWorkflow, target: { mode: 'existing', fullName: 'acme/vault' }, includeGithubDir,
+      fetchImpl: github.fetchImpl,
+    });
+    const sent = github.calls.find((c) => c.url.endsWith('/git/trees')).body.tree.map((e) => e.path).sort();
+    const expected = planGithubPublish(withWorkflow, { mode: 'existing', fullName: 'acme/vault' }, { includeGithubDir }).paths;
+    assert.deepEqual(sent, expected);
+    assert.equal(sent.includes('.github/workflows/ci.yml'), includeGithubDir);
+  }
 });

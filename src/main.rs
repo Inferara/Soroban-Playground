@@ -110,6 +110,7 @@ async fn main() -> std::io::Result<()> {
             .service(routes::mcp::move_file)
             .service(routes::mcp::run_command)
             .service(routes::ai::assistant)
+            .service(routes::features::features)
             .service(Files::new("/docs", "./docs/dist").index_file("index.html"))
             .service(Files::new("/", "./frontend").index_file("index.html"))
     })

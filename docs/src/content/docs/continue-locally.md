@@ -13,9 +13,13 @@ You have two ways, both in the **Files** panel of a workspace:
 - **Download ZIP** (the archive icon). The ZIP holds every file of the workspace. It also has a
   `.gitignore` for build output, unless the project has its own, and `CONTINUE-LOCALLY.md`,
   a short version of this page.
-- **Publish to GitHub** (the branch icon). It puts the workspace into a GitHub repository as
-  one commit, either in a new repository or on top of an existing one. Files the workspace
-  doesn't have stay as they are in an existing repository, and nothing is force-pushed.
+- **Publish to GitHub** (the branch icon, where this IDE has it switched on). It puts the
+  workspace into a GitHub repository as one commit, either in a new repository or on top of an
+  existing one. Before anything is sent, it lists the files and where they go, and you confirm.
+  Files the workspace doesn't have stay as they are in an existing repository, and nothing is
+  force-pushed. A new repository also gets a `.gitignore` for build output; an existing
+  repository keeps its own. Files under `.github/` (such as GitHub Actions workflows) are left
+  out unless you tick them separately.
 
 ### The GitHub token
 
@@ -29,8 +33,8 @@ Create a fine-grained token at GitHub → Settings → Developer settings → Fi
 it a short expiry and only the repositories it needs.
 
 Your browser sends the token straight to `api.github.com` and nowhere else. It never goes to the
-IDE's server, it isn't stored in the browser, and the field is cleared as soon as you press
-**Publish**. You can revoke the token on GitHub when you're done.
+IDE's server, it isn't stored in the browser, and the field is cleared when you publish or close
+the form. You can revoke the token on GitHub when you're done.
 
 ## Set up your machine
 
