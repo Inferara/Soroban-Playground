@@ -13,7 +13,7 @@ on:
       - scripts/scan-image-secrets.sh
       - scripts/docker-cli-memory.sh
       - scripts/vendor-frontend.sh
-      - scripts/stellar-sdk-notices.cjs
+      - scripts/bundle-notices.cjs
       - Cargo.toml
       - Cargo.lock
       - src/**
@@ -29,7 +29,7 @@ on:
       - scripts/scan-image-secrets.sh
       - scripts/docker-cli-memory.sh
       - scripts/vendor-frontend.sh
-      - scripts/stellar-sdk-notices.cjs
+      - scripts/bundle-notices.cjs
       - Cargo.toml
       - Cargo.lock
       - src/**
@@ -102,6 +102,10 @@ jobs:
           curl -fsS -o /dev/null http://127.0.0.1:8080/vendor/monaco-editor/vs/editor/editor.main.js
           curl -fsS -o /dev/null http://127.0.0.1:8080/vendor/stellar-sdk/stellar-sdk.min.js
           curl -fsS -o /dev/null http://127.0.0.1:8080/vendor/fontawesome/webfonts/fa-solid-900.woff2
+          curl -fsS -o /dev/null http://127.0.0.1:8080/vendor/wallet-kit/wallet-kit-bundle.umd.js
+          printf '%s' "$page" | grep -q "vendor/wallet-kit/wallet-kit-bundle.umd.js?v=$version"
+          # The source map used for the notices isn't shipped.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/vendor/wallet-kit/wallet-kit-bundle.umd.js.map)" = 404
           # The docs run under the same no-inline-scripts rule (docs/scripts/external-scripts.mjs).
           docs=$(curl -fsS -D "$RUNNER_TEMP/docs-headers" http://127.0.0.1:8080/docs/)
           grep -qi "^content-security-policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval';" "$RUNNER_TEMP/docs-headers"
@@ -109,7 +113,8 @@ jobs:
           printf '%s' "$docs" | grep -q 'src="/docs/_scripts/'
           # The licences and notices of what the server distributes are served with it.
           for notice in stellar-sdk/LICENSE stellar-sdk/THIRD-PARTY-NOTICES.txt fflate/LICENSE \
-              monaco-editor/LICENSE monaco-editor/ThirdPartyNotices.txt fontawesome/LICENSE.txt; do
+              monaco-editor/LICENSE monaco-editor/ThirdPartyNotices.txt fontawesome/LICENSE.txt \
+              wallet-kit/LICENSE wallet-kit/THIRD-PARTY-NOTICES.txt; do
             test -s "$(curl -fsS -o "$RUNNER_TEMP/notice" -w '%{filename_effective}' "http://127.0.0.1:8080/vendor/$notice")"
           done
           docker exec server-smoke sh -c '! grep -rq "v=0\.8\.2" /app/frontend/index.html /app/frontend/js'

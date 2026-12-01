@@ -190,16 +190,13 @@ docker build --pull --no-cache -f Dockerfile.sandbox -t wasm_sandbox .
 0 1 * * * docker volume ls -q --filter name=soropg-target- | xargs -r docker volume rm
 ```
 
-## Building pre-release js-stellar-sdk
-```bash
-cd frontend/bundles
-git clone https://github.com/stellar/js-stellar-sdk.git
-cd js-stellar-sdk
-git fetch --tags
-git checkout v14.0.0-rc.3
-npm install --save @stellar/stellar-sdk
-npm run build:browser
-```
+## Updating the browser libraries
+The page's third-party libraries are pinned in lockfiles and built into the server image by `scripts/vendor-frontend.sh`:
+
+- the Stellar SDK, Monaco, fflate and Font Awesome: `frontend/vendor-src/package.json` and its `package-lock.json` (change the version, then `npm install --ignore-scripts` there);
+- the Stellar Wallets Kit: `frontend/vendor-src/wallet-kit` (its `package-lock.json` was made with `--legacy-peer-deps`). The build checks the result against `bundle.sha256`, so a new kit version also means a new hash there, reviewed with the change.
+
+Run `scripts/vendor-frontend.sh` afterwards. It fails if a bundled package has no licence text, and it writes the `THIRD-PARTY-NOTICES.txt` files served next to the libraries.
 
 ## Running a local dev environment with stellar/quickstart
 ```bash
