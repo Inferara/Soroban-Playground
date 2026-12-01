@@ -62,15 +62,16 @@ const SCOUT_LINT_PORTAL_TAGS = {
   init_instead_of_constructor: 'Deployment',
 };
 
-// The portal tags a Scout report's findings relate to, with how many findings each has, in the
-// order they first appear. Scout prints each finding's lint as `#[warn(name)]`.
+// The portal tags a Scout report's findings relate to, in the order they first appear. The lints
+// come from the `#[warn(name)]` notes; rustc prints that note once per lint, not per finding,
+// so this says which kinds of finding there are, not how many.
 function portalTagsForScoutReport(report) {
-  const counts = new Map();
+  const tags = [];
   for (const match of String(report).matchAll(/#\[warn\(([a-z0-9_]+)\)\]/g)) {
     const tag = SCOUT_LINT_PORTAL_TAGS[match[1]];
-    if (tag) counts.set(tag, (counts.get(tag) || 0) + 1);
+    if (tag && !tags.includes(tag)) tags.push(tag);
   }
-  return [...counts.entries()].map(([tag, findings]) => ({ tag, findings }));
+  return tags;
 }
 
 // Adds "related vulnerabilities on the portal" links under a Scout report, if any finding
@@ -84,12 +85,12 @@ function appendPortalVulnerabilityLinks(consoleEl, report) {
   title.className = 'portal-related-title';
   title.textContent = 'Related vulnerabilities on the Stellar Security Portal:';
   box.appendChild(title);
-  for (const { tag, findings } of tags) {
+  for (const tag of tags) {
     const link = document.createElement('a');
     link.href = `${PORTAL_URL}/vulnerabilities?${new URLSearchParams({ tag })}`;
     link.target = '_blank';
     link.rel = 'noopener';
-    link.textContent = `${tag} (${findings} ${findings === 1 ? 'finding' : 'findings'} here)`;
+    link.textContent = tag;
     box.appendChild(link);
   }
   consoleEl.appendChild(box);
