@@ -149,7 +149,8 @@ async function runScoutAudit() {
     runningPrefix: 'Running Scout audit...',
     errorMarker: 'Scout Audit Errors:',
     successStatus: 'Scout audit completed',
-    errorStatus: "Scout couldn't finish the audit"
+    errorStatus: "Scout couldn't finish the audit",
+    onFinished: (consoleEl, output) => appendPortalVulnerabilityLinks(consoleEl, output)
   });
 }
 
@@ -170,7 +171,8 @@ async function runTestPanelCommand({
   errorMarker,
   successStatus,
   errorStatus,
-  analyticsEventName
+  analyticsEventName,
+  onFinished
 }) {
   const activeButton = document.getElementById(buttonId);
   setTestActionButtonsDisabled(true);
@@ -217,20 +219,24 @@ async function runTestPanelCommand({
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let hasErrors = false;
+    let output = '';
 
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       const chunk = decoder.decode(value, { stream: true });
       if (chunk.includes(errorMarker)) hasErrors = true;
+      output += chunk;
       appendConsoleText(consoleEl, chunk);
     }
 
     const tail = decoder.decode();
     if (tail) {
       if (tail.includes(errorMarker)) hasErrors = true;
+      output += tail;
       appendConsoleText(consoleEl, tail);
     }
+    if (!hasErrors && onFinished) onFinished(consoleEl, output);
 
     commandStatus = hasErrors ? 'failed' : 'success';
     if (hasErrors) failureReason = 'command_errors';

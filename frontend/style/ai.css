@@ -263,7 +263,7 @@ body[data-theme="light"] .ai-terminal-form {
 
 .ai-terminal-form button:hover:not(:disabled) {
   transform: none;
-  box-shadow: 0 0 0 3px rgba(108, 114, 200, 0.18);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.18);
 }
 
 .ai-hero {
@@ -352,7 +352,7 @@ body[data-theme="light"] .ai-terminal-form {
 }
 
 body[data-theme="light"] .ai-connection-card {
-  background: rgba(108, 114, 200, 0.04);
+  background: rgba(var(--accent-rgb), 0.04);
 }
 
 .ai-connection-heading {

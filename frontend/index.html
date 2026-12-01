@@ -3,19 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>SoroPG.com</title>
+    <title>Stellar Security Portal IDE</title>
     <!-- <script src="bundles/stellar-sdk.min.js"></script> -->
     <script src="https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@16.0.1/dist/stellar-sdk.min.js"></script>
     <script src="bundles/wallet-kit-bundle.umd.js"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
     <link rel="stylesheet" href="./style/style.css?v=0.8.2" />
-    <script async src="https://www.googletagmanager.com/gtag/js?id=G-QRG8JX7138"></script>
-    <script>
-      window.dataLayer = window.dataLayer || [];
-      function gtag(){dataLayer.push(arguments);}
-      gtag('js', new Date());
-      gtag('config', 'G-QRG8JX7138');
-    </script>
   </head>
   <body>
     <div class="container">
@@ -74,15 +67,18 @@
               <div class="add-tab-button" id="add-tab" title="Add new file">+</div>
             </div>
             <div id="header-menu">
-              <a href="https://lab.stellar.org/" target="_blank">LAB</a>
-              <a href="https://stellar.expert/" target="_blank">EXPLORER</a>
-              <a href="https://jamesbachini.github.io/Soroban-Dev-Tools/" target="_blank">TOOLS</a>
-              <a href="https://developers.stellar.org/" target="_blank">DOCS</a>
+              <a href="https://stellarsecurityportal.com/vulnerabilities" target="_blank" rel="noopener">VULNERABILITIES</a>
+              <a href="https://stellarsecurityportal.com/reports" target="_blank" rel="noopener">REPORTS</a>
+              <a href="https://stellarsecurityportal.com/dev-tools" target="_blank" rel="noopener" title="Decompiler and contract tools on the portal">DEV TOOLS</a>
+              <span class="menu-separator">-</span>
+              <a href="https://lab.stellar.org/" target="_blank" rel="noopener">LAB</a>
+              <a href="https://stellar.expert/" target="_blank" rel="noopener">EXPLORER</a>
+              <a href="https://developers.stellar.org/" target="_blank" rel="noopener">DOCS</a>
               <span class="menu-separator">-</span>
               <button id="theme-toggle" class="theme-toggle" type="button" title="Switch to light mode" aria-label="Switch to light mode" aria-pressed="false">
                 <i class="fa-solid fa-sun" aria-hidden="true"></i>
               </button>
-              <a href="https://soropg.com" target="_blank" class="header-brand-link"><span class="accent-solid brand-name">SoroPG.com</span> <span class="version-text">v0.8.2</span></a>
+              <a href="https://stellarsecurityportal.com/" target="_blank" rel="noopener" class="header-brand-link" title="Stellar Security Portal IDE, based on SoroPG by James Bachini (MIT)"><span class="brand-name">Stellar Security Portal</span> <span class="brand-ide">IDE</span> <span class="version-text">v0.8.2</span></a>
             </div>
           </div>
           <div id="editor"></div>

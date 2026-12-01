@@ -31,16 +31,16 @@ configuration below.
 
 ## Environment Variables
 
-`SOROPG_API_KEY` is required unless you use a config file.
+`SOROPG_API_URL` (the API URL on the IDE's AI page) and `SOROPG_API_KEY` are required, unless you use a config file.
 
 ```bash
+SOROPG_API_URL=https://your-ide-address
 SOROPG_API_KEY=your-key-from-soropg
-SOROPG_API_URL=https://soropg.com
 SOROPG_PROJECT_ID=workspace-id
 ```
 
 - `SOROPG_API_KEY`: required API key from the SoroPG AI Assisted Development / MCP Setup panel.
-- `SOROPG_API_URL`: optional API URL. Defaults to `https://soropg.com`.
+- `SOROPG_API_URL`: required: the address of the IDE you use, the API URL its AI page shows.
 - `SOROPG_PROJECT_ID`: optional default workspace id. You can also pass
   `projectId` to each tool.
 - `SOROPG_CONFIG`: optional path to a JSON config file.
@@ -55,7 +55,7 @@ Example config file:
 
 ```json
 {
-  "apiUrl": "https://soropg.com",
+  "apiUrl": "https://your-ide-address",
   "apiKey": "your-key-from-soropg",
   "projectId": "workspace-id"
 }
@@ -72,6 +72,7 @@ Add this to your Claude Code MCP configuration:
       "command": "npx",
       "args": ["-y", "soropg-mcp"],
       "env": {
+        "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "your-key-from-soropg"
       }
     }
@@ -87,7 +88,7 @@ Add this to `~/.codex/config.toml`:
 [mcp_servers.soropg]
 command = "npx"
 args = ["-y", "soropg-mcp"]
-env = { SOROPG_API_KEY = "your-key-from-soropg" }
+env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "your-key-from-soropg" }
 ```
 
 ## Tools

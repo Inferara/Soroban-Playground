@@ -10,7 +10,9 @@
 //! Until sign-in exists, a "client" is the connection address (see `client_address.rs`), so
 //! people behind one address share one daily allowance. The per-client counts live in memory
 //! and start over when the server restarts; the monthly spend does not, since it comes back
-//! from OpenRouter.
+//! from OpenRouter. A monthly request cap (`monthly_requests`, for a provider that reports no
+//! cost) is counted in memory too, so it also starts over on a restart or redeploy: it bounds
+//! use between restarts, not per calendar month.
 //!
 //! The budget is checked before every model call, not only when a request starts, so a request
 //! stops as soon as the budget is reached. Calls already in flight can still finish, so the

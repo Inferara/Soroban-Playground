@@ -220,7 +220,7 @@ document.getElementById('deploy-button').addEventListener('click', async () => {
         document.getElementById('deploy-console').innerHTML += `Contract Deployed!<br />
         Contract ID: ${contractAddress}<br />
         ${contractExplorerMarkup(contractAddress)}
-        SoroPG Explorer: <a href="#" onclick="loadContract('${contractAddress}'); return false;">Load Contract</a><br />`;
+        IDE Explorer: <a href="#" onclick="loadContract('${contractAddress}'); return false;">Load Contract</a><br />`;
           deployStatus = 'success';
           deployedContractAddress = contractAddress;
         } else {

@@ -43,11 +43,12 @@ You do not need to keep this command running. The MCP client starts `soropg-mcp`
 5. Configure the MCP client to start `soropg-mcp` with the API key:
 
 ```bash
+SOROPG_API_URL=https://your-ide-address
 SOROPG_API_KEY=the-key-from-the-soropg-ai-tab
 ```
 
 Optional environment variables:
-- `SOROPG_API_URL`: defaults to `https://soropg.com`; set this for local development servers.
+- `SOROPG_API_URL`: required: the address of the IDE you use, the API URL its AI page shows (for a local development server, its local origin).
 - `SOROPG_PROJECT_ID`: pin the agent to a specific workspace after running `soropg_list_projects`.
 - `SOROPG_CONFIG`: path to a JSON config file. The default config path is `~/.config/soropg-mcp/config.json`.
 
@@ -61,6 +62,7 @@ Generic MCP client config:
       "command": "npx",
       "args": ["-y", "soropg-mcp"],
       "env": {
+        "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "the-key-from-the-soropg-ai-tab"
       }
     }
@@ -72,6 +74,7 @@ Claude Code example:
 
 ```bash
 claude mcp add --transport stdio --scope user \
+  --env SOROPG_API_URL=https://your-ide-address \
   --env SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
   soropg -- npx -y soropg-mcp
 ```
@@ -82,7 +85,7 @@ Codex `~/.codex/config.toml` example:
 [mcp_servers.soropg]
 command = "npx"
 args = ["-y", "soropg-mcp"]
-env = { SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
+env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
 ```
 
 Available MCP tools:

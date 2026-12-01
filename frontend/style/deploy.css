@@ -452,7 +452,7 @@
   transition: background 0.2s ease, box-shadow 0.2s ease !important;
   display: inline-block !important;
   margin: 0 !important;
-  font-family: "Noto Sans", monospace, sans-serif !important;
+  font-family: Roboto, Rubik, Inter, system-ui, "Segoe UI", Helvetica, Arial, sans-serif !important;
   box-shadow: var(--button-shadow) !important;
 }
 
@@ -477,4 +477,16 @@
   .deploy-controls button, .explore-controls button {
     margin-bottom: 3px;
   }
+}
+
+.explore-portal-link {
+  margin-left: 0.5rem;
+  font-size: 13px;
+  color: var(--accent-color);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.explore-portal-link:hover {
+  text-decoration: underline;
 }

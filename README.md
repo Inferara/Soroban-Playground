@@ -6,7 +6,7 @@ An online IDE for Stellar smart contract developers
 
 > **About this fork.** Soroban Playground (SoroPG) was created by [James Bachini](https://github.com/jamesbachini) and is released under the MIT license (see [LICENSE](LICENSE)). This fork is maintained by [Inferara](https://github.com/Inferara) as part of the [Stellar Security Portal](https://stellarsecurityportal.com/) dev tools, funded through the Stellar Community Fund public goods program. Issues and pull requests are welcome here.
 
-Available at https://soropg.com
+The original SoroPG was hosted at https://soropg.com.
 
 It's simple but capable with the ability to create stellar smart contracts, all the openzeppelin stuff works (can copy and paste from the contract wizard), can use it to run unit tests, deploy contracts to testnet/mainnet and there's an integration section for invoking contract functions with the js-stellar-sdk. All point and click functionality to make it as easy as possible.
 

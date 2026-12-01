@@ -213,6 +213,10 @@ function updateMcpConnectionUi(stateOverride = null, detailOverride = '') {
     dot.classList.toggle('error', resolvedState === 'error');
   }
   if (apiUrl) apiUrl.textContent = window.location.origin;
+  // The MCP server has to talk to this IDE, so the command names it: without SOROPG_API_URL
+  // the soropg-mcp package uses its own default address.
+  const mcpCommand = document.getElementById('mcp-command');
+  if (mcpCommand) mcpCommand.textContent = `SOROPG_API_URL=${window.location.origin} npx soropg-mcp`;
   if (workspaceCount) workspaceCount.textContent = String(workspaces.length);
   if (activeWorkspace) activeWorkspace.textContent = workspace?.name || '-';
   if (lastSync) lastSync.textContent = formatMcpTime(mcpLastSyncAt);
@@ -765,8 +769,39 @@ function getStoredTheme() {
   return storedTheme === 'light' ? 'light' : 'dark';
 }
 
+// Monaco's own themes with the Stellar Security Portal's backgrounds, so the editor sits in the
+// page instead of on a grey (or white-on-lavender) panel of its own.
+function definePortalMonacoThemes() {
+  if (!window.monaco?.editor || definePortalMonacoThemes.done) return;
+  monaco.editor.defineTheme('portal-dark', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [],
+    colors: {
+      'editor.background': '#0b0b14',
+      'editorGutter.background': '#0b0b14',
+      'editor.lineHighlightBackground': '#13131c',
+      'editorLineNumber.foreground': '#5c6070',
+      'editor.selectionBackground': '#2d4eff55',
+    },
+  });
+  monaco.editor.defineTheme('portal-light', {
+    base: 'vs',
+    inherit: true,
+    rules: [],
+    colors: {
+      'editor.background': '#ffffff',
+      'editor.lineHighlightBackground': '#eef2ff',
+      'editor.selectionBackground': '#2d4eff33',
+    },
+  });
+  definePortalMonacoThemes.done = true;
+}
+
 function getMonacoTheme(theme) {
-  return theme === 'light' ? 'vs' : 'vs-dark';
+  definePortalMonacoThemes();
+  if (!definePortalMonacoThemes.done) return theme === 'light' ? 'vs' : 'vs-dark';
+  return theme === 'light' ? 'portal-light' : 'portal-dark';
 }
 
 function updateThemeToggle() {

@@ -196,7 +196,8 @@ const ACADEMY_LESSONS = Object.freeze({
       }),
       Object.freeze({
         title: '3. Install the MCP server in your client',
-        body: 'Use Node.js 20 or newer and configure your MCP client to run npx -y soropg-mcp. Use the setup docs for your client, reload the client, then ask it to run soropg_list_projects.',
+        // The MCP server must talk to this IDE, so the step names its address.
+        body: `Use Node.js 20 or newer and configure your MCP client to run npx -y soropg-mcp with SOROPG_API_URL=${window.location.origin} (this IDE's API URL, also shown in MCP Setup) and SOROPG_API_KEY set to your key. Use the setup docs for your client, reload the client, then ask it to run soropg_list_projects.`,
         action: 'Open Setup Docs',
       }),
       Object.freeze({

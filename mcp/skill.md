@@ -57,7 +57,7 @@ Ask the user to:
 Use:
 
 ```bash
-SOROPG_API_URL=https://soropg.com
+SOROPG_API_URL=https://your-ide-address
 SOROPG_API_KEY=the-key-from-the-soropg-ai-tab
 ```
 
@@ -87,7 +87,7 @@ Generic MCP JSON:
       "command": "node",
       "args": ["/absolute/path/to/Soroban-Playground/mcp/dist/index.js"],
       "env": {
-        "SOROPG_API_URL": "https://soropg.com",
+        "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "the-key-from-the-soropg-ai-tab"
       }
     }
@@ -99,7 +99,7 @@ Claude Code:
 
 ```bash
 claude mcp add --transport stdio --scope user \
-  --env SOROPG_API_URL=https://soropg.com \
+  --env SOROPG_API_URL=https://your-ide-address \
   --env SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
   soropg -- node /absolute/path/to/Soroban-Playground/mcp/dist/index.js
 ```
@@ -110,13 +110,13 @@ Codex `~/.codex/config.toml`:
 [mcp_servers.soropg]
 command = "node"
 args = ["/absolute/path/to/Soroban-Playground/mcp/dist/index.js"]
-env = { SOROPG_API_URL = "https://soropg.com", SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
+env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
 ```
 
 Environment-variable launch:
 
 ```bash
-SOROPG_API_URL=https://soropg.com \
+SOROPG_API_URL=https://your-ide-address \
 SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
 node /absolute/path/to/Soroban-Playground/mcp/dist/index.js
 ```
@@ -125,7 +125,7 @@ File config alternative:
 
 ```json
 {
-  "apiUrl": "https://soropg.com",
+  "apiUrl": "https://your-ide-address",
   "apiKey": "the-key-from-the-soropg-ai-tab",
   "projectId": "optional-workspace-id"
 }
