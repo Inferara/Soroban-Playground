@@ -58,6 +58,22 @@ for own in $(awk '$1 == "-" && $2 ~ /^[0-9.]+\/32$/ {print $2}' "$policies" | so
 done
 others=$(awk '$1 == "namespace:" && $2 != "'"$ns"'" {print $2}' "$manifest" "$policies")
 [ -z "$others" ] || refuse "the manifests name other namespaces: $others"
+# A minimum MCP package version the pinned server can serve: the server doesn't start with one
+# above its own package's version (src/mcp_package.rs), and with one replica that takes the
+# whole IDE down. This includes going back to an older image while a minimum is set.
+min_mcp=$(awk '/name: MCP_MIN_VERSION$/ {getline; sub(/^ *value: */, ""); gsub(/"/, ""); print; exit}' "$manifest")
+if [ -n "$min_mcp" ]; then
+    servers=$(awk '$1 == "image:" && $2 ~ /\/soropg-server@/ {print $2}' "$manifest" | sort -u)
+    if ! [[ "$min_mcp" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        refuse "MCP_MIN_VERSION $min_mcp isn't a version like 0.2.0"
+    elif [ "$(printf '%s\n' "$servers" | grep -c .)" -ne 1 ]; then
+        refuse "MCP_MIN_VERSION is set, but the manifest doesn't name exactly one server image"
+    elif ! served=$("$here/image-mcp-version.sh" "$servers"); then
+        refuse "MCP_MIN_VERSION is set, but the MCP package version of $servers can't be read"
+    elif [ "$(printf '%s\n%s\n' "$min_mcp" "$served" | sort -V | tail -n 1)" != "$served" ]; then
+        refuse "MCP_MIN_VERSION $min_mcp is above the MCP package in $servers ($served): the server wouldn't start"
+    fi
+fi
 [ "$bad" -eq 0 ] || exit 1
 
 # --- The target is the cluster it is meant for.

@@ -13,6 +13,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | `verify.sh` | checks a running deployment |
 | `policy-check.sh` | the exact network policies `verify.sh` requires; `--self-test` checks that check offline |
 | `prune-loader-images.sh` | lists (or, with `--prune`, removes) loader images on the node that the deployment no longer uses |
+| `image-mcp-version.sh` | prints the MCP package version inside a server image, read from the registry (`apply.sh` uses it) |
 | `load-check.sh` | checks from outside that client addresses can't be claimed and that real clients are told apart, and puts the node under load |
 | `CHECKS.md` | what `verify.sh` and `load-check.sh` reported on the deployed IDE |
 
@@ -39,7 +40,9 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
      `min_server_commit`, no egress proxy for the gate, an egress proxy that doesn't deny our
      own public addresses, or a namespace other than `stellar-ide`;
    - a kubeconfig named for production, or one whose API server isn't `DEPLOY_API_SERVER`;
-   - a cluster without the `stellar-ide` namespace and quota.
+   - a cluster without the `stellar-ide` namespace and quota;
+   - an `MCP_MIN_VERSION` above the MCP package version in the pinned server image (see "The
+     MCP package" below).
 
    With `--apply` it still runs the dry run first, and applies only if that passes.
 5. `deploy/k8s/verify.sh`, then `deploy/k8s/load-check.sh client-address` from outside the
@@ -48,6 +51,10 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
      `min_server_commit` (the image records its commit);
    - that dind's sandbox image is the pinned build;
    - what a sandbox container can reach, directly and through the egress proxy.
+   The new pod is ready about 10 minutes after the apply (the loader puts the sandbox image into
+   dind first); `kubectl -n stellar-ide wait --for=condition=Ready pod -l app=soropg
+   --timeout=20m` waits for it. The deployment's progress deadline is 25 minutes, so `kubectl
+   rollout status` doesn't call that a failure.
 6. After an apply that changed the loader image, `deploy/k8s/prune-loader-images.sh` lists the
    node's older loader images, and `--prune` removes them. Each one takes about 21 GB on the
    node, and kubelet's own image garbage collection only starts when the disk is 85% full.
@@ -190,3 +197,64 @@ everything from "A request stops when the page…" on hold for both.
   provider's host (openrouter.ai, or api.kimi.com) through that proxy, so that host must be on
   `EGRESS_ALLOW_HOSTS`, and only the one in use. `OPENROUTER_API_BASE` and `KIMI_API_BASE`
   replace the providers' API addresses (for stand-ins in tests).
+
+## The MCP package
+
+The server image carries the IDE's own MCP server package (`scripts/pack-mcp.sh`, served as
+`/mcp/soropg-mcp-<hash>.tgz`, named after its content, with a `current.json` naming it, its
+sha256 and its version). The server checks it before it starts (`src/mcp_package.rs`), and
+`/api/features` gives its address (`mcpPackage`) and the full setup command
+(`mcpSetupCommand`, with the server's address as the request reached it).
+
+- Earlier package addresses keep answering, with the current package, so a deploy never stops a
+  configured MCP client: `npx` keeps running the build it installed first.
+- To make clients move to a newer package (a fix in the MCP server), bump `version` in
+  `mcp/package.json` with that change, deploy it, and then set `MCP_MIN_VERSION` on the server
+  container to that version. Older packages then get, on every tool call, a message with the
+  command to paste instead.
+- `MCP_MIN_VERSION` can't be higher than the version the pinned image serves: the server
+  wouldn't start (and with one replica, the IDE would be down). `apply.sh` refuses such a
+  manifest before applying, reading the version from the pinned image in the registry
+  (`image-mcp-version.sh`), so going back to an older image while a minimum is set is refused
+  too.
+
+## Usage counts
+
+The server counts, per UTC day, the builds, tests, Scout runs, contract interface reads, AI
+requests and MCP commands, and how each ended (ok, failed, refused, abandoned): numbers only, no
+addresses, keys or user ids (`src/stats.rs`). The counts are in memory and start from zero when
+the server restarts, so read them regularly:
+
+```bash
+curl -H "Authorization: Bearer $STATS_TOKEN" https://stellar-ide.world-access.ru/api/stats
+```
+
+`STATS_TOKEN` (32 characters or more) comes from `stellar-ide-secrets`, like the AI keys.
+Without it the endpoint answers 404; with a wrong token, 401. `verify.sh` checks that it never
+answers without the token.
+
+## Updating the SDK, the CLI or Scout
+
+A new `soroban-sdk`, OpenZeppelin release, `stellar-cli` or Scout goes through the sandbox image,
+which builds every template once so jobs start from a warm cache:
+
+1. Change the versions in `frontend/templates/Cargo.toml` (the default template: the newest SDK
+   the OpenZeppelin Stellar crates support) or `frontend/templates/sdk30/Cargo.toml` (the plain
+   template on the latest SDK), and `STELLAR_CLI_VERSION` / `SCOUT_VERSION` / `SCOUT_NIGHTLY` /
+   `SCOUT_COMMIT` / `CLIPPY_COMMIT` in `Dockerfile.sandbox` (see the comments there; a new Scout
+   nightly needs its matching clippy commit for the dylint driver). Check OpenZeppelin's
+   required `soroban-sdk` range first: the default template can only move when they do.
+2. CI checks the change before merge: each template builds to WASM and passes its test with the
+   pinned `stellar-cli` (the "Contract template" jobs, which also pin the CLI's sha256), the
+   Academy lessons still show their flaw and can be solved ("Academy security lessons"), and the
+   sandbox image job builds the image and runs Scout on the known-bad contract
+   (`frontend/templates/scout-check`), which must report every finding in its `expected.txt`.
+3. After merge, the sandbox and loader images are published from main. Pin the sandbox digest,
+   its image ID (`sandbox_config_id` in `images.sh`, `SANDBOX_IMAGE`), the registry volume name
+   (`soropg-registry-<first 12 hex of the image ID>`) and the loader image in `10-soropg.yaml`
+   in one pull request, as in "Deploying" above.
+4. Before applying, pull the new loader image onto the node with a throwaway pod (it is about
+   5 GB), so the IDE isn't down while it downloads. After applying, the new pod takes about 10
+   minutes to be ready while the loader puts the sandbox image into dind; then run `verify.sh`
+   (it runs Scout on the known-bad contract against the live IDE) and
+   `prune-loader-images.sh --prune`.

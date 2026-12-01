@@ -1240,8 +1240,17 @@ async fn run_mcp_job(
     code: &str,
     files: HashMap<String, String>,
 ) -> Result<JobOutput, String> {
-    let project = Project::prepare(code, Some(files))?;
-    run_contract_job(job, &project, None).await
+    let project = match Project::prepare(code, Some(files)) {
+        Ok(project) => project,
+        Err(error) => {
+            crate::stats::record(crate::stats::Event::McpCommand, crate::stats::Outcome::Refused);
+            return Err(error);
+        }
+    };
+    let result = run_contract_job(job, &project, None).await;
+    let outcome = if result.is_ok() { crate::stats::Outcome::Ok } else { crate::stats::Outcome::Failed };
+    crate::stats::record(crate::stats::Event::McpCommand, outcome);
+    result
 }
 
 fn describe_job_output(output: &JobOutput) -> String {

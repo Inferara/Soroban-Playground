@@ -274,7 +274,10 @@ pub async fn assistant(
     let queue_client = client_identity(&req);
     let permit = match ai_state.limits.admit(&queue_client, now_unix()) {
         Ok(permit) => permit,
-        Err(refusal) => return refusal_response(&refusal),
+        Err(refusal) => {
+            crate::stats::record(crate::stats::Event::AiRequest, crate::stats::Outcome::Refused);
+            return refusal_response(&refusal);
+        }
     };
 
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
@@ -1017,6 +1020,17 @@ async fn unless_gone<T>(tx: &mpsc::UnboundedSender<Bytes>, work: impl Future<Out
 }
 
 fn send_event(tx: &mpsc::UnboundedSender<Bytes>, event: &str, data: Value) {
+    // Usage counts (src/stats.rs): a request ends with "complete" or "error"; errors with a
+    // limit code are refusals, the rest are failures.
+    match event {
+        "complete" => crate::stats::record(crate::stats::Event::AiRequest, crate::stats::Outcome::Ok),
+        "error" => {
+            let code = data.get("code").and_then(Value::as_str).unwrap_or("ai_service_failed");
+            let outcome = if code == "ai_service_failed" { crate::stats::Outcome::Failed } else { crate::stats::Outcome::Refused };
+            crate::stats::record(crate::stats::Event::AiRequest, outcome);
+        }
+        _ => {}
+    }
     let line = json!({ "event": event, "data": data }).to_string() + "\n";
     let _ = tx.send(Bytes::from(line));
 }

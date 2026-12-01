@@ -11,6 +11,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::{
     docker::{run_contract_job, Job, JobOutput, Project},
+    stats,
     models::{extract_main_source, CompileRequest},
     queue::{BuildQueue, Permit, BUILD_QUEUE},
 };
@@ -49,8 +50,15 @@ where
 {
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
 
+    let event = match job {
+        Job::Build => stats::Event::Build,
+        Job::Test => stats::Event::Test,
+        Job::Scout => stats::Event::Scout,
+    };
     tokio::spawn(async move {
         let Some(_permit) = wait_for_slot_streaming(&BUILD_QUEUE, &client, &tx, error_prefix).await else {
+            // Refused by the queue, or the browser left while waiting.
+            stats::record(event, if tx.is_closed() { stats::Outcome::Abandoned } else { stats::Outcome::Refused });
             return;
         };
         let mut heartbeat = time::interval(HEARTBEAT);
@@ -60,13 +68,18 @@ where
         loop {
             tokio::select! {
                 // The browser went away: dropping `run` stops the sandbox.
-                _ = tx.closed() => return,
+                _ = tx.closed() => {
+                    stats::record(event, stats::Outcome::Abandoned);
+                    return;
+                }
                 _ = heartbeat.tick() => {
                     if tx.send(Bytes::from_static(b" ")).is_err() {
+                        stats::record(event, stats::Outcome::Abandoned);
                         return;
                     }
                 }
                 result = &mut run => {
+                    stats::record(event, if result.is_ok() { stats::Outcome::Ok } else { stats::Outcome::Failed });
                     finish(&tx, result);
                     return;
                 }
