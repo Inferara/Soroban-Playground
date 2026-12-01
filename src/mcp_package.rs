@@ -1,15 +1,17 @@
 //! The MCP server package this IDE serves, and the oldest one it still works with.
 //!
 //! The package (scripts/pack-mcp.sh) is named after its own content:
-//! `/mcp/soropg-mcp-<first 12 hex characters of its sha256>.tgz`. npx keeps the first install it
-//! made for a package address and asks the server for that address on every run, so:
+//! `/mcp/soropg-mcp-<first 12 hex characters of its sha256>.tgz`, next to a `current.json` that
+//! names that file with its full sha256 and its version. npx keeps the first install it made
+//! for a package address and asks the server for that address on every run, so:
 //! - the address changes only when the package does, not with every deploy;
 //! - any earlier package address (and the plain `/mcp/soropg-mcp.tgz`) keeps answering, with
 //!   the current package: a client that already has an older one installed keeps running it,
 //!   and a new install gets the current one, so no deploy stops a configured client;
 //! - when an older package must not be used any more, `MCP_MIN_VERSION` (for example `0.2.0`)
 //!   makes the MCP API refuse packages below it. The package sends its version with every call
-//!   (`X-SoroPG-MCP-Version`); the refusal says which command to paste instead.
+//!   (`X-SoroPG-MCP-Version`); the refusal says which command to paste instead. The server
+//!   doesn't start with a minimum above the version it serves, which would refuse everyone.
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,7 @@ use actix_files::NamedFile;
 use actix_web::{get, http::StatusCode, web, HttpRequest, HttpResponse};
 use once_cell::sync::Lazy;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 
 /// Where the server image puts the package (frontend/mcp, served from the site root).
 const PACKAGE_DIR: &str = "./frontend/mcp";
@@ -26,27 +29,104 @@ pub const VERSION_HEADER: &str = "X-SoroPG-MCP-Version";
 
 static PACKAGE_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"^soropg-mcp(-[0-9a-f]{12})?\.tgz$").unwrap());
 
-/// The current package's file name, if this server has one: the single content-named file in
-/// `dir`, or else a plain `soropg-mcp.tgz` (a local run of scripts/pack-mcp.sh output).
-fn find_package(dir: &Path) -> Option<String> {
-    let names: Vec<String> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| PACKAGE_NAME.is_match(name))
-        .collect();
-    let hashed: Vec<&String> = names.iter().filter(|name| name.len() > "soropg-mcp.tgz".len()).collect();
-    match hashed.as_slice() {
-        [one] => Some((*one).clone()),
-        [] if names.iter().any(|name| name == "soropg-mcp.tgz") => Some("soropg-mcp.tgz".to_string()),
-        _ => None,
+type Version = (u64, u64, u64);
+
+/// The package this server serves.
+#[derive(Debug, Clone, PartialEq)]
+struct Package {
+    file: String,
+    version: Option<Version>,
+}
+
+fn sha256_hex(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("can't read {}: {error}", path.display()))?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+/// The package in `dir`: the one current.json names, after checking its content against the
+/// sha256 there and against its own name. Without a current.json (a local run that copied a
+/// package in by hand), a single `soropg-mcp*.tgz`, with no version known. Ok(None) when there is
+/// no package at all; an error when there is one but it isn't the built one.
+fn load(dir: &Path) -> Result<Option<Package>, String> {
+    let manifest_path = dir.join("current.json");
+    if manifest_path.exists() {
+        let raw = std::fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("can't read {}: {error}", manifest_path.display()))?;
+        let manifest: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|error| format!("{} isn't valid JSON: {error}", manifest_path.display()))?;
+        let field = |name: &str| manifest.get(name).and_then(|value| value.as_str()).unwrap_or_default().to_string();
+        let (file, sha256, version) = (field("file"), field("sha256"), field("version"));
+        if !PACKAGE_NAME.is_match(&file) {
+            return Err(format!("current.json names {file:?}, which isn't a package file name"));
+        }
+        let actual = sha256_hex(&dir.join(&file))?;
+        if actual != sha256 {
+            return Err(format!("{file} doesn't match the sha256 in current.json"));
+        }
+        if let Some(name_hash) = file.strip_prefix("soropg-mcp-").and_then(|rest| rest.strip_suffix(".tgz")) {
+            if !actual.starts_with(name_hash) {
+                return Err(format!("{file} isn't named after its content (sha256 {actual})"));
+            }
+        }
+        let version = parse_version(&version).ok_or_else(|| format!("current.json has no valid version: {version:?}"))?;
+        return Ok(Some(Package { file, version: Some(version) }));
+    }
+    let names: Vec<String> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| PACKAGE_NAME.is_match(name))
+            .collect(),
+        Err(_) => return Ok(None),
+    };
+    match names.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(Package { file: one.clone(), version: None })),
+        _ => Err(format!("{} has several packages ({}) and no current.json naming one", dir.display(), names.join(", "))),
     }
 }
 
-static CURRENT: Lazy<Option<String>> = Lazy::new(|| find_package(Path::new(PACKAGE_DIR)));
+static CURRENT: Lazy<Option<Package>> = Lazy::new(|| load(Path::new(PACKAGE_DIR)).ok().flatten());
+
+/// "1.2.3" as numbers; None for anything else.
+fn parse_version(raw: &str) -> Option<Version> {
+    let mut parts = raw.trim().split('.').map(|part| part.parse::<u64>().ok());
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
+}
+
+fn min_version_setting() -> Option<String> {
+    std::env::var("MCP_MIN_VERSION").ok().filter(|raw| !raw.trim().is_empty())
+}
+
+static MIN_VERSION: Lazy<Option<Version>> = Lazy::new(|| min_version_setting().as_deref().and_then(parse_version));
+
+/// Whether the server can serve MCP as configured: the package (if any) is the built one, and
+/// a MCP_MIN_VERSION is valid and no higher than the package's version. main() calls this
+/// before it starts, and stops on an error.
+fn check(loaded: Result<Option<Package>, String>, min: Option<&str>) -> Result<(), String> {
+    let loaded = loaded.map_err(|error| format!("the MCP package can't be served: {error}"))?;
+    let Some(raw) = min else { return Ok(()) };
+    let min = parse_version(raw).ok_or_else(|| format!("MCP_MIN_VERSION {raw:?} isn't a version like 0.2.0"))?;
+    let served_package = loaded.ok_or("MCP_MIN_VERSION is set, but this server has no MCP package to serve")?;
+    let served = served_package.version.ok_or_else(|| {
+        format!("MCP_MIN_VERSION is set, but the version of {} is unknown (no current.json)", served_package.file)
+    })?;
+    if min > served {
+        return Err(format!(
+            "MCP_MIN_VERSION {}.{}.{} is above the MCP package this server serves ({}.{}.{}): every client would be refused",
+            min.0, min.1, min.2, served.0, served.1, served.2
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_startup() -> Result<(), String> {
+    check(load(Path::new(PACKAGE_DIR)), min_version_setting().as_deref())
+}
 
 /// The current package's path on this server, for /api/features and the setup command.
 pub fn current_path() -> Option<String> {
-    CURRENT.as_ref().map(|name| format!("/mcp/{name}"))
+    CURRENT.as_ref().map(|current| format!("/mcp/{}", current.file))
 }
 
 /// Any package address, current or earlier, answers with the current package.
@@ -56,32 +136,15 @@ pub async fn package(req: HttpRequest, name: web::Path<String>) -> actix_web::Re
         (true, Some(current)) => current,
         _ => return Ok(HttpResponse::NotFound().finish()),
     };
-    let file = NamedFile::open_async(PathBuf::from(PACKAGE_DIR).join(current)).await?;
+    let file = NamedFile::open_async(PathBuf::from(PACKAGE_DIR).join(&current.file)).await?;
     Ok(file
         .set_content_type("application/gzip".parse().unwrap())
         .use_last_modified(false)
         .into_response(&req))
 }
 
-/// "1.2.3" as numbers; None for anything else.
-fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = raw.trim().split('.').map(|part| part.parse::<u64>().ok());
-    let version = (parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(version)
-}
-
-static MIN_VERSION: Lazy<Option<(u64, u64, u64)>> = Lazy::new(|| {
-    let raw = std::env::var("MCP_MIN_VERSION").ok()?;
-    let parsed = parse_version(&raw);
-    if parsed.is_none() && !raw.trim().is_empty() {
-        tracing::error!("MCP_MIN_VERSION {raw:?} isn't a version like 0.2.0; every MCP package is refused until it is");
-        return Some((u64::MAX, 0, 0));
-    }
-    parsed
-});
-
 /// The refusal for a package older than `min`, or None when `sent` is new enough.
-fn check_version(sent: Option<&str>, min: Option<(u64, u64, u64)>, command: &str) -> Option<String> {
+fn check_version(sent: Option<&str>, min: Option<Version>, command: &str) -> Option<String> {
     let min = min?;
     let sent_version = sent.and_then(parse_version);
     if sent_version.is_some_and(|version| version >= min) {
@@ -91,10 +154,10 @@ fn check_version(sent: Option<&str>, min: Option<(u64, u64, u64)>, command: &str
         Some((a, b, c)) => format!("version {a}.{b}.{c}"),
         None => "a version that doesn't say which it is".to_string(),
     };
-    let needed = if min.0 == u64::MAX { "a newer version".to_string() } else { format!("{}.{}.{} or newer", min.0, min.1, min.2) };
     Some(format!(
-        "This IDE needs SoroPG MCP server {needed}, and this is {have}. In your MCP client's config, \
-         replace the command with: {command} (also shown under AI > MCP Setup in the IDE), then restart the client."
+        "This IDE needs SoroPG MCP server {}.{}.{} or newer, and this is {have}. In your MCP client's config, \
+         replace the command with: {command} (also shown under AI > MCP Setup in the IDE), then restart the client.",
+        min.0, min.1, min.2
     ))
 }
 
@@ -120,28 +183,87 @@ mod tests {
 
     const CMD: &str = "npx -y --package=https://ide.example/mcp/soropg-mcp-0123456789ab.tgz soropg-mcp";
 
+    /// A directory with `files` in it, removed when dropped.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str, files: &[(&str, &[u8])]) -> Self {
+            let dir = std::env::temp_dir().join(format!("soropg-mcp-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, bytes) in files {
+                std::fs::write(dir.join(file), bytes).unwrap();
+            }
+            TempDir(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn named(bytes: &[u8]) -> (String, String) {
+        let sha = hex::encode(Sha256::digest(bytes));
+        (format!("soropg-mcp-{}.tgz", &sha[..12]), sha)
+    }
+
+    fn manifest(file: &str, sha: &str, version: &str) -> Vec<u8> {
+        serde_json::json!({ "file": file, "sha256": sha, "version": version }).to_string().into_bytes()
+    }
+
     #[test]
     fn package_names() {
         for ok in ["soropg-mcp.tgz", "soropg-mcp-0123456789ab.tgz"] {
             assert!(PACKAGE_NAME.is_match(ok), "{ok}");
         }
-        for bad in ["soropg-mcp-0123456789AB.tgz", "soropg-mcp-0123.tgz", "../soropg-mcp.tgz", "soropg-mcp.tgz.map", "x.tgz"] {
+        for bad in ["soropg-mcp-0123456789AB.tgz", "soropg-mcp-0123.tgz", "../soropg-mcp.tgz", "soropg-mcp.tgz.map", "current.json"] {
             assert!(!PACKAGE_NAME.is_match(bad), "{bad}");
         }
     }
 
     #[test]
-    fn the_current_package_is_the_content_named_one() {
-        let dir = std::env::temp_dir().join(format!("soropg-mcp-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(find_package(&dir), None);
-        std::fs::write(dir.join("soropg-mcp.tgz"), b"x").unwrap();
-        assert_eq!(find_package(&dir).as_deref(), Some("soropg-mcp.tgz"));
-        std::fs::write(dir.join("soropg-mcp-0123456789ab.tgz"), b"x").unwrap();
-        assert_eq!(find_package(&dir).as_deref(), Some("soropg-mcp-0123456789ab.tgz"));
-        std::fs::write(dir.join("soropg-mcp-ba9876543210.tgz"), b"x").unwrap();
-        assert_eq!(find_package(&dir), None, "two candidates: none is current");
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn the_package_is_the_one_current_json_names_and_hashes() {
+        let (new_name, new_sha) = named(b"new");
+        let (old_name, _) = named(b"old");
+        let dir = TempDir::new(
+            "manifest",
+            &[(&new_name, b"new"), (&old_name, b"old"), ("current.json", &manifest(&new_name, &new_sha, "0.2.0"))],
+        );
+        assert_eq!(load(&dir.0), Ok(Some(Package { file: new_name.clone(), version: Some((0, 2, 0)) })));
+
+        // A file that doesn't match the manifest, or isn't named after its content, isn't served.
+        std::fs::write(dir.0.join(&new_name), b"changed").unwrap();
+        assert!(load(&dir.0).unwrap_err().contains("doesn't match the sha256"));
+        std::fs::write(dir.0.join(&new_name), b"new").unwrap();
+        std::fs::write(dir.0.join("current.json"), manifest(&old_name, &new_sha, "0.2.0")).unwrap();
+        assert!(load(&dir.0).is_err());
+        std::fs::write(dir.0.join("current.json"), manifest(&new_name, &new_sha, "two")).unwrap();
+        assert!(load(&dir.0).unwrap_err().contains("no valid version"));
+    }
+
+    #[test]
+    fn without_current_json_one_package_is_served_and_several_are_an_error() {
+        let empty = TempDir::new("empty", &[]);
+        assert_eq!(load(&empty.0), Ok(None));
+        let one = TempDir::new("one", &[("soropg-mcp.tgz", b"x")]);
+        assert_eq!(load(&one.0), Ok(Some(Package { file: "soropg-mcp.tgz".into(), version: None })));
+        let two = TempDir::new("two", &[("soropg-mcp-0123456789ab.tgz", b"a"), ("soropg-mcp-ba9876543210.tgz", b"b")]);
+        assert!(load(&two.0).unwrap_err().contains("several packages"));
+    }
+
+    #[test]
+    fn the_server_doesnt_start_with_a_minimum_it_cant_serve() {
+        let served = || Ok(Some(Package { file: "soropg-mcp-0123456789ab.tgz".into(), version: Some((0, 2, 0)) }));
+        assert_eq!(check(served(), None), Ok(()));
+        assert_eq!(check(served(), Some("0.2.0")), Ok(()));
+        assert_eq!(check(served(), Some("0.1.5")), Ok(()));
+        assert!(check(served(), Some("0.3.0")).unwrap_err().contains("every client would be refused"));
+        assert!(check(served(), Some("latest")).unwrap_err().contains("isn't a version"));
+        assert!(check(Ok(None), Some("0.2.0")).unwrap_err().contains("no MCP package"));
+        let unversioned = Ok(Some(Package { file: "soropg-mcp.tgz".into(), version: None }));
+        assert!(check(unversioned, Some("0.2.0")).unwrap_err().contains("unknown"));
+        assert!(check(Err("bad".into()), None).unwrap_err().contains("can't be served"));
+        assert_eq!(check(Ok(None), None), Ok(()), "no package and no minimum: MCP setup just has no command");
     }
 
     #[test]

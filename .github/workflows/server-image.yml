@@ -116,6 +116,8 @@ jobs:
           # way npx runs it).
           mcp_package=$(curl -fsS http://127.0.0.1:8080/api/features | jq -r .mcpPackage)
           printf '%s' "$mcp_package" | grep -qE '^/mcp/soropg-mcp-[0-9a-f]{12}\.tgz$'
+          test "/mcp/$(docker exec server-smoke cat /app/frontend/mcp/current.json | jq -r .file)" = "$mcp_package"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/mcp/current.json)" = 404
           curl -fsS -o "$RUNNER_TEMP/soropg-mcp.tgz" "http://127.0.0.1:8080$mcp_package"
           test "/mcp/soropg-mcp-$(sha256sum "$RUNNER_TEMP/soropg-mcp.tgz" | cut -c1-12).tgz" = "$mcp_package"
           for old in soropg-mcp.tgz soropg-mcp-000000000000.tgz; do

@@ -87,6 +87,13 @@ async fn main() -> std::io::Result<()> {
         docker::remove_leftover_sandboxes().await;
     }
 
+    // The MCP package and MCP_MIN_VERSION must fit together (src/mcp_package.rs), or MCP
+    // clients would be refused or sent a package that isn't the built one.
+    if let Err(error) = mcp_package::check_startup() {
+        eprintln!("Not starting: {error}");
+        std::process::exit(1);
+    }
+
     let mcp_state = web::Data::new(routes::mcp::McpState::default());
     // A limit that doesn't parse stops the server, so a typo can't quietly lift it.
     let ai_state = match routes::ai::AiState::from_env() {

@@ -161,9 +161,12 @@ the package's own content, and the AI page's setup command names it (from `mcpPa
 `/api/features`). Earlier package addresses keep answering, with the current package, so no
 deploy stops a configured client (`npx` keeps running what it installed first). To make users
 move to a newer MCP server, set `MCP_MIN_VERSION` on the server: the MCP API then refuses older
-packages with a message that contains the command to use (`src/mcp_package.rs`).
+packages with a message that contains the command to use (`src/mcp_package.rs`). It can't be
+higher than the version the server serves (`version` in `mcp/package.json`, bumped with the
+change that needs it): the server doesn't start then, since it would refuse every client.
 `scripts/pack-mcp.sh` bundles `mcp/` (installed from its lockfile) into one file with its
-notices and packs it; the server image runs it. Nothing is published to the npm
+notices and packs it, next to a `current.json` with its sha256 and version, which the server
+checks before it starts; the server image runs it. Nothing is published to the npm
 registry: the `soropg-mcp` package there is upstream's. To change the server, edit `mcp/` and
 run `npm test` there.
 

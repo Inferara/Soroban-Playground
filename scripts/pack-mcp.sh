@@ -48,6 +48,14 @@ require("fs").writeFileSync(process.argv[2], JSON.stringify(pkg, null, 2) + "\n"
 ' "$mcp/package.json" "$pkg/package.json"
 
 (cd "$pkg" && npm pack --ignore-scripts --silent --pack-destination "$work" >/dev/null)
-hash=$(sha256sum "$work"/soropg-mcp-*.tgz | cut -c1-12)
-mv "$work"/soropg-mcp-*.tgz "$out/soropg-mcp-$hash.tgz"
-echo "packed $(tar -tzf "$out/soropg-mcp-$hash.tgz" | tr '\n' ' ')into $out/soropg-mcp-$hash.tgz"
+sha=$(sha256sum "$work"/soropg-mcp-*.tgz | cut -d' ' -f1)
+file="soropg-mcp-$(printf '%s' "$sha" | cut -c1-12).tgz"
+# Only this package in the output directory: earlier ones go, and current.json names this one
+# with its sha256 and version, which the server checks before it serves it (src/mcp_package.rs).
+find "$out" -maxdepth 1 -type f \( -name 'soropg-mcp*.tgz' -o -name current.json \) -delete
+mv "$work"/soropg-mcp-*.tgz "$out/$file"
+node -e '
+const [file, sha256, version] = process.argv.slice(1);
+process.stdout.write(JSON.stringify({ file, sha256, version }, null, 2) + "\n");
+' "$file" "$sha" "$(node -p 'require(process.argv[1]).version' "$pkg/package.json")" > "$out/current.json"
+echo "packed $(tar -tzf "$out/$file" | tr '\n' ' ')into $out/$file"
