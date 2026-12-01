@@ -12,7 +12,7 @@ use crate::{
 #[post("/compile")]
 pub async fn compile(http: HttpRequest, req: web::Json<CompileRequest>) -> impl Responder {
     let client = client_key(&http);
-    let project = match project_from_request(&req) {
+    let project = match project_from_request(&req, Job::Build) {
         Ok(project) => project,
         Err(response) => return response,
     };

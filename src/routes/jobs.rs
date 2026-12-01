@@ -18,8 +18,25 @@ use crate::{
 
 const HEARTBEAT: Duration = Duration::from_secs(25);
 
-/// Turns a compile/test/Scout request into a validated project, or the error response to send.
-pub fn project_from_request(req: &CompileRequest) -> Result<Project, HttpResponse> {
+/// Turns a compile/test/Scout request into a validated project, or the error response to send
+/// (counted as an invalid `job` in the usage counts).
+pub fn project_from_request(req: &CompileRequest, job: Job) -> Result<Project, HttpResponse> {
+    let project = validate_request(req);
+    if project.is_err() {
+        stats::record(event_for(job), stats::Outcome::Invalid);
+    }
+    project
+}
+
+fn event_for(job: Job) -> stats::Event {
+    match job {
+        Job::Build => stats::Event::Build,
+        Job::Test => stats::Event::Test,
+        Job::Scout => stats::Event::Scout,
+    }
+}
+
+fn validate_request(req: &CompileRequest) -> Result<Project, HttpResponse> {
     let code = match &req.code {
         Some(code) => code.clone(),
         None => match &req.files {
@@ -50,11 +67,7 @@ where
 {
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
 
-    let event = match job {
-        Job::Build => stats::Event::Build,
-        Job::Test => stats::Event::Test,
-        Job::Scout => stats::Event::Scout,
-    };
+    let event = event_for(job);
     tokio::spawn(async move {
         let Some(_permit) = wait_for_slot_streaming(&BUILD_QUEUE, &client, &tx, error_prefix).await else {
             // Refused by the queue, or the browser left while waiting.
@@ -181,6 +194,15 @@ pub async fn wait_for_slot_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invalid_request_counts_as_an_invalid_build() {
+        use crate::stats::{today, Event};
+        let before = today(Event::Build);
+        let empty = CompileRequest { code: None, files: None };
+        assert!(project_from_request(&empty, Job::Build).is_err());
+        assert_eq!(today(Event::Build).invalid - before.invalid, 1);
+    }
     use crate::queue::QueueLimits;
 
     fn limits(max_running: usize) -> QueueLimits {

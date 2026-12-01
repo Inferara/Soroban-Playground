@@ -13,6 +13,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | `verify.sh` | checks a running deployment |
 | `policy-check.sh` | the exact network policies `verify.sh` requires; `--self-test` checks that check offline |
 | `prune-loader-images.sh` | lists (or, with `--prune`, removes) loader images on the node that the deployment no longer uses |
+| `env-value.py` | reads an environment variable's value from a manifest as YAML (`apply.sh` uses it for `MCP_MIN_VERSION`); `env-value-test.sh` checks it |
 | `image-mcp-version.sh` | prints the MCP package version inside a server image, read from the registry (`apply.sh` uses it) |
 | `load-check.sh` | checks from outside that client addresses can't be claimed and that real clients are told apart, and puts the node under load |
 | `CHECKS.md` | what `verify.sh` and `load-check.sh` reported on the deployed IDE |
@@ -213,16 +214,19 @@ sha256 and its version). The server checks it before it starts (`src/mcp_package
   container to that version. Older packages then get, on every tool call, a message with the
   command to paste instead.
 - `MCP_MIN_VERSION` can't be higher than the version the pinned image serves: the server
-  wouldn't start (and with one replica, the IDE would be down). `apply.sh` refuses such a
-  manifest before applying, reading the version from the pinned image in the registry
+  wouldn't start (and with one replica, the IDE would be down). `apply.sh` reads the minimum as
+  YAML (`env-value.py`, any quoting or inline form; a value taken from a Secret or set
+  differently in two containers is refused) and refuses such a manifest before applying, reading the version from the pinned image in the registry
   (`image-mcp-version.sh`), so going back to an older image while a minimum is set is refused
   too.
 
 ## Usage counts
 
 The server counts, per UTC day, the builds, tests, Scout runs, contract interface reads, AI
-requests and MCP commands, and how each ended (ok, failed, refused, abandoned): numbers only, no
-addresses, keys or user ids (`src/stats.rs`). The counts are in memory and start from zero when
+requests, MCP clients' commands (`mcp_command`) and the AI assistant's own builds and tests
+(`ai_command`), and how each ended: `ok`, `failed`, `refused` (a limit, a full queue, a feature
+not set up), `invalid` (a request that couldn't run as sent) or `abandoned` (the user left first).
+Numbers only: no addresses, keys or user ids (`src/stats.rs`). The counts are in memory and start from zero when
 the server restarts, so read them regularly:
 
 ```bash

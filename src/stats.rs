@@ -1,6 +1,6 @@
 //! Anonymous usage counts, for reporting how the IDE is used: how many builds, tests, Scout
-//! runs, contract interface reads, AI requests and MCP commands there were each day (UTC), and
-//! how they ended. Nothing about who: no addresses, keys or user ids, just numbers.
+//! runs, contract interface reads, AI requests, MCP commands and the AI assistant's own
+//! commands there were each day (UTC), and how they ended. Nothing about who: no addresses, keys or user ids, just numbers.
 //!
 //! The counts live in memory (the namespace has no volume to keep them in), so they start
 //! again from zero when the server restarts; whoever needs them over time reads them
@@ -24,7 +24,13 @@ pub enum Event {
     Scout,
     Interface,
     AiRequest,
+    /// A build, test or audit an MCP client asked for.
     McpCommand,
+    /// A build, test or audit the AI assistant ran as one of its tools (part of an AiRequest).
+    AiCommand,
+    /// Only for this module's tests, so they don't share counts with the others.
+    #[cfg(test)]
+    Probe,
 }
 
 impl Event {
@@ -36,6 +42,9 @@ impl Event {
             Event::Interface => "interface",
             Event::AiRequest => "ai_request",
             Event::McpCommand => "mcp_command",
+            Event::AiCommand => "ai_command",
+            #[cfg(test)]
+            Event::Probe => "probe",
         }
     }
 }
@@ -47,8 +56,11 @@ pub enum Outcome {
     Ok,
     /// It ran and failed (a build error, a failing test, an error answer).
     Failed,
-    /// It was refused before it ran (a limit, a full queue, an invalid request).
+    /// It was refused before it ran: a limit, a full queue, a feature that isn't set up.
     Refused,
+    /// The request itself was invalid (missing or malformed fields, files the sandbox won't
+    /// take, an unknown workspace or key), so nothing ran.
+    Invalid,
     /// The user went away before it finished.
     Abandoned,
 }
@@ -58,6 +70,7 @@ pub struct Counts {
     pub ok: u64,
     pub failed: u64,
     pub refused: u64,
+    pub invalid: u64,
     pub abandoned: u64,
 }
 
@@ -67,6 +80,7 @@ impl Counts {
             Outcome::Ok => self.ok += 1,
             Outcome::Failed => self.failed += 1,
             Outcome::Refused => self.refused += 1,
+            Outcome::Invalid => self.invalid += 1,
             Outcome::Abandoned => self.abandoned += 1,
         }
     }
@@ -96,6 +110,32 @@ static STARTED: Lazy<u64> = Lazy::new(now_secs);
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// One event in progress: counted once, with the outcome `finish` gives it, or as abandoned if
+/// it is dropped first (the user went away, so the code waiting for it never got further).
+pub struct Pending {
+    event: Event,
+    done: bool,
+}
+
+impl Pending {
+    pub fn new(event: Event) -> Self {
+        Pending { event, done: false }
+    }
+
+    pub fn finish(mut self, outcome: Outcome) {
+        self.done = true;
+        record(self.event, outcome);
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.done {
+            record(self.event, Outcome::Abandoned);
+        }
+    }
 }
 
 /// Counts one event.
@@ -131,6 +171,7 @@ fn report(store: &Store, started: u64) -> Report {
             total.ok += counts.ok;
             total.failed += counts.failed;
             total.refused += counts.refused;
+            total.invalid += counts.invalid;
             total.abandoned += counts.abandoned;
         }
         days.insert(date(*day), named);
@@ -172,6 +213,14 @@ pub async fn stats(req: HttpRequest) -> HttpResponse {
     HttpResponse::Ok().insert_header(("Cache-Control", "no-store")).json(body)
 }
 
+/// The counts of `event` today, for tests elsewhere that check what a route counted. Each
+/// test should look at an event no other test counts, since tests run in parallel.
+#[cfg(test)]
+pub(crate) fn today(event: Event) -> Counts {
+    let day = (now_secs() / 86_400) as i64;
+    STORE.lock().unwrap().days.get(&day).and_then(|events| events.get(&event).copied()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,10 +235,23 @@ mod tests {
         store.record(day + 1, Event::Build, Outcome::Abandoned);
         let r = report(&store, day as u64 * 86_400 + 3_661);
         assert_eq!(r.counting_since, "2025-12-01T01:01:01Z");
-        assert_eq!(r.days["2025-12-01"]["build"], Counts { ok: 1, failed: 1, refused: 0, abandoned: 0 });
-        assert_eq!(r.days["2025-12-01"]["test"], Counts { ok: 0, failed: 0, refused: 1, abandoned: 0 });
+        assert_eq!(r.days["2025-12-01"]["build"], Counts { ok: 1, failed: 1, ..Counts::default() });
+        assert_eq!(r.days["2025-12-01"]["test"], Counts { refused: 1, ..Counts::default() });
         assert_eq!(r.days["2025-12-02"]["build"].abandoned, 1);
-        assert_eq!(r.totals["build"], Counts { ok: 1, failed: 1, refused: 0, abandoned: 1 });
+        assert_eq!(r.totals["build"], Counts { ok: 1, failed: 1, abandoned: 1, ..Counts::default() });
+    }
+
+    #[test]
+    fn a_pending_event_counts_once_finished_or_abandoned() {
+        let before = today(Event::Probe);
+        Pending::new(Event::Probe).finish(Outcome::Ok);
+        Pending::new(Event::Probe).finish(Outcome::Invalid);
+        drop(Pending::new(Event::Probe));
+        let after = today(Event::Probe);
+        assert_eq!(after.ok - before.ok, 1);
+        assert_eq!(after.invalid - before.invalid, 1);
+        assert_eq!(after.abandoned - before.abandoned, 1);
+        assert_eq!(after.failed + after.refused, before.failed + before.refused);
     }
 
     #[test]

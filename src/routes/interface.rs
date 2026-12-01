@@ -33,13 +33,13 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
     let clean_network: String = req.network.chars().filter(|c| c.is_alphanumeric()).collect();
     let clean_contract_id: String = req.contract.chars().filter(|c| c.is_alphanumeric()).collect();
     let Some(network) = InterfaceNetwork::from_name(&clean_network) else {
-        stats::record(stats::Event::Interface, stats::Outcome::Refused);
+        stats::record(stats::Event::Interface, stats::Outcome::Invalid);
         return HttpResponse::BadRequest()
             .content_type("text/plain; charset=utf-8")
             .body("Interface Errors: \nUnknown network.\n");
     };
     if clean_contract_id.len() != 56 {
-        stats::record(stats::Event::Interface, stats::Outcome::Refused);
+        stats::record(stats::Event::Interface, stats::Outcome::Invalid);
         return HttpResponse::BadRequest()
             .content_type("text/plain; charset=utf-8")
             .body("Interface Errors: \nThat is not a contract id.\n");

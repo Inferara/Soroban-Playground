@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::ai_limits::{month_key, now_unix, AiLimitConfig, AiLimits, AiPermit, Refusal};
+use crate::stats::{Event, Outcome, Pending};
 use crate::routes::mcp::{
     bearer_hash, delete_project_file_for_user, list_project_files_for_user,
     move_project_file_for_user, project_snapshot_for_user, project_summaries_for_user,
@@ -219,41 +220,52 @@ pub async fn assistant(
     ai_state: Data<AiState>,
     body: web::Json<AssistantRequest>,
 ) -> impl Responder {
+    // Counted in the usage counts (src/stats.rs) as the request ends; once the request is
+    // admitted, run_assistant_task takes it over.
+    let pending = Pending::new(Event::AiRequest);
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
-        Err(response) => return response,
+        Err(response) => {
+            pending.finish(Outcome::Invalid);
+            return response;
+        }
     };
     let message = body.message.trim().to_string();
-    if message.is_empty() {
-        return HttpResponse::BadRequest().json(json!({ "error": "Message is required" }));
-    }
-    if message.len() > MAX_USER_MESSAGE_BYTES {
-        return HttpResponse::BadRequest().json(json!({ "error": "Message is too large" }));
-    }
-    if body.session_id.trim().len() < 8 {
-        return HttpResponse::BadRequest().json(json!({ "error": "session_id is required" }));
-    }
-    if body.active_workspace_id.trim().is_empty() {
-        return HttpResponse::BadRequest()
-            .json(json!({ "error": "active_workspace_id is required" }));
+    let invalid = if message.is_empty() {
+        Some("Message is required")
+    } else if message.len() > MAX_USER_MESSAGE_BYTES {
+        Some("Message is too large")
+    } else if body.session_id.trim().len() < 8 {
+        Some("session_id is required")
+    } else if body.active_workspace_id.trim().is_empty() {
+        Some("active_workspace_id is required")
+    } else {
+        None
+    };
+    if let Some(error) = invalid {
+        pending.finish(Outcome::Invalid);
+        return HttpResponse::BadRequest().json(json!({ "error": error }));
     }
 
     let provider = ai_state.provider;
     if let Some(reason) = ai_state.not_set_up() {
         tracing::warn!("AI assistant: {reason}");
+        pending.finish(Outcome::Refused);
         return HttpResponse::ServiceUnavailable().json(json!({ "error": NOT_SET_UP, "code": "ai_not_set_up" }));
     }
     let api_key = match env::var(provider.key_variable()) {
         // Trimmed: a key pasted into a Secret often brings a newline along.
         Ok(key) if !key.trim().is_empty() => key.trim().to_string(),
         _ => {
+            pending.finish(Outcome::Refused);
             return HttpResponse::ServiceUnavailable()
-                .json(json!({ "error": NOT_SET_UP, "code": "ai_not_set_up" }))
+                .json(json!({ "error": NOT_SET_UP, "code": "ai_not_set_up" }));
         }
     };
 
     let active_workspace_id = body.active_workspace_id.trim().to_string();
     if let Err(error) = project_snapshot_for_user(&mcp_state, &user_key, &active_workspace_id) {
+        pending.finish(Outcome::Invalid);
         return HttpResponse::NotFound().json(json!({ "error": error }));
     }
 
@@ -261,6 +273,7 @@ pub async fn assistant(
         Ok(client) => client,
         Err(error) => {
             tracing::warn!("AI assistant: {error}");
+            pending.finish(Outcome::Failed);
             return HttpResponse::ServiceUnavailable()
                 .json(json!({ "error": SERVICE_FAILED, "code": "ai_service_failed" }));
         }
@@ -275,7 +288,7 @@ pub async fn assistant(
     let permit = match ai_state.limits.admit(&queue_client, now_unix()) {
         Ok(permit) => permit,
         Err(refusal) => {
-            crate::stats::record(crate::stats::Event::AiRequest, crate::stats::Outcome::Refused);
+            pending.finish(Outcome::Refused);
             return refusal_response(&refusal);
         }
     };
@@ -285,6 +298,7 @@ pub async fn assistant(
     let limits = Arc::clone(&ai_state.limits);
     tokio::spawn(async move {
         run_assistant_task(
+            pending,
             tx,
             mcp_state,
             limits,
@@ -309,6 +323,9 @@ pub async fn assistant(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_assistant_task(
+    // Counted when the request ends; dropped unfinished (the page went away), it counts as
+    // abandoned.
+    pending: Pending,
     tx: mpsc::UnboundedSender<Bytes>,
     mcp_state: Data<McpState>,
     limits: Arc<AiLimits>,
@@ -332,6 +349,7 @@ async fn run_assistant_task(
         Ok(project) => project,
         Err(error) => {
             send_event(&tx, "error", json!({ "message": error }));
+            pending.finish(Outcome::Invalid);
             return;
         }
     };
@@ -363,6 +381,7 @@ async fn run_assistant_task(
         // it is reached.
         if let Err(refusal) = limits.may_call(now_unix()) {
             send_event(&tx, "error", json!({ "message": refusal.message(), "code": refusal.code() }));
+            pending.finish(Outcome::Refused);
             return;
         }
         send_event(&tx, "status", json!({ "message": "Thinking" }));
@@ -378,12 +397,14 @@ async fn run_assistant_task(
                 tracing::warn!("AI assistant: the provider refused a call for lack of credit (HTTP 402)");
                 let refusal = Refusal::BudgetReached { retry_after: 0 };
                 send_event(&tx, "error", json!({ "message": refusal.message(), "code": refusal.code() }));
+                pending.finish(Outcome::Refused);
                 return;
             }
             Err(CallError::Busy) => {
                 tracing::warn!("AI assistant: the provider is at its own limit (HTTP 429)");
                 let refusal = Refusal::Busy { retry_after: PROVIDER_BUSY_RETRY_SECS };
                 send_event(&tx, "error", json!({ "message": refusal.message(), "code": refusal.code() }));
+                pending.finish(Outcome::Refused);
                 return;
             }
             Err(CallError::Failed { error, billed }) => {
@@ -394,6 +415,7 @@ async fn run_assistant_task(
                     tracing::warn!("AI assistant: {error}");
                 }
                 send_event(&tx, "error", json!({ "message": SERVICE_FAILED, "code": "ai_service_failed" }));
+                pending.finish(Outcome::Failed);
                 return;
             }
         };
@@ -423,6 +445,7 @@ async fn run_assistant_task(
         if tool_calls.is_empty() {
             send_event(&tx, "assistant_message", json!({ "message": content }));
             send_event(&tx, "complete", json!({ "message": "Done" }));
+            pending.finish(Outcome::Ok);
             return;
         }
 
@@ -437,6 +460,7 @@ async fn run_assistant_task(
                     "error",
                     json!({ "message": "Tool call limit exceeded" }),
                 );
+                pending.finish(Outcome::Failed);
                 return;
             }
             let tool_name = tool_call.function.name.clone();
@@ -484,6 +508,7 @@ async fn run_assistant_task(
         "error",
         json!({ "message": "Assistant reached the model turn limit before finishing" }),
     );
+    pending.finish(Outcome::Failed);
 }
 
 async fn call_model(
@@ -1020,17 +1045,6 @@ async fn unless_gone<T>(tx: &mpsc::UnboundedSender<Bytes>, work: impl Future<Out
 }
 
 fn send_event(tx: &mpsc::UnboundedSender<Bytes>, event: &str, data: Value) {
-    // Usage counts (src/stats.rs): a request ends with "complete" or "error"; errors with a
-    // limit code are refusals, the rest are failures.
-    match event {
-        "complete" => crate::stats::record(crate::stats::Event::AiRequest, crate::stats::Outcome::Ok),
-        "error" => {
-            let code = data.get("code").and_then(Value::as_str).unwrap_or("ai_service_failed");
-            let outcome = if code == "ai_service_failed" { crate::stats::Outcome::Failed } else { crate::stats::Outcome::Refused };
-            crate::stats::record(crate::stats::Event::AiRequest, outcome);
-        }
-        _ => {}
-    }
     let line = json!({ "event": event, "data": data }).to_string() + "\n";
     let _ = tx.send(Bytes::from(line));
 }
