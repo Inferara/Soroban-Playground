@@ -244,7 +244,8 @@ pub async fn assistant(
         return HttpResponse::ServiceUnavailable().json(json!({ "error": NOT_SET_UP, "code": "ai_not_set_up" }));
     }
     let api_key = match env::var(provider.key_variable()) {
-        Ok(key) if !key.trim().is_empty() => key,
+        // Trimmed: a key pasted into a Secret often brings a newline along.
+        Ok(key) if !key.trim().is_empty() => key.trim().to_string(),
         _ => {
             return HttpResponse::ServiceUnavailable()
                 .json(json!({ "error": NOT_SET_UP, "code": "ai_not_set_up" }))
