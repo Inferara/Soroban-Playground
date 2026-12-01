@@ -161,17 +161,25 @@ fn check_version(sent: Option<&str>, min: Option<Version>, command: &str) -> Opt
     ))
 }
 
-/// The setup command for this server, for messages: the package address as the client reached us.
-fn setup_command(req: &HttpRequest) -> String {
+/// The setup command with the package at `path`, at this server's address as the client
+/// reached it: scheme and host from the request, which behind the ingress come from its
+/// forwarded headers (Forwarded, X-Forwarded-Proto, X-Forwarded-Host).
+fn command_for(req: &HttpRequest, path: &str) -> String {
     let info = req.connection_info();
-    let path = current_path().unwrap_or_else(|| "/mcp/soropg-mcp.tgz".to_string());
     format!("npx -y --package={}://{}{} soropg-mcp", info.scheme(), info.host(), path)
+}
+
+/// The setup command for this server, as /api/features gives it (`mcpSetupCommand`, so the
+/// address the refusal names can be checked on a live server); None without a package.
+pub fn setup_command(req: &HttpRequest) -> Option<String> {
+    current_path().map(|path| command_for(req, &path))
 }
 
 /// For the MCP API routes the package calls: refuse a package older than MCP_MIN_VERSION.
 pub fn require_supported_client(req: &HttpRequest) -> Result<(), HttpResponse> {
     let sent = req.headers().get(VERSION_HEADER).and_then(|value| value.to_str().ok());
-    match check_version(sent, *MIN_VERSION, &setup_command(req)) {
+    let command = setup_command(req).unwrap_or_else(|| command_for(req, "/mcp/soropg-mcp.tgz"));
+    match check_version(sent, *MIN_VERSION, &command) {
         None => Ok(()),
         Some(message) => Err(HttpResponse::build(StatusCode::UPGRADE_REQUIRED).json(serde_json::json!({ "error": message }))),
     }
@@ -264,6 +272,27 @@ mod tests {
         assert!(check(unversioned, Some("0.2.0")).unwrap_err().contains("unknown"));
         assert!(check(Err("bad".into()), None).unwrap_err().contains("can't be served"));
         assert_eq!(check(Ok(None), None), Ok(()), "no package and no minimum: MCP setup just has no command");
+    }
+
+    #[test]
+    fn the_command_names_the_address_the_client_used_behind_the_ingress() {
+        use actix_web::test::TestRequest;
+        let path = "/mcp/soropg-mcp-0123456789ab.tgz";
+        let behind_ingress = TestRequest::default()
+            .insert_header(("Host", "ide.example"))
+            .insert_header(("X-Forwarded-Proto", "https"))
+            .to_http_request();
+        assert_eq!(
+            command_for(&behind_ingress, path),
+            "npx -y --package=https://ide.example/mcp/soropg-mcp-0123456789ab.tgz soropg-mcp"
+        );
+        let forwarded = TestRequest::default()
+            .insert_header(("Host", "internal:8080"))
+            .insert_header(("Forwarded", "proto=https;host=ide.example"))
+            .to_http_request();
+        assert!(command_for(&forwarded, path).starts_with("npx -y --package=https://ide.example/mcp/"));
+        let direct = TestRequest::default().insert_header(("Host", "127.0.0.1:3003")).to_http_request();
+        assert!(command_for(&direct, path).starts_with("npx -y --package=http://127.0.0.1:3003/mcp/"));
     }
 
     #[test]
