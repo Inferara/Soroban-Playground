@@ -338,9 +338,22 @@ cargo = open("frontend/templates/Cargo.toml", encoding="utf-8").read()
 lib = open("frontend/templates/scout-check/lib.rs", encoding="utf-8").read()
 print(json.dumps({"files": {"Cargo.toml": cargo, "src/lib.rs": lib}}))
 ') > "$scout_request"
-if ! curl -sS --max-time 900 -X POST "$url/scout-audit" -H "Content-Type: application/json" \
-        --data-binary @- < "$scout_request" > "$scout_report"; then
-    fail "Scout on the known-bad contract: no answer from $url/scout-audit"
+scout_run() {
+    curl -sS --max-time 900 -X POST "$url/scout-audit" -H "Content-Type: application/json" \
+        --data-binary @- < "$scout_request" > "$scout_report"
+}
+scout_run
+scout_exit=$?
+# curl exit 18 is a stream cut short. A network path between here and the IDE has cut long
+# streams at times (2026-12-01), so a cut stream gets one more try, said out loud. Any other
+# failure, or a second cut, fails the check.
+if [ "$scout_exit" -eq 18 ]; then
+    note "Scout: the stream from $url/scout-audit was cut (curl exit 18); trying once more"
+    scout_run
+    scout_exit=$?
+fi
+if [ "$scout_exit" -ne 0 ]; then
+    fail "Scout on the known-bad contract: no answer from $url/scout-audit (curl exit $scout_exit)"
 elif sh "$repo/scripts/scout-check.sh" "$repo/frontend/templates/scout-check/expected.txt" "$scout_report" >/dev/null; then
     pass "Scout reports $(tr -d '\r' < "$repo/frontend/templates/scout-check/expected.txt" | tr '\n' ' ')on the known-bad contract"
 else
