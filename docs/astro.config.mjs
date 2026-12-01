@@ -38,6 +38,7 @@ export default defineConfig({
 						{ label: 'AI Assistants', slug: 'ai' },
 						{ label: 'Wallets and Networks', slug: 'wallets-and-networks' },
 						{ label: 'Share and Import Projects', slug: 'share-and-import' },
+						{ label: 'Continue Locally', slug: 'continue-locally' },
 					],
 				},
 				{

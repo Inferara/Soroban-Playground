@@ -25,6 +25,7 @@ const LEGACY_SCRIPTS = [
   './js/editor-init.js?v=0.8.2',
   './js/console-utils.js?v=0.8.2',
   './js/portal-links.js?v=0.8.2',
+  './js/github-publish.js?v=0.8.2',
   './js/build-test.js?v=0.8.2',
   './js/explore.js?v=0.8.2',
   './js/network-settings.js?v=0.8.2',

@@ -148,6 +148,8 @@ async function init() {
     });
   }
 
+  setupGithubPublish();
+
   const fileInput = document.getElementById('workspace-file-input');
   const folderInput = document.getElementById('workspace-folder-input');
   const uploadFilesButton = document.getElementById('upload-workspace-files');

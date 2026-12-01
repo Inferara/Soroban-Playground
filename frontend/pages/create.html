@@ -31,6 +31,20 @@
                           <button id="import-github-workspace" class="ws-action-btn ws-action-btn-sm ws-import-btn"><i class="fa-brands fa-github"></i> Import</button>
                         </div>
                       </div>
+                      <div class="ws-import-group">
+                        <button id="ws-publish-toggle" class="ws-action-btn ws-action-btn-sm" title="Publish to GitHub"><i class="fas fa-code-branch"></i></button>
+                        <form id="ws-publish-popover" class="ws-import-popover ws-publish-popover" autocomplete="off">
+                          <div class="ws-publish-title">Publish this workspace to GitHub</div>
+                          <label class="ws-publish-choice"><input type="radio" name="ws-publish-mode" value="new" checked /> New repository</label>
+                          <input type="text" id="ws-publish-repo-name" placeholder="repository name, e.g. my-vault" spellcheck="false" />
+                          <label class="ws-publish-choice"><input type="checkbox" id="ws-publish-private" checked /> Private</label>
+                          <label class="ws-publish-choice"><input type="radio" name="ws-publish-mode" value="existing" /> Existing repository</label>
+                          <input type="text" id="ws-publish-repo-full" placeholder="owner/repository" spellcheck="false" disabled />
+                          <input type="password" id="ws-publish-token" placeholder="GitHub token" autocomplete="off" spellcheck="false" />
+                          <p class="ws-publish-note">Use a fine-grained token with read and write access to repository contents (and, for a new repository, to administration). Your browser sends it only to api.github.com: it isn't stored or sent to this IDE. See <a href="/docs/continue-locally/" target="_blank" rel="noopener">Continue Locally</a>.</p>
+                          <button type="submit" id="ws-publish-button" class="ws-action-btn ws-action-btn-sm ws-import-btn"><i class="fa-brands fa-github"></i> Publish</button>
+                        </form>
+                      </div>
                       <button id="delete-workspace" class="ws-action-btn ws-action-btn-sm ws-action-btn-danger" title="Delete Workspace"><i class="fas fa-trash"></i></button>
                     </div>
                   </div>

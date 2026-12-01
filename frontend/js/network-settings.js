@@ -572,7 +572,8 @@ function downloadActiveWorkspaceZip() {
   }
 
   const zipEntries = {};
-  Object.entries(workspace.files).forEach(([filePath, content]) => {
+  // With a .gitignore and a note on continuing locally, unless the project has its own.
+  Object.entries(exportedProjectFiles(workspace.files, { withNote: true })).forEach(([filePath, content]) => {
     zipEntries[filePath] = window.fflate.strToU8(content);
   });
 
