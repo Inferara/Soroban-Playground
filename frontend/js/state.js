@@ -50,6 +50,18 @@ const LEGACY_FILES_STORAGE_KEY = 'soroban-files';
 const WORKSPACE_SCHEMA_VERSION = 1;
 const MCP_API_KEY_STORAGE_KEY = 'soropg-mcp-api-key';
 const MCP_SESSION_STORAGE_KEY = 'soropg-mcp-session-id';
+
+// What the server offers (GET /api/features, src/routes/features.rs), fetched once per page
+// load: optional features, and where this build serves its MCP package.
+let serverFeaturesPromise = null;
+function getServerFeatures() {
+  if (!serverFeaturesPromise) {
+    serverFeaturesPromise = fetch('/api/features', { cache: 'no-store' })
+      .then((response) => (response.ok ? response.json() : {}))
+      .catch(() => ({}));
+  }
+  return serverFeaturesPromise;
+}
 const MCP_HEARTBEAT_MS = 25_000;
 const MCP_POLL_MS = 4_000;
 const MCP_PUBLISH_DEBOUNCE_MS = 1_000;
@@ -196,7 +208,7 @@ const ACADEMY_LESSONS = Object.freeze({
       Object.freeze({
         title: '3. Install the MCP server in your client',
         // The MCP server must talk to this IDE, so the step names its address.
-        body: `Use Node.js 20 or newer and configure your MCP client to run npx -y --package=${window.location.origin}/mcp/soropg-mcp.tgz soropg-mcp with SOROPG_API_URL=${window.location.origin} (this IDE's API URL, also shown in MCP Setup) and SOROPG_API_KEY set to your key. Use the setup docs for your client, reload the client, then ask it to run soropg_list_projects.`,
+        body: `Use Node.js 20 or newer and configure your MCP client with the command MCP Setup shows: it runs the MCP package this IDE serves (its address changes with each IDE update), with SOROPG_API_URL=${window.location.origin} (this IDE's API URL, also shown in MCP Setup) and SOROPG_API_KEY set to your key. Use the setup docs for your client, reload the client, then ask it to run soropg_list_projects.`,
         action: 'Open Setup Docs',
       }),
       Object.freeze({

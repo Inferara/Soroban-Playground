@@ -19,23 +19,23 @@ Primary documentation:
 - HTTP API reference: /docs/reference/http-api/
 
 MCP server:
-- Source: https://github.com/jamesbachini/Soroban-Playground/tree/main/mcp
+- Source: https://github.com/Inferara/Soroban-Playground/tree/main/mcp (served by the IDE as a package: the exact address is `mcpPackage` in `<IDE address>/api/features`, and changes with each IDE update)
 - Local package path after cloning: `mcp/`
 - Skill/instructions file: `mcp/skill.md`
 - Runtime: Node.js 20 or newer.
 - Transport: stdio.
-- Package: `soropg-mcp`, served by the IDE at `/mcp/soropg-mcp.tgz` and started with `npx --package=<IDE address>/mcp/soropg-mcp.tgz soropg-mcp` by the MCP client. Not the `soropg-mcp` package on the npm registry, which is a separate build for a different server.
+- Package: `soropg-mcp`, served by the IDE at the address in `mcpPackage` of `<IDE address>/api/features` (it changes with each IDE update; `npx` keeps the first install of an address, so update the MCP config after an IDE update), and started with `npx -y --package=<IDE address><mcpPackage> soropg-mcp` by the MCP client. Not the `soropg-mcp` package on the npm registry, which is a separate build for a different server.
 - Purpose: connect Claude Code, Codex, Claude Desktop, Cursor, Windsurf, VS Code, or another MCP-compatible client to the user's open SoroPG browser workspace.
-- The published package does not need a local Soroban Playground clone and does not need to run from the repository.
+- The package the IDE serves does not need a local Soroban Playground clone and does not need to run from the repository.
 
 MCP setup summary:
 1. Open SoroPG in a browser.
 2. Open the AI Assisted Development tab, then MCP Setup.
 3. Generate a User API Key and keep the browser tab open while the assistant is connected.
-4. Run a quick npx check if you want to confirm Node can start the published MCP server:
+4. Run a quick npx check if you want to confirm Node can start the IDE's MCP server:
 
 ```bash
-npx -y --package=https://your-ide-address/mcp/soropg-mcp.tgz soropg-mcp --help
+npx -y --package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz soropg-mcp --help
 ```
 
 You do not need to keep this command running. The MCP client starts `soropg-mcp` from its config.
@@ -60,7 +60,7 @@ Generic MCP client config:
     "soropg": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp.tgz", "soropg-mcp"],
+      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz", "soropg-mcp"],
       "env": {
         "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "the-key-from-the-soropg-ai-tab"
@@ -76,7 +76,7 @@ Claude Code example:
 claude mcp add --transport stdio --scope user \
   --env SOROPG_API_URL=https://your-ide-address \
   --env SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
-  soropg -- npx -y --package=https://your-ide-address/mcp/soropg-mcp.tgz soropg-mcp
+  soropg -- npx -y --package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz soropg-mcp
 ```
 
 Codex `~/.codex/config.toml` example:
@@ -84,7 +84,7 @@ Codex `~/.codex/config.toml` example:
 ```toml
 [mcp_servers.soropg]
 command = "npx"
-args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp.tgz", "soropg-mcp"]
+args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz", "soropg-mcp"]
 env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
 ```
 

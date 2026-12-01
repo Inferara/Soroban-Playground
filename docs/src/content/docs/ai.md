@@ -17,14 +17,16 @@ Keep the SoroPG tab open while your assistant is connected.
 
 ## Which package
 
-Use the package the IDE itself serves, at `/mcp/soropg-mcp.tgz` on the IDE's address (for example `https://your-ide-address/mcp/soropg-mcp.tgz`). It is built from this IDE's source for this IDE's API. The `soropg-mcp` package on the npm registry is a separate build, made for a different server.
+Use the package the IDE itself serves. It is built from this IDE's source for this IDE's API; the `soropg-mcp` package on the npm registry is a separate build, made for a different server.
+
+Its address changes with every IDE update, for example `https://your-ide-address/mcp/soropg-mcp-BUILD.tgz`, where `BUILD` names the build. Copy the exact command from **AI > MCP Setup** in the IDE, which always shows the current address (the IDE also reports it at `/api/features`, as `mcpPackage`). After the IDE is updated, copy the command again and replace the address in your MCP config: `npx` keeps the first install it made for an address, so the old address keeps starting the old build.
 
 ## Quick check
 
 Run this once in a terminal to make sure npm can start the MCP server:
 
 ```bash
-npx -y --package=https://your-ide-address/mcp/soropg-mcp.tgz soropg-mcp --help
+npx -y --package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz soropg-mcp --help
 ```
 
 You do not need to keep this command running. Your AI assistant will start `soropg-mcp` from its MCP config.
@@ -36,7 +38,7 @@ Open `~/.codex/config.toml` and add:
 ```toml
 [mcp_servers.soropg]
 command = "npx"
-args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp.tgz", "soropg-mcp"]
+args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz", "soropg-mcp"]
 env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "paste-your-soropg-api-key-here" }
 ```
 
@@ -51,7 +53,7 @@ Add this MCP server to your Claude Code config:
   "mcpServers": {
     "soropg": {
       "command": "npx",
-      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp.tgz", "soropg-mcp"],
+      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz", "soropg-mcp"],
       "env": {
         "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "paste-your-soropg-api-key-here"
@@ -88,7 +90,7 @@ The assistant can only reach workspaces exposed through your active SoroPG brows
 If the assistant cannot connect, run:
 
 ```bash
-npx -y --package=https://your-ide-address/mcp/soropg-mcp.tgz soropg-mcp --help
+npx -y --package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz soropg-mcp --help
 ```
 
 If that fails, install or update Node.js.

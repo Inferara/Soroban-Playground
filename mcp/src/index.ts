@@ -14,8 +14,10 @@ function printHelp() {
   console.log(`SoroPG MCP Server
 
 Usage:
-  soropg-mcp
-  npx soropg-mcp
+  npx -y --package=<IDE address>/mcp/soropg-mcp-<build>.tgz soropg-mcp
+
+Copy the exact command from AI > MCP Setup in your IDE: the package address changes with
+each IDE update.
 
 Environment:
   SOROPG_API_KEY      Required API key from the SoroPG AI / MCP settings panel.

@@ -12,39 +12,23 @@ AI coding agent -> local MCP server over stdio -> SoroPG API -> open browser IDE
 
 It does not clone, mirror, or write a local project directory. The source of truth is the user's SoroPG browser workspace.
 
-Source repository:
-- https://github.com/jamesbachini/Soroban-Playground
-
-MCP package directory:
-- https://github.com/jamesbachini/Soroban-Playground/tree/main/mcp
+Where the server comes from:
+- The IDE serves it as a package. Its address is `mcpPackage` in `<IDE address>/api/features` (for example `/mcp/soropg-mcp-BUILD.tgz`), and the IDE's AI > MCP Setup panel shows the full command. Don't use the `soropg-mcp` package from the npm registry, or a build from another repository: those are separate builds, made for a different server.
+- Source: https://github.com/Inferara/Soroban-Playground/tree/main/mcp
 
 Runtime requirement:
 - Node.js 20 or newer.
 
-## Install The Server
+## Start The Server
 
-If the repository is not already available locally:
-
-```bash
-git clone https://github.com/jamesbachini/Soroban-Playground.git
-cd Soroban-Playground/mcp
-npm install
-npm run build
-```
-
-If the repository already exists locally:
+The MCP client starts it; nothing needs to be cloned or built:
 
 ```bash
-cd /absolute/path/to/Soroban-Playground/mcp
-npm install
-npm run build
+npx -y --package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz soropg-mcp
 ```
 
-The built MCP server entrypoint is:
-
-```text
-/absolute/path/to/Soroban-Playground/mcp/dist/index.js
-```
+Replace the address with the one the IDE gives. After the IDE is updated, use the new address:
+`npx` keeps the first install it made for an address.
 
 ## Get The Browser API Key
 
@@ -84,8 +68,8 @@ Generic MCP JSON:
   "mcpServers": {
     "soropg": {
       "type": "stdio",
-      "command": "node",
-      "args": ["/absolute/path/to/Soroban-Playground/mcp/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz", "soropg-mcp"],
       "env": {
         "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "the-key-from-the-soropg-ai-tab"
@@ -101,15 +85,15 @@ Claude Code:
 claude mcp add --transport stdio --scope user \
   --env SOROPG_API_URL=https://your-ide-address \
   --env SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
-  soropg -- node /absolute/path/to/Soroban-Playground/mcp/dist/index.js
+  soropg -- npx -y --package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz soropg-mcp
 ```
 
 Codex `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.soropg]
-command = "node"
-args = ["/absolute/path/to/Soroban-Playground/mcp/dist/index.js"]
+command = "npx"
+args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz", "soropg-mcp"]
 env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
 ```
 
@@ -118,7 +102,7 @@ Environment-variable launch:
 ```bash
 SOROPG_API_URL=https://your-ide-address \
 SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
-node /absolute/path/to/Soroban-Playground/mcp/dist/index.js
+npx -y --package=https://your-ide-address/mcp/soropg-mcp-BUILD.tgz soropg-mcp
 ```
 
 File config alternative:
@@ -199,8 +183,8 @@ If no workspaces are listed:
 
 If the server fails to start:
 - Confirm Node.js is version 20 or newer.
-- Run `npm install` and `npm run build` in `Soroban-Playground/mcp`.
-- Confirm the MCP client points to `mcp/dist/index.js`, not `src/index.ts`.
+- Run the command from the IDE's AI > MCP Setup panel with `--help` added, to check that Node can start it.
+- After an IDE update, take the new command from that panel: the package address changes.
 
 If a command fails:
 - Read the command output from `soropg_run_command`.

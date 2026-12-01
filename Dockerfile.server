@@ -58,7 +58,8 @@ RUN chmod 0755 /usr/local/bin/soropg-start \
 # The commit the image was built from (the publish workflow passes it), so a running deployment
 # can be checked against it. It also versions the page's own URLs (`v=0.8.2` in the source
 # becomes `v=<first 12 characters of the commit>`), so a deploy changes them and browsers don't
-# keep old scripts; src/cache_headers.rs says how long each may be kept. Last, so a new commit
+# keep old scripts; src/cache_headers.rs says how long each may be kept. The MCP package gets
+# the same version in its file name (src/routes/features.rs says why). Last, so a new commit
 # only changes these small layers.
 ARG SOURCE_COMMIT=unknown
 RUN echo "$SOURCE_COMMIT" > /usr/local/share/soropg-source-commit \
@@ -66,7 +67,8 @@ RUN echo "$SOURCE_COMMIT" > /usr/local/share/soropg-source-commit \
     && versioned="frontend/index.html frontend/js/main.js frontend/js/workspaces.js frontend/js/academy.js" \
     && if printf '%s' "$version" | grep -qE '^[0-9a-f]{12}$'; then \
          sed -i "s/v=0\.8\.2/v=$version/g" $versioned \
-         && ! grep -q 'v=0\.8\.2' $versioned; \
+         && ! grep -q 'v=0\.8\.2' $versioned \
+         && mv frontend/mcp/soropg-mcp.tgz "frontend/mcp/soropg-mcp-$version.tgz"; \
        fi
 USER 10001:10001
 ENV HOME=/tmp \

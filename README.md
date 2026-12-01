@@ -156,11 +156,14 @@ sudo reboot
 ```
 # The soropg-mcp package
 
-The IDE serves its own build of the MCP server at `/mcp/soropg-mcp.tgz`, and every setup
-instruction points there. `scripts/pack-mcp.sh` bundles `mcp/` (installed from its lockfile)
-into one file with its notices and packs it; the server image runs it. Nothing is published to
-the npm registry: the `soropg-mcp` package there is upstream's. To change the server, edit
-`mcp/`, bump `version` in `mcp/package.json`, and run `npm test` there.
+The IDE serves its own build of the MCP server at `/mcp/soropg-mcp-<build>.tgz`, where
+`<build>` is the first 12 characters of the commit the server image was built from, and the AI
+page's setup command names it (from `mcpPackage` in `/api/features`). `npx` keeps the first
+install it made for an address, so every build gets a new address; users copy the new command
+after an update. `scripts/pack-mcp.sh` bundles `mcp/` (installed from its lockfile) into one file
+with its notices and packs it; the server image runs it. Nothing is published to the npm
+registry: the `soropg-mcp` package there is upstream's. To change the server, edit `mcp/` and
+run `npm test` there.
 
 ## Common Errors
 

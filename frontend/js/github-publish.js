@@ -301,13 +301,7 @@ async function setupGithubPublish() {
   const popover = document.getElementById('ws-publish-popover');
   if (!group || !toggle || !popover) return;
 
-  let enabled = false;
-  try {
-    const response = await fetch('/api/features', { cache: 'no-store' });
-    enabled = response.ok && (await response.json()).githubPublish === true;
-  } catch (error) {
-    enabled = false;
-  }
+  const enabled = (await getServerFeatures()).githubPublish === true;
   if (!enabled) return;
   group.hidden = false;
 

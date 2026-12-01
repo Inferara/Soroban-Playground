@@ -213,11 +213,14 @@ function updateMcpConnectionUi(stateOverride = null, detailOverride = '') {
     dot.classList.toggle('error', resolvedState === 'error');
   }
   if (apiUrl) apiUrl.textContent = window.location.origin;
-  // The MCP server comes from this IDE (/mcp/soropg-mcp.tgz, built from this repository), and
-  // has to talk to this IDE, so the command names both.
+  // The MCP server comes from this IDE, built from this repository, and has to talk to this
+  // IDE, so the command names both. The package's address changes with every build (npx keeps
+  // its first install of an address), so it comes from the server (mcpPackagePath).
   const mcpCommand = document.getElementById('mcp-command');
   if (mcpCommand) {
-    mcpCommand.textContent = `SOROPG_API_URL=${window.location.origin} npx -y --package=${window.location.origin}/mcp/soropg-mcp.tgz soropg-mcp`;
+    mcpCommand.textContent = mcpPackagePath
+      ? `SOROPG_API_URL=${window.location.origin} npx -y --package=${window.location.origin}${mcpPackagePath} soropg-mcp`
+      : 'Loading the package address...';
   }
   if (workspaceCount) workspaceCount.textContent = String(workspaces.length);
   if (activeWorkspace) activeWorkspace.textContent = workspace?.name || '-';
@@ -234,8 +237,17 @@ function refreshMcpSettingsUi() {
   }
 }
 
+// Where this IDE serves its MCP package (GET /api/features), once known.
+let mcpPackagePath = null;
+
 function setupMcpSettings() {
   refreshMcpSettingsUi();
+  getServerFeatures().then((features) => {
+    if (typeof features.mcpPackage === 'string' && /^\/mcp\/soropg-mcp(-[0-9a-f]{12})?\.tgz$/.test(features.mcpPackage)) {
+      mcpPackagePath = features.mcpPackage;
+      refreshMcpSettingsUi();
+    }
+  });
 
   const generateButton = document.getElementById('generate-mcp-key');
   if (generateButton) {
