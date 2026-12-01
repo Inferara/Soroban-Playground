@@ -21,7 +21,6 @@ target/
 # Added by cargo
 
 /target
-frontend/bundles/js-stellar-sdk/
 
 # Third-party browser libraries, put there by scripts/vendor-frontend.sh
 frontend/vendor/
