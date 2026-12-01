@@ -214,14 +214,18 @@ function updateMcpConnectionUi(stateOverride = null, detailOverride = '') {
   }
   if (apiUrl) apiUrl.textContent = window.location.origin;
   // The MCP server comes from this IDE, built from this repository, and has to talk to this
-  // IDE, so the command names both. The package's address changes with every build (npx keeps
-  // its first install of an address), so it comes from the server (mcpPackagePath).
+  // IDE, so the command names both. The package's address changes when the package does, so it
+  // comes from the server (mcpPackagePath). Without it there's no command to copy.
   const mcpCommand = document.getElementById('mcp-command');
   if (mcpCommand) {
     mcpCommand.textContent = mcpPackagePath
       ? `SOROPG_API_URL=${window.location.origin} npx -y --package=${window.location.origin}${mcpPackagePath} soropg-mcp`
-      : 'Loading the package address...';
+      : mcpPackageMissing
+        ? "Couldn't get the MCP package's address from this IDE. Reload the page to try again."
+        : 'Loading the package address...';
   }
+  const copyCommand = document.querySelector('[data-copy-target="mcp-command"]');
+  if (copyCommand) copyCommand.disabled = !mcpPackagePath;
   if (workspaceCount) workspaceCount.textContent = String(workspaces.length);
   if (activeWorkspace) activeWorkspace.textContent = workspace?.name || '-';
   if (lastSync) lastSync.textContent = formatMcpTime(mcpLastSyncAt);
@@ -237,16 +241,20 @@ function refreshMcpSettingsUi() {
   }
 }
 
-// Where this IDE serves its MCP package (GET /api/features), once known.
+// Where this IDE serves its MCP package (GET /api/features), once known; or that it couldn't
+// be had (the request failed, or this IDE has no package).
 let mcpPackagePath = null;
+let mcpPackageMissing = false;
 
 function setupMcpSettings() {
   refreshMcpSettingsUi();
   getServerFeatures().then((features) => {
     if (typeof features.mcpPackage === 'string' && /^\/mcp\/soropg-mcp(-[0-9a-f]{12})?\.tgz$/.test(features.mcpPackage)) {
       mcpPackagePath = features.mcpPackage;
-      refreshMcpSettingsUi();
+    } else {
+      mcpPackageMissing = true;
     }
+    refreshMcpSettingsUi();
   });
 
   const generateButton = document.getElementById('generate-mcp-key');

@@ -49,7 +49,7 @@ jobs:
       - name: Pack as the IDE serves it
         run: |
           sh ../scripts/pack-mcp.sh "$RUNNER_TEMP/mcp-out"
-          tar -xzf "$RUNNER_TEMP/mcp-out/soropg-mcp.tgz" -C "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP"/mcp-out/soropg-mcp-*.tgz -C "$RUNNER_TEMP"
           ! out=$(SOROPG_API_URL= SOROPG_CONFIG=/nonexistent node "$RUNNER_TEMP/package/soropg-mcp.mjs" 2>&1 < /dev/null)
           printf '%s\n' "$out" | grep -q 'Set SOROPG_API_URL'
 

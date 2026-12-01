@@ -799,6 +799,9 @@ pub async fn browser_changes(
 
 #[get("/api/mcp/v1/projects")]
 pub async fn list_projects(req: HttpRequest, state: Data<McpState>) -> impl Responder {
+    if let Err(response) = crate::mcp_package::require_supported_client(&req) {
+        return response;
+    }
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => return response,
@@ -834,6 +837,9 @@ pub async fn get_project(
     state: Data<McpState>,
     path: web::Path<String>,
 ) -> impl Responder {
+    if let Err(response) = crate::mcp_package::require_supported_client(&req) {
+        return response;
+    }
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => return response,
@@ -869,6 +875,9 @@ pub async fn list_files(
     state: Data<McpState>,
     path: web::Path<String>,
 ) -> impl Responder {
+    if let Err(response) = crate::mcp_package::require_supported_client(&req) {
+        return response;
+    }
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => return response,
@@ -916,6 +925,9 @@ pub async fn read_file(
     path: web::Path<String>,
     query: web::Query<FileQuery>,
 ) -> impl Responder {
+    if let Err(response) = crate::mcp_package::require_supported_client(&req) {
+        return response;
+    }
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => return response,
@@ -964,6 +976,9 @@ pub async fn upsert_file(
     path: web::Path<String>,
     body: web::Json<UpsertFileRequest>,
 ) -> impl Responder {
+    if let Err(response) = crate::mcp_package::require_supported_client(&req) {
+        return response;
+    }
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => return response,
@@ -1020,6 +1035,9 @@ pub async fn delete_file(
     path: web::Path<String>,
     query: web::Query<FileQuery>,
 ) -> impl Responder {
+    if let Err(response) = crate::mcp_package::require_supported_client(&req) {
+        return response;
+    }
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => return response,
@@ -1066,6 +1084,9 @@ pub async fn move_file(
     path: web::Path<String>,
     body: web::Json<MoveFileRequest>,
 ) -> impl Responder {
+    if let Err(response) = crate::mcp_package::require_supported_client(&req) {
+        return response;
+    }
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => return response,
@@ -1117,6 +1138,9 @@ pub async fn run_command(
     path: web::Path<String>,
     body: web::Json<RunCommandRequest>,
 ) -> impl Responder {
+    if let Err(response) = crate::mcp_package::require_supported_client(&req) {
+        return response;
+    }
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => return response,

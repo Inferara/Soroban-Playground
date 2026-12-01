@@ -1,7 +1,9 @@
 #!/bin/sh
-# Packs this repository's MCP server (mcp/) as the tarball the IDE serves at
-# /mcp/soropg-mcp.tgz, so users run our build with `npx -y --package=<IDE>/mcp/soropg-mcp.tgz
-# soropg-mcp` rather than the soropg-mcp package on npm, which is upstream's.
+# Packs this repository's MCP server (mcp/) as the tarball the IDE serves, so users run our
+# build with `npx -y --package=<IDE>/mcp/soropg-mcp-<hash>.tgz soropg-mcp` rather than the
+# soropg-mcp package on npm, which is upstream's. The file is named after its own content (the
+# first 12 hex characters of its sha256): the same mcp/ gives the same bytes and so the same
+# name, and src/mcp_package.rs says why that matters.
 #
 # The server and its dependencies (installed from mcp/package-lock.json, no install scripts)
 # are bundled into one file, so the package has nothing to install and starts quickly. Its
@@ -46,5 +48,6 @@ require("fs").writeFileSync(process.argv[2], JSON.stringify(pkg, null, 2) + "\n"
 ' "$mcp/package.json" "$pkg/package.json"
 
 (cd "$pkg" && npm pack --ignore-scripts --silent --pack-destination "$work" >/dev/null)
-mv "$work"/soropg-mcp-*.tgz "$out/soropg-mcp.tgz"
-echo "packed $(tar -tzf "$out/soropg-mcp.tgz" | tr '\n' ' ')into $out/soropg-mcp.tgz"
+hash=$(sha256sum "$work"/soropg-mcp-*.tgz | cut -c1-12)
+mv "$work"/soropg-mcp-*.tgz "$out/soropg-mcp-$hash.tgz"
+echo "packed $(tar -tzf "$out/soropg-mcp-$hash.tgz" | tr '\n' ' ')into $out/soropg-mcp-$hash.tgz"

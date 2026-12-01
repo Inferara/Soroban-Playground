@@ -156,12 +156,14 @@ sudo reboot
 ```
 # The soropg-mcp package
 
-The IDE serves its own build of the MCP server at `/mcp/soropg-mcp-<build>.tgz`, where
-`<build>` is the first 12 characters of the commit the server image was built from, and the AI
-page's setup command names it (from `mcpPackage` in `/api/features`). `npx` keeps the first
-install it made for an address, so every build gets a new address; users copy the new command
-after an update. `scripts/pack-mcp.sh` bundles `mcp/` (installed from its lockfile) into one file
-with its notices and packs it; the server image runs it. Nothing is published to the npm
+The IDE serves its own build of the MCP server at `/mcp/soropg-mcp-<hash>.tgz`, named after
+the package's own content, and the AI page's setup command names it (from `mcpPackage` in
+`/api/features`). Earlier package addresses keep answering, with the current package, so no
+deploy stops a configured client (`npx` keeps running what it installed first). To make users
+move to a newer MCP server, set `MCP_MIN_VERSION` on the server: the MCP API then refuses older
+packages with a message that contains the command to use (`src/mcp_package.rs`).
+`scripts/pack-mcp.sh` bundles `mcp/` (installed from its lockfile) into one file with its
+notices and packs it; the server image runs it. Nothing is published to the npm
 registry: the `soropg-mcp` package there is upstream's. To change the server, edit `mcp/` and
 run `npm test` there.
 

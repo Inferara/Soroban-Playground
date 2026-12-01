@@ -22,11 +22,6 @@ static RUNNING_VERSION: Lazy<String> = Lazy::new(|| {
         .unwrap_or_default()
 });
 
-/// The version this server was built from ("" for a local build).
-pub fn running_version() -> &'static str {
-    RUNNING_VERSION.as_str()
-}
-
 /// The asset version for a commit: its first characters, or nothing when it isn't a commit
 /// (a local build has "unknown" there).
 pub fn version_from_commit(commit: &str) -> String {

@@ -1,4 +1,5 @@
 import type { SoropgMcpConfig } from "./config.js";
+import { MCP_VERSION, VERSION_HEADER } from "./version.js";
 
 export interface ProjectSummary {
   id: string;
@@ -113,6 +114,7 @@ export class IdeClient {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${this.apiKey}`);
     headers.set("Accept", "application/json");
+    headers.set(VERSION_HEADER, MCP_VERSION);
     if (init.body && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }

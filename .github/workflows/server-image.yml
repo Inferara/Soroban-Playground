@@ -110,13 +110,18 @@ jobs:
           printf '%s' "$page" | grep -q "vendor/wallet-kit/wallet-kit-bundle.umd.js?v=$version"
           # The source map used for the notices isn't shipped.
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/vendor/wallet-kit/wallet-kit-bundle.umd.js.map)" = 404
-          # The MCP package the setup instructions point at: named after this build (as
-          # /api/features says), one bundled file plus its notices, and it starts and answers an
-          # MCP initialize (run the way npx runs it). No other name is served.
+          # The MCP package the setup instructions point at (src/mcp_package.rs): named after its
+          # content, as /api/features says; earlier names answer with the same package; one
+          # bundled file plus its notices; and it starts and answers an MCP initialize (run the
+          # way npx runs it).
           mcp_package=$(curl -fsS http://127.0.0.1:8080/api/features | jq -r .mcpPackage)
-          test "$mcp_package" = "/mcp/soropg-mcp-$version.tgz"
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/mcp/soropg-mcp.tgz)" = 404
+          printf '%s' "$mcp_package" | grep -qE '^/mcp/soropg-mcp-[0-9a-f]{12}\.tgz$'
           curl -fsS -o "$RUNNER_TEMP/soropg-mcp.tgz" "http://127.0.0.1:8080$mcp_package"
+          test "/mcp/soropg-mcp-$(sha256sum "$RUNNER_TEMP/soropg-mcp.tgz" | cut -c1-12).tgz" = "$mcp_package"
+          for old in soropg-mcp.tgz soropg-mcp-000000000000.tgz; do
+            curl -fsS "http://127.0.0.1:8080/mcp/$old" | cmp - "$RUNNER_TEMP/soropg-mcp.tgz"
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/mcp/other.tgz)" = 404
           test "$(tar -tzf "$RUNNER_TEMP/soropg-mcp.tgz" | sort | tr '\n' ' ')" = \
             "package/LICENSE package/THIRD-PARTY-NOTICES.txt package/package.json package/soropg-mcp.mjs "
           mkdir -p "$RUNNER_TEMP/mcp-run"
