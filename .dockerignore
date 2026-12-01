@@ -10,3 +10,4 @@ mcp
 **/.env.*
 **/*.pem
 **/*.key
+frontend/vendor

@@ -104,7 +104,7 @@ async function publishWorkspaceToGithub({ token, files, target, message, include
   const wait = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const cleanToken = String(token || '').trim();
   if (!cleanToken) throw new GithubPublishError('Paste a GitHub token first.');
-  if (/\s/.test(cleanToken)) throw new GithubPublishError("That doesn't look like a GitHub token.");
+  if (!/^[!-~]+$/.test(cleanToken)) throw new GithubPublishError("That doesn't look like a GitHub token.");
   checkPublishTarget(target);
 
   const entries = Object.entries(planGithubPublish(files, target, { includeGithubDir }).files);
@@ -200,13 +200,101 @@ async function publishWorkspaceToGithub({ token, files, target, message, include
   };
 }
 
+// A secret typed into a text field without ever being in the page: the field only ever holds
+// one "•" per character, and the characters themselves live in a variable. Every way text gets
+// in or out (typing, paste, drop, cut, delete, IME composition) goes through `beforeinput`,
+// which is cancelled and applied to the variable instead. This works the same in every browser,
+// unlike CSS masking, and the field is a plain text field, so password managers leave it alone.
+const SECRET_MASK = '•';
+
+// What an edit does to the secret: `start`..`end` is the selection (the field's caret positions
+// map one to one onto the secret's characters). Returns the new secret and caret position.
+function applySecretEdit(secret, start, end, inputType, data) {
+  const from = Math.max(0, Math.min(start, end, secret.length));
+  const to = Math.max(from, Math.min(Math.max(start, end), secret.length));
+  const insert = (text) => {
+    const clean = String(text || '').replace(/[\r\n]/g, '');
+    return { secret: secret.slice(0, from) + clean + secret.slice(to), caret: from + clean.length };
+  };
+  if (inputType.startsWith('insert')) return insert(data);
+  if (inputType.startsWith('delete')) {
+    if (to > from) return { secret: secret.slice(0, from) + secret.slice(to), caret: from };
+    const backward = /Backward$/.test(inputType);
+    if (inputType === 'deleteContentBackward') {
+      return from === 0 ? { secret, caret: 0 } : { secret: secret.slice(0, from - 1) + secret.slice(from), caret: from - 1 };
+    }
+    if (inputType === 'deleteContentForward') {
+      return { secret: secret.slice(0, from) + secret.slice(from + 1), caret: from };
+    }
+    // Word and line deletions: everything before (or after) the caret, since a token has no words.
+    return backward ? { secret: secret.slice(from), caret: 0 } : { secret: secret.slice(0, from), caret: from };
+  }
+  return { secret, caret: from };
+}
+
+function attachSecretField(input) {
+  let secret = '';
+  const render = (caret) => {
+    input.value = SECRET_MASK.repeat(secret.length);
+    input.setSelectionRange(caret, caret);
+  };
+  const edit = (inputType, data) => {
+    const result = applySecretEdit(secret, input.selectionStart ?? secret.length, input.selectionEnd ?? secret.length, inputType, data);
+    secret = result.secret;
+    render(result.caret);
+  };
+  input.addEventListener('beforeinput', (event) => {
+    if (event.inputType === 'insertCompositionText') return; // handled at compositionend
+    event.preventDefault();
+    const data = event.data ?? event.dataTransfer?.getData('text/plain') ?? '';
+    edit(event.inputType, data);
+  });
+  // IME composition can't be cancelled: hide the field's text while composing, then take the
+  // composed text into the secret and put the mask back.
+  // Composing over a selection replaces it, as typing would.
+  let composeStart = 0;
+  let composeEnd = 0;
+  input.addEventListener('compositionstart', () => {
+    composeStart = input.selectionStart ?? secret.length;
+    composeEnd = input.selectionEnd ?? composeStart;
+    input.classList.add('secret-composing');
+  });
+  input.addEventListener('compositionend', (event) => {
+    input.classList.remove('secret-composing');
+    const result = applySecretEdit(secret, composeStart, composeEnd, 'insertText', event.data);
+    secret = result.secret;
+    render(result.caret);
+  });
+  // Anything that still changed the field without a cancellable beforeinput: take its
+  // characters that aren't the mask, and put the mask back.
+  input.addEventListener('input', () => {
+    if (input.classList.contains('secret-composing')) return;
+    const value = input.value;
+    if ([...value].every((ch) => ch === SECRET_MASK) && value.length === secret.length) return;
+    const typed = [...value].filter((ch) => ch !== SECRET_MASK).join('');
+    secret = (value.length < secret.length ? secret.slice(0, value.length - typed.length) : secret) + typed;
+    render(secret.length);
+  });
+  input.addEventListener('drop', (event) => {
+    event.preventDefault();
+    edit('insertFromDrop', event.dataTransfer?.getData('text/plain') ?? '');
+  });
+  input.addEventListener('copy', (event) => event.preventDefault());
+  input.addEventListener('cut', (event) => event.preventDefault());
+  return {
+    get: () => secret,
+    clear: () => {
+      secret = '';
+      input.value = '';
+    },
+  };
+}
+
 // The "Publish to GitHub" popover in the workspace panel. It only appears when the server has
 // publishing switched on (GET /api/features). Publishing takes two steps: the form, then a
-// review of exactly what will be sent where, which the user confirms.
-//
-// The token field is a plain text field shown as dots, outside any <form>, so browsers don't
-// treat it as a password to save. Its value is read when the user confirms, the field is
-// cleared then and whenever the popover closes, and the value lives only in that call.
+// review of exactly what will be sent where, which the user confirms. The review is a snapshot:
+// the publish sends that snapshot, and if the workspace changed since (for example through a
+// connected MCP agent), it shows the new review instead of publishing.
 async function setupGithubPublish() {
   const group = document.getElementById('ws-publish-group');
   const toggle = document.getElementById('ws-publish-toggle');
@@ -228,14 +316,19 @@ async function setupGithubPublish() {
   const nameInput = document.getElementById('ws-publish-repo-name');
   const fullInput = document.getElementById('ws-publish-repo-full');
   const privateInput = document.getElementById('ws-publish-private');
-  const tokenInput = document.getElementById('ws-publish-token');
+  const token = attachSecretField(document.getElementById('ws-publish-token'));
   const reviewButton = document.getElementById('ws-publish-button');
   const confirmButton = document.getElementById('ws-publish-confirm');
   const backButton = document.getElementById('ws-publish-back');
   const githubDirBox = document.getElementById('ws-publish-github-dir');
   const githubDirRow = document.getElementById('ws-publish-github-dir-row');
   const summary = document.getElementById('ws-publish-summary');
+  const changedNote = document.getElementById('ws-publish-changed');
   const fileList = document.getElementById('ws-publish-files');
+
+  // What the user is looking at: the target and a copy of the workspace's files when the review
+  // was made.
+  let reviewed = null;
 
   const showStep = (step) => {
     formStep.hidden = step !== 'form';
@@ -243,8 +336,9 @@ async function setupGithubPublish() {
   };
   const close = () => {
     popover.classList.remove('open');
-    tokenInput.value = '';
+    token.clear();
     githubDirBox.checked = false;
+    reviewed = null;
     showStep('form');
   };
   const currentTarget = () => {
@@ -253,10 +347,19 @@ async function setupGithubPublish() {
       ? { mode: 'existing', fullName: fullInput.value.trim() }
       : { mode: 'new', name: nameInput.value.trim(), isPrivate: privateInput.checked };
   };
-  const renderReview = () => {
+  const snapshot = () => {
     const workspace = getActiveWorkspace();
-    const target = currentTarget();
-    const plan = planGithubPublish(workspace?.files || {}, target, { includeGithubDir: githubDirBox.checked });
+    return {
+      workspaceId: workspace?.id,
+      workspaceName: workspace?.name || '',
+      target: currentTarget(),
+      files: JSON.parse(JSON.stringify(workspace?.files || {})),
+    };
+  };
+  const planOf = (review) => planGithubPublish(review.files, review.target, { includeGithubDir: githubDirBox.checked });
+  const renderReview = () => {
+    const plan = planOf(reviewed);
+    const target = reviewed.target;
     const where = target.mode === 'new'
       ? `a new ${target.isPrivate ? 'private' : 'public'} repository "${target.name}" (its default branch)`
       : `${target.fullName}, on its default branch, on top of what is there`;
@@ -266,12 +369,15 @@ async function setupGithubPublish() {
       item.textContent = path;
       return item;
     }));
-    const heldBack = planGithubPublish(workspace?.files || {}, target, { includeGithubDir: false }).heldBack;
+    const heldBack = planGithubPublish(reviewed.files, target, { includeGithubDir: false }).heldBack;
     githubDirRow.hidden = heldBack.length === 0;
     githubDirRow.querySelector('span').textContent =
       `Also publish .github/ (${heldBack.length} file${heldBack.length === 1 ? '' : 's'}). GitHub Actions workflows there run in your repository with its permissions: include them only if you know what they do.`;
     confirmButton.disabled = plan.paths.length === 0;
   };
+  const sameReview = (a, b) => a.workspaceId === b.workspaceId
+    && JSON.stringify(a.target) === JSON.stringify(b.target)
+    && JSON.stringify(planOf(a).files) === JSON.stringify(planOf(b).files);
 
   toggle.addEventListener('click', (event) => {
     event.stopPropagation();
@@ -307,35 +413,54 @@ async function setupGithubPublish() {
       setWorkspaceStatus(error.message, true);
       return;
     }
-    if (!tokenInput.value.trim()) {
+    if (!token.get().trim()) {
       setWorkspaceStatus('Paste a GitHub token first.', true);
       return;
     }
+    if (!/^[!-~]+$/.test(token.get().trim())) {
+      setWorkspaceStatus("That doesn't look like a GitHub token: it has spaces or characters a token can't contain.", true);
+      return;
+    }
     setWorkspaceStatus('');
+    reviewed = snapshot();
+    changedNote.hidden = true;
     renderReview();
     showStep('review');
   });
-  githubDirBox.addEventListener('change', renderReview);
-  backButton.addEventListener('click', () => showStep('form'));
+  githubDirBox.addEventListener('change', () => {
+    if (reviewed) renderReview();
+  });
+  backButton.addEventListener('click', () => {
+    reviewed = null;
+    showStep('form');
+  });
 
   confirmButton.addEventListener('click', async () => {
-    let token = tokenInput.value;
-    tokenInput.value = '';
-    const workspace = getActiveWorkspace();
-    if (!workspace) return;
-    const target = currentTarget();
+    if (!reviewed) return;
+    saveCurrentFile();
+    const now = snapshot();
+    if (!sameReview(reviewed, now)) {
+      // Something changed since the review: show the new list; nothing goes out unseen.
+      reviewed = now;
+      changedNote.hidden = false;
+      renderReview();
+      return;
+    }
+    const review = reviewed;
     const includeGithubDir = githubDirBox.checked;
+    let secret = token.get();
+    token.clear();
     confirmButton.disabled = true;
     setWorkspaceStatus('Publishing to GitHub...');
     try {
       const result = await publishWorkspaceToGithub({
-        token,
-        files: workspace.files,
-        target,
+        token: secret,
+        files: review.files,
+        target: review.target,
         includeGithubDir,
-        message: `Update from the Stellar Security Portal IDE (${workspace.name})`,
+        message: `Update from the Stellar Security Portal IDE (${review.workspaceName})`,
       });
-      token = '';
+      secret = '';
       setWorkspaceStatus(`Published ${result.files} files to ${result.owner}/${result.repo} (${result.branch}). `);
       const link = document.createElement('a');
       link.href = result.repoUrl;
@@ -346,9 +471,10 @@ async function setupGithubPublish() {
       close();
     } catch (error) {
       setWorkspaceStatus(error instanceof GithubPublishError ? error.message : 'Publishing to GitHub failed: the network or GitHub is unavailable.', true);
+      reviewed = null;
       showStep('form');
     } finally {
-      token = '';
+      secret = '';
       confirmButton.disabled = false;
     }
   });
@@ -357,5 +483,6 @@ async function setupGithubPublish() {
 if (typeof module !== 'undefined') {
   module.exports = {
     publishWorkspaceToGithub, planGithubPublish, exportedProjectFiles, isPublishablePath, githubErrorMessage, GithubPublishError,
+    applySecretEdit,
   };
 }

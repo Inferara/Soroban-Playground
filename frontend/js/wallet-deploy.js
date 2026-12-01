@@ -220,7 +220,7 @@ document.getElementById('deploy-button').addEventListener('click', async () => {
         document.getElementById('deploy-console').innerHTML += `Contract Deployed!<br />
         Contract ID: ${contractAddress}<br />
         ${contractExplorerMarkup(contractAddress)}
-        IDE Explorer: <a href="#" onclick="loadContract('${contractAddress}'); return false;">Load Contract</a><br />`;
+        IDE Explorer: <a href="#" class="load-deployed-contract" data-contract="${contractAddress}">Load Contract</a><br />`;
           deployStatus = 'success';
           deployedContractAddress = contractAddress;
         } else {
@@ -248,4 +248,13 @@ document.getElementById('deploy-button').addEventListener('click', async () => {
       });
     }
   };
+});
+
+// "Load Contract" links in the deploy console (no inline handlers: the Content-Security-Policy
+// runs scripts from files only).
+document.addEventListener('click', (event) => {
+  const link = event.target.closest?.('a.load-deployed-contract');
+  if (!link) return;
+  event.preventDefault();
+  loadContract(link.dataset.contract);
 });

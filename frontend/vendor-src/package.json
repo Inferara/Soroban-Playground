@@ -1,0 +1,11 @@
+{
+  "name": "soropg-frontend-vendor",
+  "private": true,
+  "description": "Third-party browser libraries the IDE serves itself. scripts/vendor-frontend.sh copies them to frontend/vendor/.",
+  "dependencies": {
+    "@fortawesome/fontawesome-free": "6.4.0",
+    "@stellar/stellar-sdk": "16.0.1",
+    "fflate": "0.8.2",
+    "monaco-editor": "0.45.0"
+  }
+}

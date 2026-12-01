@@ -40,10 +40,11 @@ async function init() {
   const urlParams = new URLSearchParams(window.location.search);
   const codeUrl = urlParams.get("codeUrl");
   if (codeUrl) {
-    // A shared link opens as a new workspace, and only if the user says so: it never replaces
-    // the workspace they were working in.
-    const open = confirm(`Open the shared project from\n${codeUrl}\nas a new workspace?`);
-    if (open) {
+    if (!isAllowedCodeUrl(codeUrl)) {
+      alert('This link points to code outside GitHub. The IDE opens shared code only from GitHub or a gist (github.com, gist.github.com and their raw files).');
+    } else if (confirm(`Open the shared project from\n${codeUrl}\nas a new workspace?`)) {
+      // A shared link opens as a new workspace, and only if the user says so: it never
+      // replaces the workspace they were working in.
       try {
         await loadWorkspaceFromUrl(codeUrl, { createNew: true });
       } catch (error) {
@@ -244,6 +245,10 @@ async function init() {
   startMcpBridge();
   setupAiAssistant();
   setLocalNetworkInputs(localNetworkConfig);
+  const allowedHostsList = document.getElementById('local-network-allowed-hosts');
+  if (allowedHostsList) {
+    allowedHostsList.textContent = ALLOWED_NETWORK_ORIGINS.map((origin) => new URL(origin).host).join(', ');
+  }
   const saveLocalNetworkConfigButton = document.getElementById('save-local-network-config');
   if (saveLocalNetworkConfigButton) {
     saveLocalNetworkConfigButton.addEventListener('click', () => handleSaveLocalNetworkConfig());

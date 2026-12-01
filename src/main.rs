@@ -13,7 +13,9 @@
                           '
 */
 mod ai_limits;
+mod cache_headers;
 mod client_address;
+mod csp;
 mod docker;
 mod egress_check;
 mod egress_proxy;
@@ -25,7 +27,12 @@ mod routes;
 mod sandbox_tests;
 
 use actix_files::Files;
-use actix_web::{middleware::Logger, web, App, HttpServer};
+use actix_web::{
+    dev::Service,
+    http::{header, Method},
+    middleware::Logger,
+    web, App, HttpServer,
+};
 use std::env;
 
 #[actix_web::main]
@@ -94,6 +101,29 @@ async fn main() -> std::io::Result<()> {
             .app_data(mcp_state.clone())
             .app_data(ai_state.clone())
             .wrap(Logger::default())
+            // Cache-Control for GETs (see cache_headers.rs), unless the handler set its own; the
+            // Content-Security-Policy (csp.rs) and nosniff on every response.
+            .wrap_fn(|req, srv| {
+                let cache = (req.method() == Method::GET)
+                    .then(|| cache_headers::cache_control_for(req.path(), req.query_string()));
+                let policy = csp::policy_for(req.path());
+                let response = srv.call(req);
+                async move {
+                    let mut response = response.await?;
+                    let successful = response.status().is_success();
+                    let headers = response.headers_mut();
+                    if let Some(value) = cache {
+                        let value = cache_headers::for_response(value, successful);
+                        if !headers.contains_key(header::CACHE_CONTROL) {
+                            headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static(value));
+                        }
+                    }
+                    headers.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(policy));
+                    headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+                    headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("strict-origin-when-cross-origin"));
+                    Ok(response)
+                }
+            })
             .service(routes::compile::compile)
             .service(routes::test::test)
             .service(routes::scout_audit::scout_audit)

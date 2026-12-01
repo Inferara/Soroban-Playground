@@ -1,7 +1,6 @@
-@import url('https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;700&display=swap');
 
 :root {
-  --sl-font: 'Noto Sans', monospace, sans-serif;
+  --sl-font: Roboto, Rubik, Inter, system-ui, 'Segoe UI', Helvetica, Arial, sans-serif;
   --sl-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
   --sl-content-width: 48rem;
   --sl-sidebar-width: 18rem;

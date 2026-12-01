@@ -29,7 +29,6 @@ let fundingMessageTimeout = null;
 let fundingMessageInterval = null;
 let fundingMessageId = 0;
 let academyProgress = {};
-let academyYoutubeApiPromise = null;
 let academyYoutubePlayer = null;
 const PANEL_MIN_HEIGHT = 200;
 let defaultPanelSplitRatio = null;
