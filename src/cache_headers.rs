@@ -50,8 +50,15 @@ pub fn cache_control_for(path: &str, query: &str) -> &'static str {
     cache_control(path, query, &RUNNING_VERSION)
 }
 
-/// What a response actually gets: only a successful answer may be kept, so a "not found" for
-/// a URL carrying the running version is never stored for good.
+/// Whether a response with this status may carry the long-lived value: a successful answer,
+/// or a 304, which refreshes the stored headers of one the browser already has (no-cache
+/// there would downgrade a kept asset). Anything else, such as a "not found" for a URL
+/// carrying the running version, is never stored for good.
+pub fn may_keep(status: actix_web::http::StatusCode) -> bool {
+    status.is_success() || status == actix_web::http::StatusCode::NOT_MODIFIED
+}
+
+/// What a response actually gets, given `may_keep` for its status.
 pub fn for_response(chosen: &'static str, successful: bool) -> &'static str {
     if successful {
         chosen
@@ -121,5 +128,14 @@ mod tests {
         assert_eq!(for_response(kept, true), kept);
         assert_eq!(for_response(kept, false), "no-cache");
         assert_eq!(for_response("no-cache", false), "no-cache");
+    }
+
+    #[test]
+    fn a_not_modified_answer_keeps_the_long_lived_value() {
+        use actix_web::http::StatusCode;
+        assert!(may_keep(StatusCode::OK));
+        assert!(may_keep(StatusCode::NOT_MODIFIED));
+        assert!(!may_keep(StatusCode::NOT_FOUND));
+        assert!(!may_keep(StatusCode::INTERNAL_SERVER_ERROR));
     }
 }

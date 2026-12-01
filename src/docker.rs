@@ -1588,6 +1588,27 @@ fn extract_contract_name(code: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The Academy's lesson projects (frontend/academy) are sent to the sandbox like any
+    /// workspace, so the content check must accept them, comments included.
+    #[test]
+    fn the_academy_lessons_pass_the_content_check() {
+        let lessons = [
+            include_str!("../frontend/academy/security-missing-admin-auth/src/lib.rs"),
+            include_str!("../frontend/academy/security-missing-admin-auth/src/test.rs"),
+            include_str!("../frontend/academy/security-reinitialization/src/lib.rs"),
+            include_str!("../frontend/academy/security-reinitialization/src/test.rs"),
+            include_str!("../frontend/academy/security-silent-math-failures/src/lib.rs"),
+            include_str!("../frontend/academy/security-silent-math-failures/src/test.rs"),
+        ];
+        for (i, source) in lessons.iter().enumerate() {
+            assert!(is_safe_file_content(source), "lesson file {i} is refused by the content check");
+        }
+        let on_disk = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/frontend/academy"))
+            .unwrap()
+            .count();
+        assert_eq!(on_disk * 2, lessons.len(), "a lesson was added: list its files here too");
+    }
+
     #[test]
     fn scout_gets_the_longer_timeout() {
         assert_eq!(Job::Test.timeout(), Duration::from_secs(DEFAULT_JOB_TIMEOUT_SECS));

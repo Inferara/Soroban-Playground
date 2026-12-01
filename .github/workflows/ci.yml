@@ -107,3 +107,22 @@ jobs:
         run: |
           stellar contract build
           ls -l target/wasm32v1-none/release/*.wasm
+
+  academy:
+    name: Academy security lessons
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ${{ runner.temp }}/academy
+          key: academy
+      # Each lesson's code as shipped must fail exactly the tests it lists, and pass them all
+      # with its fix, built with the Cargo.toml a new IDE workspace gets.
+      - name: Lessons show the flaw and can be solved
+        env:
+          ACADEMY_WORK_DIR: ${{ runner.temp }}/academy
+        run: scripts/check-academy-lessons.sh frontend/templates/Cargo.toml

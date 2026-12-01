@@ -305,7 +305,8 @@ done
 if curl -fsS --max-time 15 "$url/" >/dev/null; then pass "$url serves the page with a valid certificate"; else fail "$url is not reachable with a valid certificate"; fi
 
 # --- The page runs only its own scripts (src/csp.rs), and loads no third-party code.
-page_headers=$(curl -fsS --max-time 15 -D - -o /dev/null "$url/" | tr -d '\r' || true)
+# (A HEAD request: on Windows, curl can't write to /dev/null under MSYS_NO_PATHCONV.)
+page_headers=$(curl -fsSI --max-time 15 "$url/" | tr -d '\r' || true)
 page_body=$(curl -fsS --max-time 15 "$url/" || true)
 if printf '%s\n' "$page_headers" | grep -qi "^content-security-policy: default-src 'self'; script-src 'self';" \
     && printf '%s\n' "$page_headers" | grep -qi "frame-ancestors 'none'" \

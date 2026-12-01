@@ -104,13 +104,13 @@ async fn main() -> std::io::Result<()> {
             // Cache-Control for GETs (see cache_headers.rs), unless the handler set its own; the
             // Content-Security-Policy (csp.rs) and nosniff on every response.
             .wrap_fn(|req, srv| {
-                let cache = (req.method() == Method::GET)
+                let cache = matches!(*req.method(), Method::GET | Method::HEAD)
                     .then(|| cache_headers::cache_control_for(req.path(), req.query_string()));
                 let policy = csp::policy_for(req.path());
                 let response = srv.call(req);
                 async move {
                     let mut response = response.await?;
-                    let successful = response.status().is_success();
+                    let successful = cache_headers::may_keep(response.status());
                     let headers = response.headers_mut();
                     if let Some(value) = cache {
                         let value = cache_headers::for_response(value, successful);
