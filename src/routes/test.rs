@@ -10,7 +10,7 @@ use crate::{
 #[post("/test")]
 pub async fn test(http: HttpRequest, req: web::Json<CompileRequest>) -> impl Responder {
     let client = client_key(&http);
-    let project = match project_from_request(&req) {
+    let project = match project_from_request(&req, Job::Test) {
         Ok(project) => project,
         Err(response) => return response,
     };

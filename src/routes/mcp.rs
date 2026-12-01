@@ -17,6 +17,7 @@ use crate::{
     docker::{run_contract_job, Job, JobOutput, Project},
     models::extract_main_source,
     queue::BUILD_QUEUE,
+    stats::{Event, Outcome, Pending},
 };
 
 const SESSION_TTL: Duration = Duration::from_secs(90);
@@ -594,47 +595,62 @@ pub(crate) async fn run_project_command_for_user(
     project_id: &str,
     command: &str,
 ) -> Result<CommandResponse, String> {
+    // The AI assistant's builds, tests and audits, counted apart from MCP clients' commands.
+    let pending = Pending::new(Event::AiCommand);
     let command_name = command.trim().to_ascii_lowercase();
     if command_name == "deploy" {
+        pending.finish(Outcome::Invalid);
         return Err("Deploy is not supported by the MCP API in v1".to_string());
     }
     let job = match command_name.as_str() {
         "build" => Job::Build,
         "test" => Job::Test,
         "audit" => Job::Scout,
-        _ => return Err("Unsupported command. Allowed commands: build, test, audit, deploy".to_string()),
+        _ => {
+            pending.finish(Outcome::Invalid);
+            return Err("Unsupported command. Allowed commands: build, test, audit, deploy".to_string());
+        }
     };
 
     let (files, revision) = {
-        let mut store = state
-            .store
-            .lock()
-            .map_err(|_| "MCP store lock failed".to_string())?;
+        let mut store = match state.store.lock() {
+            Ok(store) => store,
+            Err(_) => {
+                pending.finish(Outcome::Failed);
+                return Err("MCP store lock failed".to_string());
+            }
+        };
         cleanup_expired(&mut store);
         let Some(project) = store
             .users
             .get(user_key)
             .and_then(|user| user.projects.get(project_id))
         else {
+            pending.finish(Outcome::Invalid);
             return Err("Project is not connected".to_string());
         };
         (project.files.clone(), project.revision)
     };
 
     let Some(code) = extract_main_source(&files) else {
+        pending.finish(Outcome::Invalid);
         return Err("No src/lib.rs or lib.rs file found".to_string());
     };
 
     // Jobs count against the connection address, like jobs started from the page.
-    let mut ticket = BUILD_QUEUE
-        .enqueue(client)
-        .map_err(|e| e.user_message().trim().to_string())?;
-    let _permit = ticket
-        .turn()
-        .await
-        .ok_or_else(|| "Server shutting down".to_string())?;
+    let mut ticket = match BUILD_QUEUE.enqueue(client) {
+        Ok(ticket) => ticket,
+        Err(e) => {
+            pending.finish(Outcome::Refused);
+            return Err(e.user_message().trim().to_string());
+        }
+    };
+    let Some(_permit) = ticket.turn().await else {
+        pending.finish(Outcome::Refused);
+        return Err("Server shutting down".to_string());
+    };
 
-    match run_mcp_job(job, &code, files).await {
+    match run_mcp_job(job, &code, files, pending).await {
         Ok(output) => {
             let output = describe_job_output(&output);
             Ok(CommandResponse {
@@ -1138,17 +1154,23 @@ pub async fn run_command(
     path: web::Path<String>,
     body: web::Json<RunCommandRequest>,
 ) -> impl Responder {
+    let pending = Pending::new(Event::McpCommand);
     if let Err(response) = crate::mcp_package::require_supported_client(&req) {
+        pending.finish(Outcome::Refused);
         return response;
     }
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
-        Err(response) => return response,
+        Err(response) => {
+            pending.finish(Outcome::Invalid);
+            return response;
+        }
     };
     let project_id = path.into_inner();
     let command_name = body.command.trim().to_ascii_lowercase();
 
     if command_name == "deploy" {
+        pending.finish(Outcome::Invalid);
         return error_response(
             actix_web::http::StatusCode::NOT_IMPLEMENTED,
             "Deploy is not supported by the MCP API in v1",
@@ -1160,10 +1182,11 @@ pub async fn run_command(
         "test" => Job::Test,
         "audit" => Job::Scout,
         _ => {
+            pending.finish(Outcome::Invalid);
             return error_response(
                 actix_web::http::StatusCode::BAD_REQUEST,
                 "Unsupported command. Allowed commands: build, test, audit, deploy",
-            )
+            );
         }
     };
 
@@ -1171,10 +1194,11 @@ pub async fn run_command(
         let mut store = match state.store.lock() {
             Ok(store) => store,
             Err(_) => {
+                pending.finish(Outcome::Failed);
                 return error_response(
                     actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
                     "MCP store lock failed",
-                )
+                );
             }
         };
         cleanup_expired(&mut store);
@@ -1183,6 +1207,7 @@ pub async fn run_command(
             .get(&user_key)
             .and_then(|user| user.projects.get(&project_id))
         else {
+            pending.finish(Outcome::Invalid);
             return error_response(
                 actix_web::http::StatusCode::NOT_FOUND,
                 "Project is not connected",
@@ -1192,6 +1217,7 @@ pub async fn run_command(
     };
 
     let Some(code) = extract_main_source(&files) else {
+        pending.finish(Outcome::Invalid);
         return error_response(
             actix_web::http::StatusCode::BAD_REQUEST,
             "No src/lib.rs or lib.rs file found",
@@ -1203,20 +1229,22 @@ pub async fn run_command(
     let mut ticket = match BUILD_QUEUE.enqueue(&client) {
         Ok(ticket) => ticket,
         Err(error) => {
+            pending.finish(Outcome::Refused);
             return error_response(
                 actix_web::http::StatusCode::TOO_MANY_REQUESTS,
                 error.user_message().trim(),
-            )
+            );
         }
     };
     let Some(_permit) = ticket.turn().await else {
+        pending.finish(Outcome::Refused);
         return error_response(
             actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
             "Server shutting down",
         );
     };
 
-    match run_mcp_job(job, &code, files).await {
+    match run_mcp_job(job, &code, files, pending).await {
         Ok(output) => {
             let output = describe_job_output(&output);
             HttpResponse::Ok().json(CommandResponse {
@@ -1235,13 +1263,27 @@ pub async fn run_command(
     }
 }
 
+/// Runs a command's job and counts it in `pending`: invalid when the sandbox won't take the
+/// project, else ok or failed. An MCP client that disconnects doesn't stop the handler (actix
+/// keeps running it), so its command still runs to the end and counts as ok or failed;
+/// `pending` only counts as abandoned if its future is dropped unfinished, as when the AI
+/// assistant's page closes while one of its tools runs.
 async fn run_mcp_job(
     job: Job,
     code: &str,
     files: HashMap<String, String>,
+    pending: Pending,
 ) -> Result<JobOutput, String> {
-    let project = Project::prepare(code, Some(files))?;
-    run_contract_job(job, &project, None).await
+    let project = match Project::prepare(code, Some(files)) {
+        Ok(project) => project,
+        Err(error) => {
+            pending.finish(Outcome::Invalid);
+            return Err(error);
+        }
+    };
+    let result = run_contract_job(job, &project, None).await;
+    pending.finish(if result.is_ok() { Outcome::Ok } else { Outcome::Failed });
+    result
 }
 
 fn describe_job_output(output: &JobOutput) -> String {
@@ -1288,6 +1330,45 @@ mod tests {
 
         files.insert("../bad".to_string(), "x".to_string());
         assert!(validate_files(&files).is_err());
+    }
+
+    /// MCP clients' commands and the AI assistant's own are counted apart, and a command that
+    /// can't run counts as invalid (src/stats.rs).
+    #[actix_web::test]
+    async fn commands_are_counted_by_who_asked_and_how_they_ended() {
+        use crate::stats::{today, Event};
+        let state = web::Data::new(McpState::default());
+        let app = actix_test::init_service(App::new().app_data(state.clone()).service(run_command)).await;
+        let token = "c".repeat(40);
+        let mcp_before = today(Event::McpCommand);
+        let ai_before = today(Event::AiCommand);
+
+        let no_key = actix_test::TestRequest::post()
+            .uri("/api/mcp/v1/projects/p1/commands")
+            .set_json(json!({ "command": "build" }))
+            .to_request();
+        assert_eq!(actix_test::call_service(&app, no_key).await.status(), StatusCode::UNAUTHORIZED);
+        let unknown_project = actix_test::TestRequest::post()
+            .uri("/api/mcp/v1/projects/p1/commands")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(json!({ "command": "test" }))
+            .to_request();
+        assert_eq!(actix_test::call_service(&app, unknown_project).await.status(), StatusCode::NOT_FOUND);
+        let deploy = actix_test::TestRequest::post()
+            .uri("/api/mcp/v1/projects/p1/commands")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(json!({ "command": "deploy" }))
+            .to_request();
+        assert_eq!(actix_test::call_service(&app, deploy).await.status(), StatusCode::NOT_IMPLEMENTED);
+        let mcp = today(Event::McpCommand);
+        assert_eq!(mcp.invalid - mcp_before.invalid, 3);
+
+        // The assistant's tool goes through run_project_command_for_user: its own event.
+        assert!(run_project_command_for_user(&state, "user", "client", "p1", "lint").await.is_err());
+        assert!(run_project_command_for_user(&state, "user", "client", "p1", "build").await.is_err());
+        let ai = today(Event::AiCommand);
+        assert_eq!(ai.invalid - ai_before.invalid, 2);
+        assert_eq!(today(Event::McpCommand), mcp, "the assistant's commands aren't MCP commands");
     }
 
     #[actix_web::test]

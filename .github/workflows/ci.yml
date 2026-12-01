@@ -134,3 +134,19 @@ jobs:
         env:
           ACADEMY_WORK_DIR: ${{ runner.temp }}/academy
         run: scripts/check-academy-lessons.sh frontend/templates/Cargo.toml
+
+  deploy-scripts:
+    name: Deploy scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The scripts parse
+        run: for f in deploy/k8s/*.sh scripts/*.sh; do bash -n "$f"; done
+      # apply.sh reads MCP_MIN_VERSION with env-value.py: every way a manifest can write it is
+      # read, and the ones it can't trust are refused.
+      - name: MCP_MIN_VERSION is read in every form
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || pip install pyyaml
+          deploy/k8s/env-value-test.sh

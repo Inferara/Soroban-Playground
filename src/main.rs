@@ -16,6 +16,7 @@ mod ai_limits;
 mod cache_headers;
 mod client_address;
 mod mcp_package;
+mod stats;
 mod csp;
 mod docker;
 mod egress_check;
@@ -150,6 +151,7 @@ async fn main() -> std::io::Result<()> {
             .service(routes::ai::assistant)
             .service(routes::features::features)
             .service(mcp_package::package)
+            .service(stats::stats)
             .service(Files::new("/docs", "./docs/dist").index_file("index.html"))
             .service(Files::new("/", "./frontend").index_file("index.html"))
     })

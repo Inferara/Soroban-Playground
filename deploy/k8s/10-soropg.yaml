@@ -33,6 +33,10 @@ spec:
   replicas: 1
   strategy:
     type: Recreate
+  # A new pod is Ready only after the loader has put the sandbox image into dind, about 10
+  # minutes (9 min 47 s on 2026-12-01). With the default 600 s, `kubectl rollout status`
+  # reported a normal deploy as failed ("exceeded its progress deadline").
+  progressDeadlineSeconds: 1500
   selector:
     matchLabels:
       app: soropg
@@ -295,6 +299,14 @@ spec:
                 secretKeyRef:
                   name: stellar-ide-secrets
                   key: OPENROUTER_API_KEY
+                  optional: true
+            # Opens the anonymous usage counts at /api/stats to whoever sends it as a bearer
+            # token (src/stats.rs). Without it in the Secret, /api/stats answers 404.
+            - name: STATS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: stellar-ide-secrets
+                  key: STATS_TOKEN
                   optional: true
             - name: RUST_LOG
               value: info

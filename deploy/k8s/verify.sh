@@ -102,8 +102,8 @@ secret_refs='{.spec.imagePullSecrets[*].name} {.spec.volumes[?(@.secret)].name}'
 secret_refs+=' {.spec.volumes[*].projected.sources[*].secret.name} {.spec.volumes[*].csi.nodePublishSecretRef.name}'
 secret_refs+=' {.spec.initContainers[*].env[*].valueFrom.secretKeyRef.name} {.spec.containers[*].env[*].valueFrom.secretKeyRef.name}'
 secret_refs+=' {.spec.initContainers[*].envFrom[*].secretRef.name} {.spec.containers[*].envFrom[*].secretRef.name}'
-# The allowed references: the server container's KIMI_API_KEY and OPENROUTER_API_KEY, each
-# from stellar-ide-secrets under its own name. Anything else, or that Secret anywhere else
+# The allowed references: the server container's KIMI_API_KEY, OPENROUTER_API_KEY and
+# STATS_TOKEN, each from stellar-ide-secrets under its own name. Anything else, or that Secret anywhere else
 # (another container, a volume, another variable), fails.
 ai_key_refs='{range .spec.containers[?(@.name=="server")].env[?(@.valueFrom.secretKeyRef)]}{.name}={.valueFrom.secretKeyRef.name}/{.valueFrom.secretKeyRef.key} {end}'
 if ! refs=$(spec "$secret_refs") || ! ai_refs=$(spec "$ai_key_refs"); then
@@ -113,7 +113,7 @@ else
     unexpected=
     for ref in $ai_refs; do
         case "$ref" in
-            KIMI_API_KEY=stellar-ide-secrets/KIMI_API_KEY|OPENROUTER_API_KEY=stellar-ide-secrets/OPENROUTER_API_KEY)
+            KIMI_API_KEY=stellar-ide-secrets/KIMI_API_KEY|OPENROUTER_API_KEY=stellar-ide-secrets/OPENROUTER_API_KEY|STATS_TOKEN=stellar-ide-secrets/STATS_TOKEN)
                 allowed=$((allowed + 1)) ;;
             *) unexpected="$unexpected $ref" ;;
         esac
@@ -124,9 +124,9 @@ else
     # shellcheck disable=SC2086
     count=$(printf '%s\n' $refs | grep -cxF stellar-ide-secrets || true)
     if [ -n "$unexpected" ] || [ -n "${others//[[:space:]]/}" ] || [ "$count" -ne "$allowed" ]; then
-        fail "the pod refers to secrets other than the server's AI provider keys: $refs$unexpected"
+        fail "the pod refers to secrets other than the server's AI provider keys and stats token: $refs$unexpected"
     else
-        pass "the pod refers to no secret but the server's AI provider keys ($allowed)"
+        pass "the pod refers to no secret but the server's AI provider keys and stats token ($allowed)"
     fi
 fi
 found=$(in_server sh -c 'env | grep -E "^DOCKER_(CONFIG|AUTH)" ; for d in /etc/docker-auth /tmp/.docker /root/.docker /home/*/.docker; do [ -e "$d" ] && echo "$d"; done; true' 2>&1)
@@ -315,6 +315,14 @@ if printf '%s\n' "$page_headers" | grep -qi "^content-security-policy: default-s
 else
     fail "the page's Content-Security-Policy is missing or it loads third-party scripts"
 fi
+
+# --- The usage counts (src/stats.rs) only open to the token: without one, 404 (not set up)
+# or 401 (set up), never the counts.
+stats_status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$url/api/stats" || true)
+case "$stats_status" in
+    401|404) pass "/api/stats doesn't answer without its token ($stats_status)" ;;
+    *) fail "/api/stats answered $stats_status without a token" ;;
+esac
 
 # --- Scout really analyses contracts: the live IDE's Scout, run on the known-bad contract
 # (frontend/templates/scout-check), reports every finding in its expected.txt. A Scout that

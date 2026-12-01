@@ -10,6 +10,7 @@ use crate::{
     models::InterfaceRequest,
     queue::BUILD_QUEUE,
     routes::jobs::client_key,
+    stats,
 };
 
 #[post("/interface")]
@@ -21,6 +22,7 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
     let mut ticket = match BUILD_QUEUE.enqueue(&client) {
         Ok(ticket) => ticket,
         Err(error) => {
+            stats::record(stats::Event::Interface, stats::Outcome::Refused);
             return HttpResponse::TooManyRequests()
                 .content_type("text/plain; charset=utf-8")
                 .body(error.user_message());
@@ -31,11 +33,13 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
     let clean_network: String = req.network.chars().filter(|c| c.is_alphanumeric()).collect();
     let clean_contract_id: String = req.contract.chars().filter(|c| c.is_alphanumeric()).collect();
     let Some(network) = InterfaceNetwork::from_name(&clean_network) else {
+        stats::record(stats::Event::Interface, stats::Outcome::Invalid);
         return HttpResponse::BadRequest()
             .content_type("text/plain; charset=utf-8")
             .body("Interface Errors: \nUnknown network.\n");
     };
     if clean_contract_id.len() != 56 {
+        stats::record(stats::Event::Interface, stats::Outcome::Invalid);
         return HttpResponse::BadRequest()
             .content_type("text/plain; charset=utf-8")
             .body("Interface Errors: \nThat is not a contract id.\n");
@@ -47,9 +51,15 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
         let _permit = tokio::select! {
             permit = ticket.turn() => match permit {
                 Some(permit) => permit,
-                None => return,
+                None => {
+                    stats::record(stats::Event::Interface, stats::Outcome::Abandoned);
+                    return;
+                }
             },
-            _ = tx.closed() => return,
+            _ = tx.closed() => {
+                stats::record(stats::Event::Interface, stats::Outcome::Abandoned);
+                return;
+            }
         };
         let mut heartbeat = time::interval(Duration::from_secs(25));
 
@@ -58,11 +68,18 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
 
         loop {
             tokio::select! {
-                _ = tx.closed() => break,
+                _ = tx.closed() => {
+                    stats::record(stats::Event::Interface, stats::Outcome::Abandoned);
+                    break;
+                }
                 _ = heartbeat.tick() => {
-                    if tx.send(Bytes::from_static(b" ")).is_err() { break; }
+                    if tx.send(Bytes::from_static(b" ")).is_err() {
+                        stats::record(stats::Event::Interface, stats::Outcome::Abandoned);
+                        break;
+                    }
                 }
                 res = &mut interface_fut => {
+                    stats::record(stats::Event::Interface, if res.is_ok() { stats::Outcome::Ok } else { stats::Outcome::Failed });
                     match res {
                         Ok(stdout) => {
                             let _ = tx.send(Bytes::from(stdout));
