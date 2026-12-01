@@ -40,17 +40,22 @@ function isPublishablePath(path) {
   return path.split('/').every((part) => part && part !== '.' && part !== '..');
 }
 
-const WRITE_STEPS = new Set(['blob', 'tree', 'commit', 'push']);
+// The writes that carry paths, where a workflow file can be refused. A blob upload carries only
+// content, so a bare 403 there is about contents access, never about workflows.
+const PATH_WRITE_STEPS = new Set(['tree', 'commit', 'push']);
+const WRITE_STEPS = new Set(['blob', ...PATH_WRITE_STEPS]);
 
 // What the user sees when GitHub says no. Never includes the token. `workflows` says the publish
 // writes files under .github/workflows/, which GitHub guards with a permission of its own.
 function githubErrorMessage(status, data, step, { workflows = false } = {}) {
   const detail = (data && (data.errors?.[0]?.message || data.message)) || '';
   if (status === 401) return "GitHub didn't accept this token. It may be mistyped or expired.";
-  if (workflows && WRITE_STEPS.has(step) && (status === 403 || /workflow/i.test(detail))) {
-    return 'GitHub refused the files under .github/workflows/. Changing GitHub Actions workflows needs the'
-      + " token's separate Workflows permission (on a fine-grained token: Workflows, read and write; on a"
-      + ' classic token: the workflow scope). Publish without .github/, or use a token that has it.';
+  const aboutWorkflows = WRITE_STEPS.has(step) && /workflow/i.test(detail);
+  if (workflows && (aboutWorkflows || (status === 403 && PATH_WRITE_STEPS.has(step)))) {
+    return 'GitHub refused the files under .github/workflows/. Changing GitHub Actions workflows needs'
+      + " write access to the repository contents and the token's separate Workflows permission (on a"
+      + ' fine-grained token: Workflows, read and write; on a classic token: the workflow scope).'
+      + ' Publish without .github/, or use a token that has both.';
   }
   if (status === 403) {
     return 'This token is not allowed to do that. It needs read and write access to the repository contents'

@@ -141,6 +141,13 @@ test('a refused workflow file names the Workflows permission, other refusals do 
     publishWorkspaceToGithub({ token: TOKEN, files: { ...files, '.github/CODEOWNERS': '* @acme\n' }, target: existing, includeGithubDir: true, fetchImpl: contents.fetchImpl }),
     (error) => /repository contents/.test(error.message) && !/Workflows/.test(error.message),
   );
+  // A token that can't write contents at all is refused at its first blob upload, which carries
+  // no path: that is about contents access, even with a workflow file in the publish.
+  const noContents = fakeGithub({ failOn: { 'POST /repos/acme/vault/git/blobs': { status: 403, data: { message: 'Resource not accessible by personal access token' } } } });
+  await assert.rejects(
+    publishWorkspaceToGithub({ token: TOKEN, files: withWorkflow, target: existing, includeGithubDir: true, fetchImpl: noContents.fetchImpl }),
+    (error) => /repository contents/.test(error.message) && !/Workflows/.test(error.message),
+  );
   // Workflow files held back are not sent, so they are not blamed either.
   const heldBack = fakeGithub({ failOn: refused[0] });
   await assert.rejects(
