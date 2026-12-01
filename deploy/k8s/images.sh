@@ -7,7 +7,7 @@ source_branch=main
 # The oldest commit whose server image may be deployed (the gate in that image has the limits
 # and the egress check, and the image has the egress proxy, the deployment relies on). Set together with the server
 # digest in 10-soropg.yaml; until then nothing is applied.
-min_server_commit=264a19171d50750e764d6c0c133bf237e71cd409
+min_server_commit=6ec80765f0e09ea0f258c642f16fc3bc3add58af
 
 # The sandbox image: the pinned build on ghcr.io, and its config digest, which is the image ID
 # dind gives it once the loader has loaded it (SANDBOX_IMAGE in 10-soropg.yaml). The loader
