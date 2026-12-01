@@ -45,6 +45,21 @@ jobs:
       - run: npm run build
       - run: npm test
 
+  frontend:
+    name: Frontend scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Every script parses
+        run: for f in frontend/js/*.js; do node --check "$f"; done
+      - name: Tests
+        run: node --test tests/frontend/*.test.cjs
+
   templates:
     name: Contract template (${{ matrix.template }})
     runs-on: ubuntu-latest

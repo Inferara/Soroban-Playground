@@ -31,6 +31,33 @@
                           <button id="import-github-workspace" class="ws-action-btn ws-action-btn-sm ws-import-btn"><i class="fa-brands fa-github"></i> Import</button>
                         </div>
                       </div>
+                      <div class="ws-import-group" id="ws-publish-group" hidden>
+                        <button id="ws-publish-toggle" class="ws-action-btn ws-action-btn-sm" title="Publish to GitHub"><i class="fas fa-code-branch"></i></button>
+                        <div id="ws-publish-popover" class="ws-import-popover ws-publish-popover" role="dialog" aria-label="Publish this workspace to GitHub">
+                          <div id="ws-publish-form" class="ws-publish-step">
+                            <div class="ws-publish-title">Publish this workspace to GitHub</div>
+                            <label class="ws-publish-choice"><input type="radio" name="ws-publish-mode" value="new" checked /> New repository</label>
+                            <input type="text" id="ws-publish-repo-name" placeholder="repository name, e.g. my-vault" spellcheck="false" autocomplete="off" />
+                            <label class="ws-publish-choice"><input type="checkbox" id="ws-publish-private" checked /> Private</label>
+                            <label class="ws-publish-choice"><input type="radio" name="ws-publish-mode" value="existing" /> Existing repository</label>
+                            <input type="text" id="ws-publish-repo-full" placeholder="owner/repository" spellcheck="false" autocomplete="off" disabled />
+                            <input type="text" id="ws-publish-token" class="ws-publish-secret" placeholder="GitHub token" spellcheck="false"
+                              autocomplete="off" autocapitalize="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
+                            <p class="ws-publish-note">Use a fine-grained token with read and write access to repository contents (and, for a new repository, to administration). Your browser sends it only to api.github.com: it isn't stored or sent to this IDE, and the field is cleared when this closes. See <a href="/docs/continue-locally/" target="_blank" rel="noopener">Continue Locally</a>.</p>
+                            <button type="button" id="ws-publish-button" class="ws-action-btn ws-action-btn-sm ws-import-btn"><i class="fas fa-list-check"></i> Review</button>
+                          </div>
+                          <div id="ws-publish-review" class="ws-publish-step" hidden>
+                            <div class="ws-publish-title">Check before publishing</div>
+                            <p id="ws-publish-summary" class="ws-publish-note"></p>
+                            <ul id="ws-publish-files" class="ws-publish-files"></ul>
+                            <label id="ws-publish-github-dir-row" class="ws-publish-choice ws-publish-warning" hidden><input type="checkbox" id="ws-publish-github-dir" /> <span></span></label>
+                            <div class="ws-publish-actions">
+                              <button type="button" id="ws-publish-back" class="ws-action-btn ws-action-btn-sm ws-import-btn">Back</button>
+                              <button type="button" id="ws-publish-confirm" class="ws-action-btn ws-action-btn-sm ws-import-btn"><i class="fa-brands fa-github"></i> Publish</button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
                       <button id="delete-workspace" class="ws-action-btn ws-action-btn-sm ws-action-btn-danger" title="Delete Workspace"><i class="fas fa-trash"></i></button>
                     </div>
                   </div>

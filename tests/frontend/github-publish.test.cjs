@@ -1,0 +1,179 @@
+// node --test tests/frontend/*.test.cjs
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  publishWorkspaceToGithub,
+  exportedProjectFiles,
+  isPublishablePath,
+  planGithubPublish,
+} = require('../../frontend/js/github-publish.js');
+
+const TOKEN = 'github_pat_TEST0123456789abcdef';
+
+// A stand-in for api.github.com that records every request and answers like GitHub does.
+function fakeGithub({ failOn = {}, emptyRefAttempts = 0 } = {}) {
+  const calls = [];
+  let refMisses = 0;
+  const fetchImpl = async (url, options) => {
+    const { pathname } = new URL(url);
+    const body = options.body ? JSON.parse(options.body) : null;
+    calls.push({ url, method: options.method, headers: options.headers, body, options });
+    const reply = (status, data) => ({ ok: status < 300, status, json: async () => data });
+    const key = `${options.method} ${pathname}`;
+    if (failOn[key]) return reply(failOn[key].status, failOn[key].data || { message: 'nope' });
+    if (key === 'GET /user') return reply(200, { login: 'alice' });
+    if (key === 'POST /user/repos') return reply(201, { owner: { login: 'alice' }, name: body.name, default_branch: 'main' });
+    if (key === 'GET /repos/acme/vault') return reply(200, { owner: { login: 'acme' }, name: 'vault', default_branch: 'trunk' });
+    if (/\/git\/ref\/heads\//.test(pathname)) {
+      if (refMisses < emptyRefAttempts) {
+        refMisses += 1;
+        return reply(409, { message: 'Git Repository is empty.' });
+      }
+      return reply(200, { object: { sha: 'parent-sha' } });
+    }
+    if (/\/git\/commits\/parent-sha$/.test(pathname)) return reply(200, { tree: { sha: 'base-tree' } });
+    if (/\/git\/blobs$/.test(pathname)) return reply(201, { sha: `blob-${calls.length}` });
+    if (/\/git\/trees$/.test(pathname)) return reply(201, { sha: 'new-tree' });
+    if (/\/git\/commits$/.test(pathname)) return reply(201, { sha: 'new-commit', html_url: 'https://github.com/x/commit/new-commit' });
+    if (/\/git\/refs\/heads\//.test(pathname) && options.method === 'PATCH') return reply(200, { object: { sha: body.sha } });
+    return reply(404, { message: `unexpected ${key}` });
+  };
+  return { calls, fetchImpl };
+}
+
+const files = { 'Cargo.toml': '[package]\nname = "vault"\n', 'src/lib.rs': '#![no_std]\n' };
+
+test('a new repository gets the workspace as one commit', async () => {
+  const github = fakeGithub();
+  const result = await publishWorkspaceToGithub({
+    token: ` ${TOKEN} `, files, target: { mode: 'new', name: 'my-vault', isPrivate: true },
+    fetchImpl: github.fetchImpl, sleep: async () => {},
+  });
+  assert.equal(result.repoUrl, 'https://github.com/alice/my-vault');
+  assert.equal(result.files, 3, 'the two files and a .gitignore for the new repository');
+  const steps = github.calls.map((c) => `${c.method} ${new URL(c.url).pathname}`);
+  assert.deepEqual(steps, [
+    'GET /user',
+    'POST /user/repos',
+    'GET /repos/alice/my-vault/git/ref/heads/main',
+    'GET /repos/alice/my-vault/git/commits/parent-sha',
+    'POST /repos/alice/my-vault/git/blobs',
+    'POST /repos/alice/my-vault/git/blobs',
+    'POST /repos/alice/my-vault/git/blobs',
+    'POST /repos/alice/my-vault/git/trees',
+    'POST /repos/alice/my-vault/git/commits',
+    'PATCH /repos/alice/my-vault/git/refs/heads/main',
+  ]);
+  assert.equal(github.calls[1].body.private, true);
+  assert.equal(github.calls[7].body.base_tree, 'base-tree', 'files the workspace lacks stay');
+  assert.deepEqual(github.calls[7].body.tree.map((e) => e.path).sort(), ['.gitignore', 'Cargo.toml', 'src/lib.rs']);
+  assert.deepEqual(github.calls[8].body.parents, ['parent-sha']);
+  assert.equal(github.calls[9].body.force, false, 'never a forced push');
+});
+
+test('the token goes only to api.github.com, only in the Authorization header', async () => {
+  const github = fakeGithub();
+  await publishWorkspaceToGithub({
+    token: TOKEN, files, target: { mode: 'existing', fullName: 'acme/vault' }, fetchImpl: github.fetchImpl,
+  });
+  for (const call of github.calls) {
+    assert.equal(new URL(call.url).origin, 'https://api.github.com');
+    assert.ok(!call.url.includes(TOKEN), 'not in the URL');
+    assert.ok(!JSON.stringify(call.body || {}).includes(TOKEN), 'not in a body');
+    assert.equal(call.headers.Authorization, `Bearer ${TOKEN}`);
+    assert.equal(call.options.credentials, 'omit');
+    assert.equal(call.options.referrerPolicy, 'no-referrer');
+  }
+  // An existing repository: its own default branch, no repository created.
+  assert.ok(github.calls.some((c) => c.url.endsWith('/git/refs/heads/trunk') && c.method === 'PATCH'));
+  assert.ok(!github.calls.some((c) => c.url.endsWith('/user/repos')));
+});
+
+test('a repository created a moment ago is waited for', async () => {
+  const github = fakeGithub({ emptyRefAttempts: 2 });
+  const waits = [];
+  const result = await publishWorkspaceToGithub({
+    token: TOKEN, files, target: { mode: 'new', name: 'fresh' }, fetchImpl: github.fetchImpl,
+    sleep: async (ms) => waits.push(ms),
+  });
+  assert.equal(result.repo, 'fresh');
+  assert.deepEqual(waits, [1000, 2000]);
+});
+
+test('what GitHub refuses comes back as a plain message, without the token', async () => {
+  const cases = [
+    [{ 'GET /user': { status: 401 } }, /didn't accept this token/],
+    [{ 'POST /user/repos': { status: 422, data: { errors: [{ message: 'name already exists on this account' }] } } }, /name already exists/],
+    [{ 'POST /user/repos': { status: 403 } }, /permission to create repositories/],
+  ];
+  for (const [failOn, expected] of cases) {
+    const github = fakeGithub({ failOn });
+    await assert.rejects(
+      publishWorkspaceToGithub({ token: TOKEN, files, target: { mode: 'new', name: 'x' }, fetchImpl: github.fetchImpl }),
+      (error) => expected.test(error.message) && !error.message.includes(TOKEN),
+    );
+  }
+  const missing = fakeGithub({ failOn: { 'GET /repos/acme/gone': { status: 404 } } });
+  await assert.rejects(
+    publishWorkspaceToGithub({ token: TOKEN, files, target: { mode: 'existing', fullName: 'acme/gone' }, fetchImpl: missing.fetchImpl }),
+    /Repository not found/,
+  );
+});
+
+test('bad input is refused before anything is sent', async () => {
+  const github = fakeGithub();
+  const attempts = [
+    { token: '', target: { mode: 'new', name: 'ok' } },
+    { token: 'has space', target: { mode: 'new', name: 'ok' } },
+    { token: TOKEN, target: { mode: 'new', name: '../evil' } },
+    { token: TOKEN, target: { mode: 'existing', fullName: 'no-slash' } },
+    { token: TOKEN, target: { mode: 'other' } },
+  ];
+  for (const attempt of attempts) {
+    await assert.rejects(publishWorkspaceToGithub({ ...attempt, files, fetchImpl: github.fetchImpl }));
+  }
+  assert.equal(github.calls.length, 0);
+});
+
+test('only relative, clean paths are published; exports get a .gitignore', () => {
+  for (const ok of ['Cargo.toml', 'src/lib.rs', 'src/a.b/c.rs']) assert.ok(isPublishablePath(ok), ok);
+  for (const bad of ['', '/etc/passwd', '../x', 'src//lib.rs', 'src/./lib.rs']) assert.ok(!isPublishablePath(bad), bad);
+  const exported = exportedProjectFiles(files, { withNote: true });
+  assert.match(exported['.gitignore'], /\/target/);
+  assert.match(exported['CONTINUE-LOCALLY.md'], /stellar contract build/);
+  assert.equal(exportedProjectFiles({ ...files, '.gitignore': 'mine' })['.gitignore'], 'mine');
+  assert.ok(!('CONTINUE-LOCALLY.md' in exportedProjectFiles(files)));
+});
+
+test("an existing repository's own .gitignore is never replaced by ours", async () => {
+  const github = fakeGithub();
+  const result = await publishWorkspaceToGithub({
+    token: TOKEN, files: { 'src/lib.rs': '#![no_std]\n' }, target: { mode: 'existing', fullName: 'acme/vault' },
+    fetchImpl: github.fetchImpl,
+  });
+  assert.equal(result.files, 1);
+  const tree = github.calls.find((c) => c.url.endsWith('/git/trees')).body.tree;
+  assert.deepEqual(tree.map((e) => e.path), ['src/lib.rs']);
+});
+
+test('.github/ is held back unless the user asked for it, and the plan is what gets sent', async () => {
+  const withWorkflow = { ...files, '.github/workflows/ci.yml': 'on: push\n', '.githubish': 'x' };
+  const plan = planGithubPublish(withWorkflow, { mode: 'existing', fullName: 'acme/vault' });
+  assert.deepEqual(plan.paths, ['.githubish', 'Cargo.toml', 'src/lib.rs']);
+  assert.deepEqual(plan.heldBack, ['.github/workflows/ci.yml']);
+  const newPlan = planGithubPublish(withWorkflow, { mode: 'new', name: 'v' }, { includeGithubDir: true });
+  assert.deepEqual(newPlan.paths, ['.github/workflows/ci.yml', '.githubish', '.gitignore', 'Cargo.toml', 'src/lib.rs']);
+  assert.deepEqual(newPlan.heldBack, []);
+
+  for (const includeGithubDir of [false, true]) {
+    const github = fakeGithub();
+    await publishWorkspaceToGithub({
+      token: TOKEN, files: withWorkflow, target: { mode: 'existing', fullName: 'acme/vault' }, includeGithubDir,
+      fetchImpl: github.fetchImpl,
+    });
+    const sent = github.calls.find((c) => c.url.endsWith('/git/trees')).body.tree.map((e) => e.path).sort();
+    const expected = planGithubPublish(withWorkflow, { mode: 'existing', fullName: 'acme/vault' }, { includeGithubDir }).paths;
+    assert.deepEqual(sent, expected);
+    assert.equal(sent.includes('.github/workflows/ci.yml'), includeGithubDir);
+  }
+});
