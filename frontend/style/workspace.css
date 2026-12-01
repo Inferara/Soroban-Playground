@@ -515,10 +515,15 @@
   display: none;
 }
 
-/* The token shows as dots without being a password field, so browsers don't offer to save it. */
-.ws-publish-secret {
-  -webkit-text-security: disc;
-  text-security: disc;
+/* While an IME composes into the token field, the composed text is hidden; it joins the token
+   (kept outside the page, see attachSecretField) when composition ends. */
+.secret-composing {
+  color: transparent !important;
+  text-shadow: none !important;
+}
+
+.ws-publish-warning-text {
+  color: var(--danger-color);
 }
 
 .ws-publish-files {

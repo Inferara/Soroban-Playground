@@ -12,6 +12,7 @@ on:
       - deploy/soropg-start.sh
       - scripts/scan-image-secrets.sh
       - scripts/docker-cli-memory.sh
+      - scripts/vendor-frontend.sh
       - Cargo.toml
       - Cargo.lock
       - src/**
@@ -26,6 +27,7 @@ on:
       - deploy/soropg-start.sh
       - scripts/scan-image-secrets.sh
       - scripts/docker-cli-memory.sh
+      - scripts/vendor-frontend.sh
       - Cargo.toml
       - Cargo.lock
       - src/**
@@ -84,6 +86,21 @@ jobs:
           curl -fsS -o /dev/null http://127.0.0.1:8080/docs/
           test "$(docker inspect --format '{{.Config.User}}' soropg-server:ci)" = "10001:10001"
           test "$(docker exec server-smoke cat /usr/local/share/soropg-source-commit)" = "$GITHUB_SHA"
+          # The page is never kept, it names its scripts by this build's version, those are kept
+          # for good, and every response carries the Content-Security-Policy.
+          version=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
+          page=$(curl -fsS -D "$RUNNER_TEMP/page-headers" http://127.0.0.1:8080/)
+          grep -qi '^cache-control: no-cache' "$RUNNER_TEMP/page-headers"
+          grep -qi "^content-security-policy: default-src 'self'; script-src 'self';" "$RUNNER_TEMP/page-headers"
+          printf '%s' "$page" | grep -q "vendor/monaco-editor/vs/loader.js?v=$version"
+          ! printf '%s' "$page" | grep -q 'v=0\.8\.2'
+          ! printf '%s' "$page" | grep -qE 'cdn\.jsdelivr|cdnjs|unpkg'
+          curl -fsS -D - -o /dev/null "http://127.0.0.1:8080/vendor/monaco-editor/vs/loader.js?v=$version" \
+            | grep -qi '^cache-control: public, max-age=31536000, immutable'
+          curl -fsS -o /dev/null http://127.0.0.1:8080/vendor/monaco-editor/vs/editor/editor.main.js
+          curl -fsS -o /dev/null http://127.0.0.1:8080/vendor/stellar-sdk/stellar-sdk.min.js
+          curl -fsS -o /dev/null http://127.0.0.1:8080/vendor/fontawesome/webfonts/fa-solid-900.woff2
+          docker exec server-smoke sh -c '! grep -rq "v=0\.8\.2" /app/frontend/index.html /app/frontend/js'
           docker logs server-smoke
           docker rm -f server-smoke
       - name: The image's egress proxy refuses a bad allow-list and starts with a good one

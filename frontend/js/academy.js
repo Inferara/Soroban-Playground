@@ -158,7 +158,7 @@ function renderAcademyWelcome() {
 
     card.innerHTML = `
       <span class="academy-course-icon">
-        <img src="/img/academy-icons/${lesson.number}.png" alt="" loading="lazy" onerror="this.remove()">
+        <img src="/img/academy-icons/${lesson.number}.png" alt="" loading="lazy">
         <span>${lesson.number}</span>
       </span>
       <span class="academy-course-card-copy">
@@ -168,6 +168,8 @@ function renderAcademyWelcome() {
       <span class="academy-card-meta"></span>
       <i class="${statusIcon}" aria-hidden="true"></i>
     `;
+    // No inline handlers: the Content-Security-Policy runs scripts from files only.
+    card.querySelector('img')?.addEventListener('error', (event) => event.currentTarget.remove());
     card.querySelector('strong').textContent = getAcademyLessonDisplayTitle(lesson);
     card.querySelector('small').textContent = lesson.summary;
     card.querySelector('.academy-card-meta').textContent = lesson.comingSoon ? 'Coming soon' : `${lesson.duration} - ${lesson.level}`;
@@ -353,29 +355,17 @@ function renderAcademyProgress() {
   renderAcademy();
 }
 
-function loadYouTubeIframeApi() {
-  if (window.YT && window.YT.Player) {
-    return Promise.resolve(window.YT);
-  }
-  if (academyYoutubeApiPromise) {
-    return academyYoutubeApiPromise;
-  }
-  academyYoutubeApiPromise = new Promise((resolve) => {
-    const previousReady = window.onYouTubeIframeAPIReady;
-    window.onYouTubeIframeAPIReady = () => {
-      if (typeof previousReady === 'function') previousReady();
-      resolve(window.YT);
-    };
-    if (!document.querySelector('script[src="https://www.youtube.com/iframe_api"]')) {
-      const script = document.createElement('script');
-      script.src = 'https://www.youtube.com/iframe_api';
-      document.head.appendChild(script);
-    }
-  });
-  return academyYoutubeApiPromise;
+// The lesson video is a plain embedded player from youtube-nocookie.com: the page runs no
+// YouTube script (its Content-Security-Policy allows only its own scripts, and only this
+// player as a frame). A lesson counts as started when the user clicks into the player, which
+// moves focus from the page to the frame.
+const ACADEMY_VIDEO_ORIGIN = 'https://www.youtube-nocookie.com';
+
+function academyVideoEmbedUrl(videoId) {
+  return `${ACADEMY_VIDEO_ORIGIN}/embed/${encodeURIComponent(videoId)}?rel=0`;
 }
 
-async function initAcademyVideo() {
+function initAcademyVideo() {
   const lesson = getAcademyLesson();
   const stage = document.getElementById('academy-video-stage');
   if (!stage || academyView !== 'course') return;
@@ -395,32 +385,28 @@ async function initAcademyVideo() {
     return;
   }
 
-  stage.innerHTML = '<div id="academy-youtube-player"></div>';
-  try {
-    const yt = await loadYouTubeIframeApi();
-    academyYoutubePlayer = new yt.Player('academy-youtube-player', {
-      videoId: lesson.videoId,
-      playerVars: {
-        modestbranding: 1,
-        rel: 0,
-      },
-      events: {
-        onStateChange: (event) => {
-          if (event.data === yt.PlayerState.PLAYING) {
-            setAcademyLessonProgress(lesson.id, { videoStartedAt: Date.now() });
-          }
-        },
-      },
-    });
-  } catch (error) {
-    console.error('Failed to initialize academy video:', error);
-    stage.innerHTML = `
-      <div class="academy-video-placeholder">
-        <i class="fab fa-youtube"></i>
-        <span>Video could not be loaded.</span>
-      </div>
-    `;
-  }
+  const frame = document.createElement('iframe');
+  frame.id = 'academy-youtube-player';
+  frame.src = academyVideoEmbedUrl(lesson.videoId);
+  frame.title = lesson.title ? `Video: ${lesson.title}` : 'Lesson video';
+  frame.allow = 'accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen';
+  frame.referrerPolicy = 'strict-origin-when-cross-origin';
+  frame.loading = 'lazy';
+  stage.replaceChildren(frame);
+
+  const onBlur = () => {
+    if (document.activeElement === frame) {
+      setAcademyLessonProgress(lesson.id, { videoStartedAt: Date.now() });
+      window.removeEventListener('blur', onBlur);
+    }
+  };
+  window.addEventListener('blur', onBlur);
+  academyYoutubePlayer = {
+    destroy() {
+      window.removeEventListener('blur', onBlur);
+      frame.remove();
+    },
+  };
 }
 
 function selectAcademyLesson(lessonId) {
@@ -609,4 +595,5 @@ function setupAcademy() {
   }
 }
 
-require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs' } });
+// Monaco comes from this server (scripts/vendor-frontend.sh), not a CDN.
+require.config({ paths: { vs: '/vendor/monaco-editor/vs' }, urlArgs: 'v=0.8.2' });

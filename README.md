@@ -72,7 +72,9 @@ sudo systemctl start docker
 exit
 docker build --pull --no-cache -f Dockerfile.sandbox -t wasm_sandbox .
 
-# Build the docs and app, then run the binary
+# Fetch the browser libraries the page serves itself (into frontend/vendor), build the docs
+# and app, then run the binary
+scripts/vendor-frontend.sh
 npm --prefix docs run build
 cargo build --release
 ./target/release/Soroban-Playground --port 3003
@@ -82,6 +84,8 @@ cargo build --release
 # Rebuild and restart oneliner:
 npm --prefix docs run build; cargo build --release; ./target/release/Soroban-Playground --port 3003
 ```
+
+The hosted IDE sends a Content-Security-Policy (`src/csp.rs`): it runs only its own scripts and connects only to GitHub, the Stellar endpoints listed in `frontend/js/allowed-hosts.js` and servers on the user's computer. A custom network in Settings may use one of those or `localhost`; to use another RPC host, run the IDE locally and add it to both lists (a test keeps them equal).
 
 ## Production
 Additional steps to run it up on a remote server
@@ -98,7 +102,8 @@ Projects may only use crates.io dependencies (no `git`, `path` or other registri
 # Enable docker after reset
 sudo systemctl enable docker
 
-# Build the docs and release binary
+# Fetch the browser libraries, build the docs and release binary
+scripts/vendor-frontend.sh
 npm --prefix docs run build
 cargo build --release
 
@@ -138,7 +143,8 @@ docker system prune -a
 docker build --pull --no-cache -f Dockerfile.sandbox -t wasm_sandbox .
 docker volume ls -q --filter name=soropg- | xargs -r docker volume rm
 
-# Build the docs and release binary
+# Fetch the browser libraries, build the docs and release binary
+scripts/vendor-frontend.sh
 npm --prefix docs run build
 cargo build --release
 

@@ -177,3 +177,45 @@ test('.github/ is held back unless the user asked for it, and the plan is what g
     assert.equal(sent.includes('.github/workflows/ci.yml'), includeGithubDir);
   }
 });
+
+test('the token field edits a secret the page never shows', () => {
+  const { applySecretEdit } = require('../../frontend/js/github-publish.js');
+  let state = applySecretEdit('', 0, 0, 'insertFromPaste', 'github_pat_ABC');
+  assert.deepEqual(state, { secret: 'github_pat_ABC', caret: 14 });
+  state = applySecretEdit(state.secret, 14, 14, 'deleteContentBackward');
+  assert.deepEqual(state, { secret: 'github_pat_AB', caret: 13 });
+  state = applySecretEdit(state.secret, 0, 0, 'deleteContentBackward');
+  assert.equal(state.secret, 'github_pat_AB', 'nothing before the caret');
+  state = applySecretEdit(state.secret, 0, 7, 'insertText', 'X');
+  assert.deepEqual(state, { secret: 'Xpat_AB', caret: 1 });
+  state = applySecretEdit(state.secret, 1, 1, 'deleteContentForward');
+  assert.equal(state.secret, 'Xat_AB');
+  state = applySecretEdit(state.secret, 2, 4, 'deleteByCut');
+  assert.deepEqual(state, { secret: 'XaAB', caret: 2 });
+  state = applySecretEdit('abcdef', 3, 3, 'deleteWordBackward');
+  assert.deepEqual(state, { secret: 'def', caret: 0 });
+  state = applySecretEdit('abcdef', 3, 3, 'deleteSoftLineForward');
+  assert.deepEqual(state, { secret: 'abc', caret: 3 });
+  state = applySecretEdit('abc', 1, 1, 'insertFromDrop', 'X\nY\r');
+  assert.equal(state.secret, 'aXYbc', 'line breaks never get into a token');
+  state = applySecretEdit('abc', 9, 9, 'insertText', 'd');
+  assert.deepEqual(state, { secret: 'abcd', caret: 4 }, 'a caret past the end is clamped');
+});
+
+test('a token with spaces or non-ASCII characters is refused before anything is sent', async () => {
+  const { publishWorkspaceToGithub, GithubPublishError } = require('../../frontend/js/github-publish.js');
+  for (const token of ['ghp_a b', 'ghp_かな', 'ghp_é']) {
+    let called = false;
+    await assert.rejects(
+      publishWorkspaceToGithub({
+        token,
+        files: { 'Cargo.toml': '' },
+        target: { mode: 'new', name: 'x', isPrivate: true },
+        message: 'm',
+        fetchImpl: async () => { called = true; throw new Error('no'); },
+      }),
+      (error) => error instanceof GithubPublishError && /doesn't look like a GitHub token/.test(error.message),
+    );
+    assert.equal(called, false, token);
+  }
+});

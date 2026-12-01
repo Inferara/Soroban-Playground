@@ -1,0 +1,139 @@
+//! The Content-Security-Policy the server sends.
+//!
+//! The IDE runs only scripts from its own origin: the third-party libraries are served from
+//! /vendor (scripts/vendor-frontend.sh), and there are no inline scripts or event handlers. It
+//! connects only to this server, GitHub, the Stellar endpoints in `CONNECT_ORIGINS` and servers
+//! on the user's own computer (a local network). `frontend/js/allowed-hosts.js` holds the same
+//! list for the page's own checks and messages; a test keeps the two equal.
+//!
+//! The docs (/docs, a Starlight site) use inline scripts for their theme and search, so they get
+//! a policy of their own that allows those but connects to nothing outside this server.
+
+/// The origins the IDE may connect to besides itself (connect-src).
+pub const CONNECT_ORIGINS: &[&str] = &[
+    "https://api.github.com",
+    "https://raw.githubusercontent.com",
+    "https://gist.githubusercontent.com",
+    "https://soroban-testnet.stellar.org",
+    "https://rpc-futurenet.stellar.org",
+    "https://mainnet.sorobanrpc.com",
+    "https://horizon.stellar.org",
+    "https://horizon-testnet.stellar.org",
+    "https://horizon-futurenet.stellar.org",
+    "https://friendbot.stellar.org",
+    "https://friendbot-futurenet.stellar.org",
+    "https://soroban-rpc.testnet.stellar.gateway.fm",
+    "https://soroban-rpc.mainnet.stellar.gateway.fm",
+    "https://stellar-soroban-testnet-public.nodies.app",
+    "https://stellar-soroban-public.nodies.app",
+    "https://stellar.api.onfinality.io",
+    "https://rpc.lightsail.network",
+    "https://archive-rpc.lightsail.network",
+    "https://rpc.ankr.com",
+];
+
+/// A local network (Settings): a server on the user's own computer.
+const LOCAL_ORIGINS: &str =
+    "http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*";
+
+/// The wallet kit shows the wallets' icons from there.
+const IMAGE_ORIGINS: &str = "https://stellar.creit.tech";
+
+/// The Academy's lesson videos: a plain embedded player, no YouTube script in the page.
+const VIDEO_ORIGIN: &str = "https://www.youtube-nocookie.com";
+
+fn app_policy() -> String {
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob: {IMAGE_ORIGINS}; font-src 'self' data:; worker-src 'self' blob:; \
+         connect-src 'self' {} {LOCAL_ORIGINS}; frame-src {VIDEO_ORIGIN}; object-src 'none'; base-uri 'self'; \
+         form-action 'self'; frame-ancestors 'none'",
+        CONNECT_ORIGINS.join(" ")
+    )
+}
+
+const DOCS_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
+     style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; \
+     object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+static APP_POLICY: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(app_policy);
+
+/// The policy for a response to `path`.
+pub fn policy_for(path: &str) -> &'static str {
+    if path == "/docs" || path.starts_with("/docs/") {
+        DOCS_POLICY
+    } else {
+        APP_POLICY.as_str()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The origins listed in frontend/js/allowed-hosts.js's ALLOWED_CONNECT_ORIGINS.
+    fn page_list() -> Vec<String> {
+        let source = include_str!("../frontend/js/allowed-hosts.js");
+        let start = source
+            .find("const ALLOWED_CONNECT_ORIGINS")
+            .expect("the list is there");
+        let end = start + source[start..].find("]);").expect("the list ends");
+        source[start..end]
+            .split('\'')
+            .filter(|part| part.starts_with("https://"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn the_page_and_the_policy_allow_the_same_origins() {
+        let page = page_list();
+        assert!(!page.is_empty());
+        assert_eq!(
+            page,
+            CONNECT_ORIGINS
+                .iter()
+                .map(|o| o.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_app_runs_only_its_own_scripts() {
+        let policy = policy_for("/");
+        assert!(policy.contains("script-src 'self';"), "{policy}");
+        assert!(
+            !policy.contains("unsafe-inline';")
+                || !policy.contains("script-src 'self' 'unsafe-inline'")
+        );
+        assert!(
+            !policy.contains("cdn.jsdelivr") && !policy.contains("cdnjs"),
+            "no CDN: {policy}"
+        );
+        assert!(
+            policy.contains("connect-src 'self' https://api.github.com "),
+            "{policy}"
+        );
+        assert!(policy.contains("frame-ancestors 'none'"));
+        assert!(
+            policy.contains("frame-src https://www.youtube-nocookie.com;"),
+            "only the lesson video player may be framed: {policy}"
+        );
+        assert!(!policy.contains("youtube.com/iframe_api") && !policy.contains("script-src 'self' https"));
+        assert_eq!(policy_for("/js/main.js"), policy);
+        assert_eq!(
+            policy_for("/docsx"),
+            policy,
+            "only /docs itself gets the docs policy"
+        );
+    }
+
+    #[test]
+    fn the_docs_connect_to_nothing_else() {
+        for path in ["/docs", "/docs/", "/docs/continue-locally/"] {
+            let policy = policy_for(path);
+            assert!(policy.contains("connect-src 'self';"), "{path}: {policy}");
+            assert!(!policy.contains("api.github.com"));
+        }
+    }
+}

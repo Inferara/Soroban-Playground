@@ -345,6 +345,10 @@ function validateNetworkUrl(url, fieldName) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`${fieldName} must use http or https.`);
   }
+  // The hosted IDE only connects where its Content-Security-Policy allows (allowed-hosts.js).
+  if (!isAllowedNetworkUrl(url)) {
+    throw new Error(`${fieldName}: this IDE can only use a server on this computer (localhost) or one of the public endpoints listed under the settings. To use another host, run the IDE locally.`);
+  }
 }
 
 function getLocalNetworkInputConfig() {

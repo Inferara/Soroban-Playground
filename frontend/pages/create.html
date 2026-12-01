@@ -41,13 +41,14 @@
                             <label class="ws-publish-choice"><input type="checkbox" id="ws-publish-private" checked /> Private</label>
                             <label class="ws-publish-choice"><input type="radio" name="ws-publish-mode" value="existing" /> Existing repository</label>
                             <input type="text" id="ws-publish-repo-full" placeholder="owner/repository" spellcheck="false" autocomplete="off" disabled />
-                            <input type="text" id="ws-publish-token" class="ws-publish-secret" placeholder="GitHub token" spellcheck="false"
+                            <input type="text" id="ws-publish-token" placeholder="GitHub token" spellcheck="false"
                               autocomplete="off" autocapitalize="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
                             <p class="ws-publish-note">Use a fine-grained token with read and write access to repository contents (and, for a new repository, to administration). Your browser sends it only to api.github.com: it isn't stored or sent to this IDE, and the field is cleared when this closes. See <a href="/docs/continue-locally/" target="_blank" rel="noopener">Continue Locally</a>.</p>
                             <button type="button" id="ws-publish-button" class="ws-action-btn ws-action-btn-sm ws-import-btn"><i class="fas fa-list-check"></i> Review</button>
                           </div>
                           <div id="ws-publish-review" class="ws-publish-step" hidden>
                             <div class="ws-publish-title">Check before publishing</div>
+                            <p id="ws-publish-changed" class="ws-publish-note ws-publish-warning-text" hidden>The workspace changed since you reviewed it. Check the list again, then publish.</p>
                             <p id="ws-publish-summary" class="ws-publish-note"></p>
                             <ul id="ws-publish-files" class="ws-publish-files"></ul>
                             <label id="ws-publish-github-dir-row" class="ws-publish-choice ws-publish-warning" hidden><input type="checkbox" id="ws-publish-github-dir" /> <span></span></label>

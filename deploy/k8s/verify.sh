@@ -304,6 +304,17 @@ done
 # --- The page is served with a valid certificate.
 if curl -fsS --max-time 15 "$url/" >/dev/null; then pass "$url serves the page with a valid certificate"; else fail "$url is not reachable with a valid certificate"; fi
 
+# --- The page runs only its own scripts (src/csp.rs), and loads no third-party code.
+page_headers=$(curl -fsS --max-time 15 -D - -o /dev/null "$url/" | tr -d '\r' || true)
+page_body=$(curl -fsS --max-time 15 "$url/" || true)
+if printf '%s\n' "$page_headers" | grep -qi "^content-security-policy: default-src 'self'; script-src 'self';" \
+    && printf '%s\n' "$page_headers" | grep -qi "frame-ancestors 'none'" \
+    && ! printf '%s' "$page_body" | grep -qE 'cdn\.jsdelivr|cdnjs|unpkg'; then
+    pass "the page sends its Content-Security-Policy and loads no third-party scripts"
+else
+    fail "the page's Content-Security-Policy is missing or it loads third-party scripts"
+fi
+
 # --- Scout really analyses contracts: the live IDE's Scout, run on the known-bad contract
 # (frontend/templates/scout-check), reports every finding in its expected.txt. A Scout that
 # can't analyse prints "0 findings" or an error instead. Takes a minute or two.
