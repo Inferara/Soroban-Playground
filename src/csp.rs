@@ -6,8 +6,10 @@
 //! on the user's own computer (a local network). `frontend/js/allowed-hosts.js` holds the same
 //! list for the page's own checks and messages; a test keeps the two equal.
 //!
-//! The docs (/docs, a Starlight site) use inline scripts for their theme and search, so they get
-//! a policy of their own that allows those but connects to nothing outside this server.
+//! The docs (/docs, a Starlight site) get a policy of their own: scripts from this server only
+//! too (the docs build moves Starlight's inline scripts into files, see
+//! docs/scripts/external-scripts.mjs), WebAssembly for the search index, and no connections
+//! outside this server.
 
 /// The origins the IDE may connect to besides itself (connect-src).
 pub const CONNECT_ORIGINS: &[&str] = &[
@@ -52,7 +54,7 @@ fn app_policy() -> String {
     )
 }
 
-const DOCS_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
+const DOCS_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
      style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; \
      object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
@@ -132,6 +134,10 @@ mod tests {
     fn the_docs_connect_to_nothing_else() {
         for path in ["/docs", "/docs/", "/docs/continue-locally/"] {
             let policy = policy_for(path);
+            assert!(
+                policy.contains("script-src 'self' 'wasm-unsafe-eval';"),
+                "no inline scripts in the docs either: {path}: {policy}"
+            );
             assert!(policy.contains("connect-src 'self';"), "{path}: {policy}");
             assert!(!policy.contains("api.github.com"));
         }

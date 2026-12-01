@@ -23,9 +23,11 @@ cp "$modules/@stellar/stellar-sdk/dist/stellar-sdk.min.js" "$out/stellar-sdk/"
 cp "$modules/fflate/umd/index.js" "$out/fflate/"
 cp -R "$modules/monaco-editor/min/vs" "$out/monaco-editor/"
 cp -R "$modules/@fortawesome/fontawesome-free/css" "$modules/@fortawesome/fontawesome-free/webfonts" "$out/fontawesome/"
-# The licences go with the code.
-cp "$modules/@stellar/stellar-sdk/LICENSE" "$out/stellar-sdk/" 2>/dev/null || true
-cp "$modules/fflate/LICENSE" "$out/fflate/" 2>/dev/null || true
-cp "$modules/monaco-editor/LICENSE" "$out/monaco-editor/" 2>/dev/null || true
-cp "$modules/@fortawesome/fontawesome-free/LICENSE.txt" "$out/fontawesome/" 2>/dev/null || true
+# The licences and notices go with the code. A missing file fails the build: the server
+# distributes these files, so their notices must ship with them.
+cp "$modules/@stellar/stellar-sdk/LICENSE" "$out/stellar-sdk/"
+node "$root/scripts/stellar-sdk-notices.cjs" "$modules" "$out/stellar-sdk/THIRD-PARTY-NOTICES.txt"
+cp "$modules/fflate/LICENSE" "$out/fflate/"
+cp "$modules/monaco-editor/LICENSE" "$modules/monaco-editor/ThirdPartyNotices.txt" "$out/monaco-editor/"
+cp "$modules/@fortawesome/fontawesome-free/LICENSE.txt" "$out/fontawesome/"
 echo "vendored into $out"

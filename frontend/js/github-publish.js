@@ -251,15 +251,17 @@ function attachSecretField(input) {
   });
   // IME composition can't be cancelled: hide the field's text while composing, then take the
   // composed text into the secret and put the mask back.
+  // Composing over a selection replaces it, as typing would.
   let composeStart = 0;
+  let composeEnd = 0;
   input.addEventListener('compositionstart', () => {
     composeStart = input.selectionStart ?? secret.length;
+    composeEnd = input.selectionEnd ?? composeStart;
     input.classList.add('secret-composing');
   });
   input.addEventListener('compositionend', (event) => {
     input.classList.remove('secret-composing');
-    const selectionEnd = composeStart;
-    const result = applySecretEdit(secret, composeStart, selectionEnd, 'insertText', event.data);
+    const result = applySecretEdit(secret, composeStart, composeEnd, 'insertText', event.data);
     secret = result.secret;
     render(result.caret);
   });

@@ -110,8 +110,10 @@ async fn main() -> std::io::Result<()> {
                 let response = srv.call(req);
                 async move {
                     let mut response = response.await?;
+                    let successful = response.status().is_success();
                     let headers = response.headers_mut();
                     if let Some(value) = cache {
+                        let value = cache_headers::for_response(value, successful);
                         if !headers.contains_key(header::CACHE_CONTROL) {
                             headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static(value));
                         }

@@ -50,6 +50,16 @@ pub fn cache_control_for(path: &str, query: &str) -> &'static str {
     cache_control(path, query, &RUNNING_VERSION)
 }
 
+/// What a response actually gets: only a successful answer may be kept, so a "not found" for
+/// a URL carrying the running version is never stored for good.
+pub fn for_response(chosen: &'static str, successful: bool) -> &'static str {
+    if successful {
+        chosen
+    } else {
+        "no-cache"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +113,13 @@ mod tests {
         assert_eq!(version_from_commit("unknown"), "");
         assert_eq!(version_from_commit(""), "");
         assert_eq!(version_from_commit("264a1917"), "", "too short to trust");
+    }
+
+    #[test]
+    fn only_successful_answers_are_kept() {
+        let kept = cache_control("/js/main.js", &format!("v={V}"), V);
+        assert_eq!(for_response(kept, true), kept);
+        assert_eq!(for_response(kept, false), "no-cache");
+        assert_eq!(for_response("no-cache", false), "no-cache");
     }
 }
