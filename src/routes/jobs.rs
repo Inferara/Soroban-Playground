@@ -106,10 +106,17 @@ where
         .streaming(stream)
 }
 
-/// Identifies who a job belongs to, for the per-client queue limits: the connection address
-/// (see `client_address`). Sign-in will replace this with the user.
+/// Identifies who a contract interface lookup belongs to, for the per-client queue limits: the
+/// connection address (see `client_address`). The contract explorer works without sign-in.
 pub fn client_key(req: &HttpRequest) -> String {
     crate::client_address::client_key(req)
+}
+
+/// Who a build, test or Scout run belongs to: the signed-in user (see `auth.rs`), or the
+/// connection address when sign-in is off. Without sign-in where it is needed, the 401 to send
+/// back, counted as a refused job.
+pub async fn signed_in_client(req: &HttpRequest, auth: &crate::auth::AuthState, job: Job) -> Result<String, HttpResponse> {
+    auth.require(req).await.inspect_err(|_| stats::record(event_for(job), stats::Outcome::Refused))
 }
 
 pub fn queue_position_message(position: usize) -> String {
@@ -211,6 +218,8 @@ mod tests {
             max_waiting: 10,
             max_running_per_client: 1,
             max_waiting_per_client: 1,
+            hourly_per_client: 1000,
+            daily_per_client: 1000,
         }
     }
 

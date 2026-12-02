@@ -436,6 +436,56 @@ textarea::placeholder {
   margin: 0 2px;
 }
 
+/* Sign-in through the portal (js/sign-in.js). Outside #header-menu, so it stays on small screens. */
+.sign-in-slot {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  font-size: 0.6em;
+  color: var(--text-dim);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sign-in-slot[hidden] {
+  display: none;
+}
+
+.sign-in-slot .sign-in-button {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  margin: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-light);
+  font-size: inherit;
+  line-height: 1.4;
+  text-decoration: none;
+}
+
+.sign-in-slot .sign-in-button:hover:not(:disabled) {
+  border-color: var(--text-dim);
+  transform: none;
+  box-shadow: none;
+}
+
+.sign-in-name {
+  color: var(--text-light);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sign-in-notice {
+  color: var(--text-light);
+  white-space: normal;
+  max-width: 260px;
+}
+
 #editor-tabs {
   display: flex;
   align-items: center;

@@ -41,6 +41,9 @@ struct McpStore {
 struct UserProjects {
     projects: HashMap<String, ProjectRecord>,
     next_seq: u64,
+    /// Whom this key's jobs count against: the signed-in user of the page that last sent a
+    /// heartbeat with it (see `auth.rs`). Only used while sign-in is on.
+    client: Option<String>,
 }
 
 #[derive(Clone)]
@@ -673,11 +676,24 @@ pub(crate) async fn run_project_command_for_user(
 pub async fn browser_heartbeat(
     req: HttpRequest,
     state: Data<McpState>,
+    auth: Data<crate::auth::AuthState>,
     body: web::Json<BrowserHeartbeatRequest>,
 ) -> impl Responder {
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => return response,
+    };
+    // The page shares its projects with MCP clients only while someone is signed in on it.
+    // Signed out (or disabled on the portal), the key's projects go at once, so its MCP
+    // clients can't run anything more.
+    let client = match auth.require(&req).await {
+        Ok(client) => client,
+        Err(response) => {
+            if let Ok(mut store) = state.store.lock() {
+                store.users.remove(&user_key);
+            }
+            return response;
+        }
     };
 
     if body.session_id.trim().len() < 8 {
@@ -707,6 +723,7 @@ pub async fn browser_heartbeat(
     }
 
     let user = store.users.entry(user_key).or_default();
+    user.client = Some(client);
     let mut summaries = Vec::new();
     let session_id = body.session_id.trim().to_string();
     if body.workspaces.len() > MAX_PROJECTS_PER_USER {
@@ -1151,6 +1168,7 @@ pub async fn move_file(
 pub async fn run_command(
     req: HttpRequest,
     state: Data<McpState>,
+    auth: Data<crate::auth::AuthState>,
     path: web::Path<String>,
     body: web::Json<RunCommandRequest>,
 ) -> impl Responder {
@@ -1190,7 +1208,7 @@ pub async fn run_command(
         }
     };
 
-    let (files, revision) = {
+    let (files, revision, signed_in_client) = {
         let mut store = match state.store.lock() {
             Ok(store) => store,
             Err(_) => {
@@ -1202,10 +1220,10 @@ pub async fn run_command(
             }
         };
         cleanup_expired(&mut store);
-        let Some(project) = store
+        let Some((user, project)) = store
             .users
             .get(&user_key)
-            .and_then(|user| user.projects.get(&project_id))
+            .and_then(|user| user.projects.get(&project_id).map(|project| (user, project)))
         else {
             pending.finish(Outcome::Invalid);
             return error_response(
@@ -1213,7 +1231,7 @@ pub async fn run_command(
                 "Project is not connected",
             );
         };
-        (project.files.clone(), project.revision)
+        (project.files.clone(), project.revision, user.client.clone())
     };
 
     let Some(code) = extract_main_source(&files) else {
@@ -1224,8 +1242,19 @@ pub async fn run_command(
         );
     };
 
-    // Jobs count against the connection address, like jobs started from the page.
-    let client = crate::client_address::client_key(&req);
+    // Jobs count against the user signed in on the page that shares the project (the
+    // heartbeat refuses keys without one). With sign-in off, against the connection address.
+    let client = if auth.required() {
+        match signed_in_client {
+            Some(client) => client,
+            None => {
+                pending.finish(Outcome::Refused);
+                return crate::auth::sign_in_refusal();
+            }
+        }
+    } else {
+        crate::client_address::client_key(&req)
+    };
     let mut ticket = match BUILD_QUEUE.enqueue(&client) {
         Ok(ticket) => ticket,
         Err(error) => {
@@ -1338,7 +1367,7 @@ mod tests {
     async fn commands_are_counted_by_who_asked_and_how_they_ended() {
         use crate::stats::{today, Event};
         let state = web::Data::new(McpState::default());
-        let app = actix_test::init_service(App::new().app_data(state.clone()).service(run_command)).await;
+        let app = actix_test::init_service(App::new().app_data(state.clone()).app_data(web::Data::new(crate::auth::AuthState::new(None))).service(run_command)).await;
         let token = "c".repeat(40);
         let mcp_before = today(Event::McpCommand);
         let ai_before = today(Event::AiCommand);
@@ -1372,10 +1401,42 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn with_sign_in_on_a_signed_out_page_shares_nothing() {
+        let state = web::Data::new(McpState::default());
+        let auth = web::Data::new(crate::auth::AuthState::new(Some(crate::auth::AuthConfig {
+            portal: "https://portal.example".into(),
+            client_id: "SorobanSecurityPortal".into(),
+            public_url: "https://ide.example".into(),
+            egress_proxy: None,
+        })));
+        let app = actix_test::init_service(App::new().app_data(state.clone()).app_data(auth).service(browser_heartbeat)).await;
+        let token = "d".repeat(40);
+        let key = hex::encode(Sha256::digest(token.as_bytes()));
+        // Projects shared while someone was signed in...
+        state.store.lock().unwrap().users.insert(key.clone(), UserProjects::default());
+
+        let response = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/mcp/v1/browser/heartbeat")
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .set_json(serde_json::json!({ "session_id": "session-1", "workspaces": [] }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 401);
+        let body: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(body["code"], "sign_in_required");
+        // ...go as soon as the page is signed out.
+        assert!(!state.store.lock().unwrap().users.contains_key(&key));
+    }
+
+    #[actix_web::test]
     async fn authenticated_relay_updates_project_files() {
         let app = actix_test::init_service(
             App::new()
                 .app_data(web::Data::new(McpState::default()))
+                .app_data(web::Data::new(crate::auth::AuthState::new(None)))
                 .service(browser_heartbeat)
                 .service(list_projects)
                 .service(upsert_file)
@@ -1431,6 +1492,7 @@ mod tests {
         let app = actix_test::init_service(
             App::new()
                 .app_data(web::Data::new(McpState::default()))
+                .app_data(web::Data::new(crate::auth::AuthState::new(None)))
                 .service(browser_heartbeat)
                 .service(upsert_file)
                 .service(read_file),
@@ -1509,6 +1571,7 @@ mod tests {
         let app = actix_test::init_service(
             App::new()
                 .app_data(web::Data::new(McpState::default()))
+                .app_data(web::Data::new(crate::auth::AuthState::new(None)))
                 .service(browser_heartbeat)
                 .service(upsert_file)
                 .service(read_file),

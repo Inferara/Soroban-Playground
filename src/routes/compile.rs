@@ -6,12 +6,19 @@ use tracing::info;
 use crate::{
     docker::{Job, WASM_BASE64_END, WASM_BASE64_START},
     models::CompileRequest,
-    routes::jobs::{client_key, project_from_request, stream_contract_job},
+    routes::jobs::{project_from_request, signed_in_client, stream_contract_job},
 };
 
 #[post("/compile")]
-pub async fn compile(http: HttpRequest, req: web::Json<CompileRequest>) -> impl Responder {
-    let client = client_key(&http);
+pub async fn compile(
+    http: HttpRequest,
+    auth: web::Data<crate::auth::AuthState>,
+    req: web::Json<CompileRequest>,
+) -> impl Responder {
+    let client = match signed_in_client(&http, &auth, Job::Build).await {
+        Ok(client) => client,
+        Err(response) => return response,
+    };
     let project = match project_from_request(&req, Job::Build) {
         Ok(project) => project,
         Err(response) => return response,

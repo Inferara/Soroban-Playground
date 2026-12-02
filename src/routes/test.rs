@@ -4,12 +4,19 @@ use bytes::Bytes;
 use crate::{
     docker::Job,
     models::CompileRequest,
-    routes::jobs::{client_key, project_from_request, stream_contract_job},
+    routes::jobs::{project_from_request, signed_in_client, stream_contract_job},
 };
 
 #[post("/test")]
-pub async fn test(http: HttpRequest, req: web::Json<CompileRequest>) -> impl Responder {
-    let client = client_key(&http);
+pub async fn test(
+    http: HttpRequest,
+    auth: web::Data<crate::auth::AuthState>,
+    req: web::Json<CompileRequest>,
+) -> impl Responder {
+    let client = match signed_in_client(&http, &auth, Job::Test).await {
+        Ok(client) => client,
+        Err(response) => return response,
+    };
     let project = match project_from_request(&req, Job::Test) {
         Ok(project) => project,
         Err(response) => return response,

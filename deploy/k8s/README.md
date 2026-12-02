@@ -193,14 +193,44 @@ everything from "A request stops when the page…" on hold for both.
   reached. Calls already running still finish, so the month can go over by at most
   `AI_MAX_RUNNING` calls (each is capped at 8192 output tokens). An OpenRouter key limit set to
   the same amount is a second stop on OpenRouter's side; its 402 answer gives the same message.
-- Until sign-in exists, a client is its connection address, so people behind one address share
-  one allowance. The per-client counts live in memory and start over when the pod restarts.
+- A client is the signed-in user (see "Sign-in" below), or, with sign-in off, its connection
+  address, so people behind one address share one allowance. The per-client counts live in
+  memory and start over when the pod restarts.
 - What the user sees: "You've used today's 50 AI requests. They reset at 00:00 UTC." and "The
   AI assistant is paused for this month (budget reached). Building and testing still work."
 - With `AI_EGRESS_PROXY` set to the egress proxy's Service name, the server reaches the
   provider's host (openrouter.ai, or api.kimi.com) through that proxy, so that host must be on
   `EGRESS_ALLOW_HOSTS`, and only the one in use. `OPENROUTER_API_BASE` and `KIMI_API_BASE`
   replace the providers' API addresses (for stand-ins in tests).
+
+## Sign-in
+
+With `PORTAL_URL` set, people sign in through the Stellar Security Portal (with Google or
+Discord), and builds, tests, Scout, the AI assistant and the MCP bridge need it. The editor, the
+examples, exporting and the contract explorer work without it. Without `PORTAL_URL` there is no
+sign-in and nothing needs it. `src/auth.rs` describes how it works:
+- The server is an OpenID Connect client of the portal (authorization code with PKCE). The
+  portal's tokens stay in the server's memory; the browser holds a random session id in an
+  `HttpOnly; Secure; SameSite=Lax` cookie, and JavaScript never sees it.
+- Every 15 minutes of use the server asks the portal again. A login the portal disabled, or one
+  whose refresh it refuses, is signed out. If the portal doesn't answer, sessions go on for at
+  most an hour after its last answer.
+- Sessions live in memory, so a pod restart signs everyone out. They also end after 7 days
+  without use, or 30 days.
+- Only the login id and the display name are kept, not the email address.
+
+| Variable | Default | What |
+|----------|---------|------|
+| `PORTAL_URL` | none | the portal's address (`https://...`, nothing after the host); unset = sign-in off |
+| `IDE_PUBLIC_URL` | none | this IDE's own address, for the way back from the portal; required with `PORTAL_URL` |
+| `PORTAL_CLIENT_ID` | `SorobanSecurityPortal` | the client id the portal expects |
+| `PORTAL_EGRESS_PROXY` | none | the egress proxy's Service name; the portal's host must then be on `EGRESS_ALLOW_HOSTS` |
+| `BUILD_USER_HOURLY` | 30 | builds, tests and Scout runs a client may start in any hour |
+| `BUILD_USER_DAILY` | 300 | the same in any 24 hours |
+
+A value that doesn't fit stops the server. The last two hold with sign-in off too, per connection
+address. The MCP bridge's jobs count against the user signed in on the page that shares the
+project; when that page signs out, its projects leave the bridge.
 
 ## The MCP package
 
@@ -226,10 +256,12 @@ sha256 and its version). The server checks it before it starts (`src/mcp_package
 ## Usage counts
 
 The server counts, per UTC day, the builds, tests, Scout runs, contract interface reads, AI
-requests, MCP clients' commands (`mcp_command`) and the AI assistant's own builds and tests
-(`ai_command`), and how each ended: `ok`, `failed`, `refused` (a limit, a full queue, a feature
+requests, MCP clients' commands (`mcp_command`), the AI assistant's own builds and tests
+(`ai_command`) and sign-ins (`sign_in`), and how each ended: `ok`, `failed`, `refused` (a limit, a full queue, a feature
 not set up), `invalid` (a request that couldn't run as sent) or `abandoned` (the user left first).
-Numbers only: no addresses, keys or user ids (`src/stats.rs`). The counts are in memory and start from zero when
+`signed_in_users` is how many different users were signed in each day. Numbers only: no
+addresses, keys or user ids (`src/stats.rs`; to count different users it keeps salted hashes of
+today's login ids in memory, which it never shows). The counts are in memory and start from zero when
 the server restarts, so read them regularly:
 
 ```bash

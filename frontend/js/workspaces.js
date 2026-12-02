@@ -547,7 +547,7 @@ async function publishMcpWorkspaces() {
       }),
     });
     if (!response.ok) {
-      const errorText = await response.text();
+      const errorText = await failedResponseText(response);
       throw new Error(errorText || `MCP publish failed (${response.status})`);
     }
     mcpLastSyncAt = Date.now();

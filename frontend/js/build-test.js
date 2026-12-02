@@ -26,7 +26,7 @@ async function compileCode() {
       body: JSON.stringify({ files: allFiles }),
     });
     if (!response.ok) {
-      const resultText = await response.text();
+      const resultText = await failedResponseText(response);
       appendConsoleText(consoleEl, resultText);
       statusEl.innerText = `Compilation failed: ${elapsedSeconds(startTime)}s`;
       buildFailureReason = 'http_error';
@@ -201,7 +201,7 @@ async function runTestPanelCommand({
     });
 
     if (!response.ok) {
-      const resultText = await response.text();
+      const resultText = await failedResponseText(response);
       appendConsoleText(consoleEl, resultText);
       statusEl.innerText = errorStatus;
       failureReason = 'http_error';

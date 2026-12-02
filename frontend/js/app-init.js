@@ -11,6 +11,8 @@ document.getElementById('load-contract-button').addEventListener('click', async 
 async function init() {
   applyTheme(currentTheme, { persist: false });
   setupThemeToggle();
+  // Not awaited: the page doesn't wait for the server to say who is signed in.
+  initSignIn();
 
   // Create Wallet Kit buttons
   const deployButtonWrapper = document.getElementById('wallet-button-deploy');
