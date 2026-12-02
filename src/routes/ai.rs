@@ -218,11 +218,22 @@ pub async fn assistant(
     req: HttpRequest,
     mcp_state: Data<McpState>,
     ai_state: Data<AiState>,
+    auth: Data<crate::auth::AuthState>,
     body: web::Json<AssistantRequest>,
 ) -> impl Responder {
     // Counted in the usage counts (src/stats.rs) as the request ends; once the request is
     // admitted, run_assistant_task takes it over.
     let pending = Pending::new(Event::AiRequest);
+    // The daily allowance and the assistant's own jobs count against the signed-in user (or,
+    // with sign-in off, the connection address). Bearer tokens are chosen by the client, so
+    // they can't carry a limit.
+    let queue_client = match auth.require(&req).await {
+        Ok(client) => client,
+        Err(response) => {
+            pending.finish(Outcome::Refused);
+            return response;
+        }
+    };
     let user_key = match bearer_hash(&req) {
         Ok(key) => key,
         Err(response) => {
@@ -282,9 +293,6 @@ pub async fn assistant(
         refresh_monthly_spend(&ai_state, &client, &api_key).await;
     }
 
-    // Until sign-in exists, a client is its connection address: bearer tokens are chosen by
-    // the client, so they can't carry a limit.
-    let queue_client = client_identity(&req);
     let permit = match ai_state.limits.admit(&queue_client, now_unix()) {
         Ok(permit) => permit,
         Err(refusal) => {
@@ -1047,10 +1055,6 @@ async fn unless_gone<T>(tx: &mpsc::UnboundedSender<Bytes>, work: impl Future<Out
 fn send_event(tx: &mpsc::UnboundedSender<Bytes>, event: &str, data: Value) {
     let line = json!({ "event": event, "data": data }).to_string() + "\n";
     let _ = tx.send(Bytes::from(line));
-}
-
-fn client_identity(req: &HttpRequest) -> String {
-    crate::client_address::client_key(req)
 }
 
 fn public_origin(req: &HttpRequest) -> String {

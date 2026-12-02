@@ -14,6 +14,7 @@
 */
 mod ai_limits;
 mod cache_headers;
+mod auth;
 mod client_address;
 mod mcp_package;
 mod stats;
@@ -105,11 +106,23 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    // Sign-in through the portal (auth.rs): on when PORTAL_URL is set. A setting that doesn't
+    // fit stops the server, so it can't come up with sign-in half set up.
+    let auth_state = match auth::AuthState::from_env() {
+        Ok(state) => web::Data::new(state),
+        Err(error) => {
+            eprintln!("Sign-in: {error}");
+            std::process::exit(1);
+        }
+    };
+
     HttpServer::new(move || {
         App::new()
             .app_data(mcp_state.clone())
             .app_data(ai_state.clone())
-            .wrap(Logger::default())
+            .app_data(auth_state.clone())
+            // The sign-in callback's address carries a one-time code, so it stays out of the log.
+            .wrap(Logger::default().exclude("/auth/callback"))
             // Cache-Control for GETs (see cache_headers.rs), unless the handler set its own; the
             // Content-Security-Policy (csp.rs) and nosniff on every response.
             .wrap_fn(|req, srv| {
@@ -133,6 +146,10 @@ async fn main() -> std::io::Result<()> {
                     Ok(response)
                 }
             })
+            .service(auth::login)
+            .service(auth::callback)
+            .service(auth::me)
+            .service(auth::logout)
             .service(routes::compile::compile)
             .service(routes::test::test)
             .service(routes::scout_audit::scout_audit)

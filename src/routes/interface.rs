@@ -19,7 +19,7 @@ pub async fn interface(http: HttpRequest, req: web::Json<InterfaceRequest>) -> i
     println!("Requesting contract interface");
 
 
-    let mut ticket = match BUILD_QUEUE.enqueue(&client) {
+    let mut ticket = match BUILD_QUEUE.enqueue_uncounted(&client) {
         Ok(ticket) => ticket,
         Err(error) => {
             stats::record(stats::Event::Interface, stats::Outcome::Refused);

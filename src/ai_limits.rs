@@ -7,8 +7,9 @@
 //! from OpenRouter (when it starts the first request, then every few minutes) and keeps the
 //! larger of the two. Until it has read it once, it takes no AI requests: the spend is unknown.
 //!
-//! Until sign-in exists, a "client" is the connection address (see `client_address.rs`), so
-//! people behind one address share one daily allowance. The per-client counts live in memory
+//! A "client" is the signed-in user (see `auth.rs`). With sign-in off (no `PORTAL_URL`), it is
+//! the connection address (see `client_address.rs`), so people behind one address share one
+//! daily allowance. The per-client counts live in memory
 //! and start over when the server restarts; the monthly spend does not, since it comes back
 //! from OpenRouter. A monthly request cap (`monthly_requests`, for a provider that reports no
 //! cost) is counted in memory too, so it also starts over on a restart or redeploy: it bounds

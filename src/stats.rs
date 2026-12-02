@@ -1,13 +1,16 @@
 //! Anonymous usage counts, for reporting how the IDE is used: how many builds, tests, Scout
 //! runs, contract interface reads, AI requests, MCP commands and the AI assistant's own
-//! commands there were each day (UTC), and how they ended. Nothing about who: no addresses, keys or user ids, just numbers.
+//! commands there were each day (UTC), and how they ended, plus sign-ins and how many
+//! different users were signed in each day. Nothing about who: no addresses, keys or user ids,
+//! just numbers. (To count different users, the server keeps salted hashes of today's login ids
+//! in memory, with a salt it makes at start and never shows; only their number is reported.)
 //!
 //! The counts live in memory (the namespace has no volume to keep them in), so they start
 //! again from zero when the server restarts; whoever needs them over time reads them
 //! regularly. `GET /api/stats` gives them to a caller with `Authorization: Bearer
 //! <STATS_TOKEN>`; without a STATS_TOKEN set the endpoint isn't there (404).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +31,8 @@ pub enum Event {
     McpCommand,
     /// A build, test or audit the AI assistant ran as one of its tools (part of an AiRequest).
     AiCommand,
+    /// A sign-in through the portal that came back to the IDE.
+    SignIn,
     /// Only for this module's tests, so they don't share counts with the others.
     #[cfg(test)]
     Probe,
@@ -43,6 +48,7 @@ impl Event {
             Event::AiRequest => "ai_request",
             Event::McpCommand => "mcp_command",
             Event::AiCommand => "ai_command",
+            Event::SignIn => "sign_in",
             #[cfg(test)]
             Event::Probe => "probe",
         }
@@ -93,6 +99,11 @@ const DAYS_KEPT: usize = 400;
 struct Store {
     /// day (days since 1970-01-01, UTC) -> event -> counts
     days: BTreeMap<i64, BTreeMap<Event, Counts>>,
+    /// day -> how many different users were signed in
+    users: BTreeMap<i64, u64>,
+    /// the salted hashes of the users seen on `users_day` (today), to count each once
+    users_seen: HashSet<[u8; 32]>,
+    users_day: i64,
 }
 
 impl Store {
@@ -103,9 +114,24 @@ impl Store {
             self.days.remove(&oldest);
         }
     }
+
+    fn record_user(&mut self, day: i64, user: [u8; 32]) {
+        if day != self.users_day {
+            self.users_seen.clear();
+            self.users_day = day;
+        }
+        if self.users_seen.insert(user) {
+            *self.users.entry(day).or_default() += 1;
+        }
+        while self.users.len() > DAYS_KEPT {
+            let oldest = *self.users.keys().next().unwrap();
+            self.users.remove(&oldest);
+        }
+    }
 }
 
 static STORE: Lazy<Mutex<Store>> = Lazy::new(Mutex::default);
+static USER_SALT: Lazy<String> = Lazy::new(|| uuid::Uuid::new_v4().simple().to_string());
 static STARTED: Lazy<u64> = Lazy::new(now_secs);
 
 fn now_secs() -> u64 {
@@ -147,6 +173,16 @@ pub fn record(event: Event, outcome: Outcome) {
     }
 }
 
+/// Counts a signed-in user for today, once per day.
+pub fn record_user(login_id: i64) {
+    Lazy::force(&STARTED);
+    let day = (now_secs() / 86_400) as i64;
+    let hash: [u8; 32] = Sha256::digest(format!("{}:{login_id}", *USER_SALT).as_bytes()).into();
+    if let Ok(mut store) = STORE.lock() {
+        store.record_user(day, hash);
+    }
+}
+
 fn date(day: i64) -> String {
     let (year, month, day) = crate::ai_limits::civil_from_days(day);
     format!("{year:04}-{month:02}-{day:02}")
@@ -158,6 +194,8 @@ struct Report {
     counting_since: String,
     days: BTreeMap<String, BTreeMap<&'static str, Counts>>,
     totals: BTreeMap<&'static str, Counts>,
+    /// How many different users were signed in, per day.
+    signed_in_users: BTreeMap<String, u64>,
 }
 
 fn report(store: &Store, started: u64) -> Report {
@@ -184,7 +222,8 @@ fn report(store: &Store, started: u64) -> Report {
         secs % 3600 / 60,
         secs % 60
     );
-    Report { counting_since, days, totals }
+    let signed_in_users = store.users.iter().map(|(day, count)| (date(*day), *count)).collect();
+    Report { counting_since, days, totals, signed_in_users }
 }
 
 /// Whether `header` carries `token`, compared without leaking where they differ.
@@ -262,6 +301,21 @@ mod tests {
         }
         assert_eq!(store.days.len(), DAYS_KEPT);
         assert_eq!(*store.days.keys().next().unwrap(), 10);
+    }
+
+    #[test]
+    fn each_user_counts_once_a_day_and_only_the_number_is_reported() {
+        let mut store = Store::default();
+        let (ada, bob) = ([1u8; 32], [2u8; 32]);
+        store.record_user(20_000, ada);
+        store.record_user(20_000, ada);
+        store.record_user(20_000, bob);
+        store.record_user(20_001, ada);
+        let r = report(&store, 20_000 * 86_400);
+        assert_eq!(r.signed_in_users.get("2024-10-04"), Some(&2));
+        assert_eq!(r.signed_in_users.get("2024-10-05"), Some(&1));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("0101"), "{json}");
     }
 
     #[test]

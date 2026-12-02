@@ -102,6 +102,22 @@ pub fn client_key(req: &HttpRequest) -> String {
     PROXY_CONFIG.client_key(req.peer_addr(), req.headers())
 }
 
+/// The client key with IPv6 grouped by /48 instead of /64, for a limit that someone with many
+/// /64 networks (a /56 has 256 of them) shouldn't get around. IPv4 keys stay as they are.
+pub fn wide_client_key(req: &HttpRequest) -> String {
+    widen(client_key(req))
+}
+
+fn widen(key: String) -> String {
+    match key.strip_suffix("/64").and_then(|network| network.parse::<Ipv6Addr>().ok()) {
+        Some(network) => {
+            let s = network.segments();
+            format!("{}/48", Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+        }
+        None => key,
+    }
+}
+
 fn normalize(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -147,6 +163,17 @@ mod tests {
     fn uses_the_connection_address_by_default() {
         let config = ProxyConfig::new("", "X-Real-Ip");
         assert_eq!(config.client_key(peer("203.0.113.9"), &HeaderMap::new()), "203.0.113.9");
+    }
+
+    #[test]
+    fn the_wide_key_groups_ipv6_by_48_and_leaves_ipv4_alone() {
+        let config = ProxyConfig::new("", "X-Real-Ip");
+        let wide = |ip: &str| widen(config.client_key(peer(ip), &HeaderMap::new()));
+        assert_eq!(wide("2001:db8:1:ab00::1"), "2001:db8:1::/48");
+        assert_eq!(wide("2001:db8:1:abff::2"), "2001:db8:1::/48");
+        assert_eq!(wide("2001:db8:2:ab00::1"), "2001:db8:2::/48");
+        assert_eq!(wide("203.0.113.9"), "203.0.113.9");
+        assert_eq!(widen("unknown".to_string()), "unknown");
     }
 
     #[test]
