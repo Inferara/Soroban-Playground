@@ -324,41 +324,37 @@ case "$stats_status" in
     *) fail "/api/stats answered $stats_status without a token" ;;
 esac
 
-# --- Scout really analyses contracts: the live IDE's Scout, run on the known-bad contract
+# --- Sign-in: jobs, the AI assistant and the MCP bridge need it, and /auth/login leads to the
+# portal, with the way back to this IDE.
+json_status() { curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$url$1" -H 'Content-Type: application/json' --data "$2" || true; }
+for route in /compile /test /scout-audit; do
+    status=$(json_status "$route" '{"code":"x","files":{"Cargo.toml":"x","src/lib.rs":"x"}}')
+    if [ "$status" = 401 ]; then pass "$route needs sign-in (401)"; else fail "$route answered $status without sign-in, not 401"; fi
+done
+login_to=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 15 "$url/auth/login?with=google" || true)
+case "$login_to" in
+    https://stellarsecurityportal.com/*redirect_uri=https%3A%2F%2Fstellar-ide.world-access.ru%2Fauth%2Fcallback*)
+        pass "/auth/login leads to the portal, with the way back to this IDE" ;;
+    *) fail "/auth/login doesn't lead to the portal with this IDE's callback" ;;
+esac
+
+# --- Scout really analyses contracts: the live sandbox's Scout, run on the known-bad contract
 # (frontend/templates/scout-check), reports every finding in its expected.txt. A Scout that
-# can't analyse prints "0 findings" or an error instead. Takes a minute or two.
-# Native programs (python3, curl on Windows) get no path conversion here (MSYS_NO_PATHCONV), so
-# they only see relative paths, and the shell opens every other file for them.
+# can't analyse prints "0 findings" or an error instead. Takes a minute or two. The public route
+# needs a signed-in user, so the job goes straight to the gate, from the server container.
+# Native programs (python3 on Windows) get no path conversion here (MSYS_NO_PATHCONV), so they
+# only see relative paths, and the shell opens every other file for them.
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-scout_request=$(mktemp)
+. "$repo/deploy/k8s/gate-relay.sh"
 scout_report=$(mktemp)
-(cd "$repo" && python3 -c '
-import json
-cargo = open("frontend/templates/Cargo.toml", encoding="utf-8").read()
-lib = open("frontend/templates/scout-check/lib.rs", encoding="utf-8").read()
-print(json.dumps({"files": {"Cargo.toml": cargo, "src/lib.rs": lib}}))
-') > "$scout_request"
-scout_run() {
-    curl -sS --max-time 900 -X POST "$url/scout-audit" -H "Content-Type: application/json" \
-        --data-binary @- < "$scout_request" > "$scout_report"
-}
-scout_run
-scout_exit=$?
-# curl exit 18 is a stream cut short. A network path between here and the IDE has cut long
-# streams at times (2026-12-01), so a cut stream gets one more try, said out loud. Any other
-# failure, or a second cut, fails the check.
-if [ "$scout_exit" -eq 18 ]; then
-    note "Scout: the stream from $url/scout-audit was cut (curl exit 18); trying once more"
-    scout_run
-    scout_exit=$?
-fi
-if [ "$scout_exit" -ne 0 ]; then
-    fail "Scout on the known-bad contract: no answer from $url/scout-audit (curl exit $scout_exit)"
+if ! (cd "$repo" && python3 deploy/k8s/gate-job.py request Scout frontend/templates/scout-check/lib.rs) \
+    | gate_relay "$pod" | (cd "$repo" && python3 deploy/k8s/gate-job.py reply) > "$scout_report"; then
+    fail "Scout on the known-bad contract: no result from the gate"
 elif sh "$repo/scripts/scout-check.sh" "$repo/frontend/templates/scout-check/expected.txt" "$scout_report" >/dev/null; then
     pass "Scout reports $(tr -d '\r' < "$repo/frontend/templates/scout-check/expected.txt" | tr '\n' ' ')on the known-bad contract"
 else
     fail "Scout misses findings on the known-bad contract: $(tail -n 5 "$scout_report" | tr '\n' ' ')"
 fi
-rm -f "$scout_request" "$scout_report"
+rm -f "$scout_report"
 
 exit $failed

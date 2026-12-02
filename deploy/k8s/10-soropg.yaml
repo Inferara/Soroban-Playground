@@ -310,6 +310,14 @@ spec:
                   name: stellar-ide-secrets
                   key: STATS_TOKEN
                   optional: true
+            # Sign-in through the Stellar Security Portal (see README.md, "Sign-in"). The server
+            # reaches the portal through the egress proxy, which has its host on the allow-list.
+            - name: PORTAL_URL
+              value: https://stellarsecurityportal.com
+            - name: IDE_PUBLIC_URL
+              value: https://stellar-ide.world-access.ru
+            - name: PORTAL_EGRESS_PROXY
+              value: egress-proxy.stellar-ide.svc.cluster.local
             - name: RUST_LOG
               value: info
           securityContext:
@@ -398,7 +406,7 @@ spec:
               containerPort: 8443
           env:
             - name: EGRESS_ALLOW_HOSTS
-              value: index.crates.io,static.crates.io,soroban-testnet.stellar.org,mainnet.sorobanrpc.com,api.kimi.com
+              value: index.crates.io,static.crates.io,soroban-testnet.stellar.org,mainnet.sorobanrpc.com,api.kimi.com,stellarsecurityportal.com
             - name: EGRESS_DENY
               value: 88.201.225.137/32,95.182.119.3/32,192.168.0.0/16,10.42.0.0/16,10.43.0.0/16
             - name: RUST_LOG

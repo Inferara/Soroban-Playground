@@ -15,6 +15,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | `prune-loader-images.sh` | lists (or, with `--prune`, removes) loader images on the node that the deployment no longer uses |
 | `env-value.py` | reads an environment variable's value from a manifest as YAML (`apply.sh` uses it for `MCP_MIN_VERSION`); `env-value-test.sh` checks it |
 | `image-mcp-version.sh` | prints the MCP package version inside a server image, read from the registry (`apply.sh` uses it) |
+| `gate-job.py`, `gate-relay.sh` | send a job straight to the gate, for the two check scripts: the public routes need a signed-in user |
 | `load-check.sh` | checks from outside that client addresses can't be claimed and that real clients are told apart, and puts the node under load |
 | `CHECKS.md` | what `verify.sh` and `load-check.sh` reported on the deployed IDE |
 
