@@ -210,7 +210,8 @@ everything from "A request stops when the page…" on hold for both.
 With `PORTAL_URL` set, people sign in through the Stellar Security Portal (with Google or
 Discord), and builds, tests, Scout, the AI assistant and the MCP bridge need it. The editor, the
 examples, exporting and the contract explorer work without it. Without `PORTAL_URL` there is no
-sign-in and nothing needs it. `src/auth.rs` describes how it works:
+sign-in and nothing needs it: to switch sign-in off, take `PORTAL_URL` out of `10-soropg.yaml`
+and apply (`verify.sh` then fails its sign-in checks). `src/auth.rs` describes how it works:
 - The server is an OpenID Connect client of the portal (authorization code with PKCE). The
   portal's tokens stay in the server's memory; the browser holds a random session id in an
   `HttpOnly; Secure; SameSite=Lax` cookie, and JavaScript never sees it.

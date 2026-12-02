@@ -99,7 +99,7 @@ spec:
             - name: docker-data
               mountPath: /var/lib/docker
         - name: gate
-          image: ghcr.io/inferara/soropg-server@sha256:c73b1fb594e6448e0c60decb986cc2501a811ac6097be74a9b9bf37d3c04fb1b
+          image: ghcr.io/inferara/soropg-server@sha256:9e7196528fecfa5d2b802aaf43bb4bbf79c31c8cea7f738bf19070818a70507a
           restartPolicy: Always
           command: ["/usr/local/bin/soroban-playground", "--docker-gate", "/var/run/gate/gate.sock"]
           env:
@@ -255,7 +255,7 @@ spec:
               mountPath: /var/run/docker
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:c73b1fb594e6448e0c60decb986cc2501a811ac6097be74a9b9bf37d3c04fb1b
+          image: ghcr.io/inferara/soropg-server@sha256:9e7196528fecfa5d2b802aaf43bb4bbf79c31c8cea7f738bf19070818a70507a
           ports:
             - name: http
               containerPort: 8080
@@ -399,7 +399,7 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
         - name: proxy
-          image: ghcr.io/inferara/soropg-server@sha256:c73b1fb594e6448e0c60decb986cc2501a811ac6097be74a9b9bf37d3c04fb1b
+          image: ghcr.io/inferara/soropg-server@sha256:9e7196528fecfa5d2b802aaf43bb4bbf79c31c8cea7f738bf19070818a70507a
           command: ["/usr/local/bin/soroban-playground", "--egress-proxy", "0.0.0.0:8443"]
           ports:
             - name: tls
