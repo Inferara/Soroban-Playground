@@ -63,8 +63,9 @@ const MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const MAX_SESSIONS: usize = 20_000;
 /// A sign-in must come back from the portal within this time.
 const LOGIN_TTL_SECS: u64 = 5 * 60;
-const MAX_PENDING_LOGINS: usize = 2_000;
-/// Sign-ins one connection address may have under way, so it can't use up all of the above.
+const MAX_PENDING_LOGINS: usize = 20_000;
+/// Sign-ins one connection address (for IPv6, one /48 network) may have under way, so it can't
+/// use up all of the above.
 const MAX_PENDING_LOGINS_PER_ADDRESS: usize = 15;
 /// An access token this close to running out is refreshed first.
 const EXPIRY_MARGIN_SECS: u64 = 60;
@@ -570,7 +571,7 @@ pub async fn login(req: HttpRequest, state: web::Data<AuthState>, query: web::Qu
     if !PROVIDERS.contains(&provider) {
         return HttpResponse::BadRequest().body("Sign in with Google or Discord.");
     }
-    let (login_state, verifier) = match state.start_login(&crate::client_address::client_key(&req), now_unix()) {
+    let (login_state, verifier) = match state.start_login(&crate::client_address::wide_client_key(&req), now_unix()) {
         Ok(started) => started,
         Err(response) => return response,
     };
@@ -781,6 +782,22 @@ mod tests {
             pending.created -= LOGIN_TTL_SECS;
         }
         assert_eq!(actix_test::call_service(&app, from("203.0.113.9")).await.status(), 302);
+    }
+
+    #[actix_web::test]
+    async fn one_ipv6_site_counts_as_one_address_for_the_sign_ins_under_way() {
+        let config = AuthConfig { portal: "https://portal.example".into(), client_id: "c".into(), public_url: "https://ide.example".into(), egress_proxy: None };
+        let state = web::Data::new(AuthState::new(Some(config)));
+        let app = actix_test::init_service(App::new().app_data(state).service(login)).await;
+        let from = |address: String| {
+            actix_test::TestRequest::get().uri("/auth/login?with=google").peer_addr(format!("[{address}]:5000").parse().unwrap()).to_request()
+        };
+        // A different /64 each time, all in one /48.
+        for network in 0..MAX_PENDING_LOGINS_PER_ADDRESS {
+            assert_eq!(actix_test::call_service(&app, from(format!("2001:db8:1:{network:x}::1"))).await.status(), 302);
+        }
+        assert_eq!(actix_test::call_service(&app, from("2001:db8:1:ff::1".to_string())).await.status(), 429);
+        assert_eq!(actix_test::call_service(&app, from("2001:db8:2::1".to_string())).await.status(), 302);
     }
 
     /// A stand-in for the portal's token and user endpoints.

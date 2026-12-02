@@ -231,8 +231,8 @@ sign-in and nothing needs it. `src/auth.rs` describes how it works:
 An address that doesn't fit stops the server; a job limit that doesn't fit falls back to its
 default. The job limits hold for signed-in users only, not for connection addresses, which many
 people can share, so with sign-in off there is no such limit. The jobs the AI assistant and MCP
-clients start count against the same numbers as the user's own. One address may have 15
-sign-ins under way, and each must be finished within 5 minutes. The MCP bridge's jobs count against the user signed in on the page that shares the
+clients start count against the same numbers as the user's own. One address (for
+IPv6, one /48 network) may have 15 sign-ins under way, and each must be finished within 5 minutes. The MCP bridge's jobs count against the user signed in on the page that shares the
 project; when that page signs out, its projects leave the bridge.
 
 ## The MCP package
