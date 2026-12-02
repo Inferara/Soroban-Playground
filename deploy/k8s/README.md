@@ -225,11 +225,14 @@ sign-in and nothing needs it. `src/auth.rs` describes how it works:
 | `IDE_PUBLIC_URL` | none | this IDE's own address, for the way back from the portal; required with `PORTAL_URL` |
 | `PORTAL_CLIENT_ID` | `SorobanSecurityPortal` | the client id the portal expects |
 | `PORTAL_EGRESS_PROXY` | none | the egress proxy's Service name; the portal's host must then be on `EGRESS_ALLOW_HOSTS` |
-| `BUILD_USER_HOURLY` | 30 | builds, tests and Scout runs a client may start in any hour |
+| `BUILD_USER_HOURLY` | 30 | builds, tests and Scout runs a signed-in user may start in any hour |
 | `BUILD_USER_DAILY` | 300 | the same in any 24 hours |
 
-A value that doesn't fit stops the server. The last two hold with sign-in off too, per connection
-address. The MCP bridge's jobs count against the user signed in on the page that shares the
+An address that doesn't fit stops the server; a job limit that doesn't fit falls back to its
+default. The job limits hold for signed-in users only, not for connection addresses, which many
+people can share, so with sign-in off there is no such limit. The jobs the AI assistant and MCP
+clients start count against the same numbers as the user's own. One address may have 15
+sign-ins under way, and each must be finished within 5 minutes. The MCP bridge's jobs count against the user signed in on the page that shares the
 project; when that page signs out, its projects leave the bridge.
 
 ## The MCP package

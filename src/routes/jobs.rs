@@ -218,8 +218,8 @@ mod tests {
             max_waiting: 10,
             max_running_per_client: 1,
             max_waiting_per_client: 1,
-            hourly_per_client: 1000,
-            daily_per_client: 1000,
+            hourly_per_user: 1000,
+            daily_per_user: 1000,
         }
     }
 

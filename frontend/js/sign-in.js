@@ -79,7 +79,7 @@ function renderSignIn(slot, state, notice) {
     const label = document.createElement('span');
     label.className = 'sign-in-label';
     label.textContent = 'Sign in with';
-    label.title = 'Building, testing, Scout and the AI assistant need a Stellar Security Portal sign-in. Portal accounts with a password: use Google or Discord.';
+    label.title = 'Building, testing, Scout and the AI assistant need a Stellar Security Portal sign-in. Sign in with Google or Discord.';
     slot.append(label);
     for (const provider of SIGN_IN_PROVIDERS) {
       const link = document.createElement('a');

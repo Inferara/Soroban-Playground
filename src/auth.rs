@@ -62,10 +62,15 @@ const IDLE_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const MAX_SESSIONS: usize = 20_000;
 /// A sign-in must come back from the portal within this time.
-const LOGIN_TTL_SECS: u64 = 10 * 60;
+const LOGIN_TTL_SECS: u64 = 5 * 60;
 const MAX_PENDING_LOGINS: usize = 2_000;
+/// Sign-ins one connection address may have under way, so it can't use up all of the above.
+const MAX_PENDING_LOGINS_PER_ADDRESS: usize = 15;
 /// An access token this close to running out is refreshed first.
 const EXPIRY_MARGIN_SECS: u64 = 60;
+
+/// What a signed-in user's client key starts with; a connection address never does.
+pub const USER_KEY_PREFIX: &str = "user:";
 
 const PROVIDERS: [&str; 2] = ["google", "discord"];
 
@@ -185,7 +190,7 @@ pub struct User {
 impl User {
     /// The key for per-user limits (the build queue, the AI assistant's daily allowance).
     pub fn client_key(&self) -> String {
-        format!("user:{}", self.login_id)
+        format!("{USER_KEY_PREFIX}{}", self.login_id)
     }
 }
 
@@ -217,6 +222,7 @@ impl Session {
 
 struct PendingLogin {
     verifier: String,
+    address: String,
     created: u64,
 }
 
@@ -351,15 +357,20 @@ impl AuthState {
         }
     }
 
-    fn start_login(&self, now: u64) -> Result<(String, String), HttpResponse> {
+    fn start_login(&self, address: &str, now: u64) -> Result<(String, String), HttpResponse> {
         let mut logins = self.logins.lock().map_err(|_| HttpResponse::InternalServerError().finish())?;
         logins.retain(|_, pending| now.saturating_sub(pending.created) < LOGIN_TTL_SECS);
+        if logins.values().filter(|pending| pending.address == address).count() >= MAX_PENDING_LOGINS_PER_ADDRESS {
+            return Err(HttpResponse::TooManyRequests()
+                .insert_header(("Cache-Control", "no-store"))
+                .body("Too many sign-ins were started from this address and not finished. Try again in 5 minutes."));
+        }
         if logins.len() >= MAX_PENDING_LOGINS {
             return Err(HttpResponse::ServiceUnavailable()
                 .body("Too many sign-ins are under way right now. Try again in a minute."));
         }
         let (state, verifier) = (random_token(), random_token());
-        logins.insert(state.clone(), PendingLogin { verifier: verifier.clone(), created: now });
+        logins.insert(state.clone(), PendingLogin { verifier: verifier.clone(), address: address.to_string(), created: now });
         Ok((state, verifier))
     }
 
@@ -551,7 +562,7 @@ pub struct LoginQuery {
 }
 
 #[get("/auth/login")]
-pub async fn login(state: web::Data<AuthState>, query: web::Query<LoginQuery>) -> HttpResponse {
+pub async fn login(req: HttpRequest, state: web::Data<AuthState>, query: web::Query<LoginQuery>) -> HttpResponse {
     let Some(config) = state.config.as_ref() else {
         return HttpResponse::NotFound().finish();
     };
@@ -559,7 +570,7 @@ pub async fn login(state: web::Data<AuthState>, query: web::Query<LoginQuery>) -
     if !PROVIDERS.contains(&provider) {
         return HttpResponse::BadRequest().body("Sign in with Google or Discord.");
     }
-    let (login_state, verifier) = match state.start_login(now_unix()) {
+    let (login_state, verifier) = match state.start_login(&crate::client_address::client_key(&req), now_unix()) {
         Ok(started) => started,
         Err(response) => return response,
     };
@@ -740,11 +751,36 @@ mod tests {
     #[test]
     fn a_sign_in_can_be_finished_once_and_only_in_time() {
         let state = AuthState::new(None);
-        let (login_state, verifier) = state.start_login(1000).ok().unwrap();
+        let (login_state, verifier) = state.start_login("203.0.113.1", 1000).ok().unwrap();
         assert_eq!(state.finish_login(&login_state, 1001).as_deref(), Some(verifier.as_str()));
         assert_eq!(state.finish_login(&login_state, 1002), None);
-        let (late, _) = state.start_login(1000).ok().unwrap();
+        let (late, _) = state.start_login("203.0.113.1", 1000).ok().unwrap();
         assert_eq!(state.finish_login(&late, 1000 + LOGIN_TTL_SECS), None);
+    }
+
+    #[actix_web::test]
+    async fn one_address_cant_use_up_the_sign_ins_under_way() {
+        let config = AuthConfig { portal: "https://portal.example".into(), client_id: "c".into(), public_url: "https://ide.example".into(), egress_proxy: None };
+        let state = web::Data::new(AuthState::new(Some(config)));
+        let app = actix_test::init_service(App::new().app_data(state.clone()).service(login)).await;
+        let from = |address: &str| {
+            actix_test::TestRequest::get().uri("/auth/login?with=google").peer_addr(format!("{address}:5000").parse().unwrap()).to_request()
+        };
+        for _ in 0..MAX_PENDING_LOGINS_PER_ADDRESS {
+            assert_eq!(actix_test::call_service(&app, from("203.0.113.9")).await.status(), 302);
+        }
+        let refused = actix_test::call_service(&app, from("203.0.113.9")).await;
+        assert_eq!(refused.status(), 429);
+        let message = actix_test::read_body(refused).await;
+        assert!(String::from_utf8_lossy(&message).contains("from this address"), "{message:?}");
+        assert_eq!(state.logins.lock().unwrap().len(), MAX_PENDING_LOGINS_PER_ADDRESS);
+        // Others can still sign in.
+        assert_eq!(actix_test::call_service(&app, from("203.0.113.10")).await.status(), 302);
+        // And so can this address, once its unfinished sign-ins have run out.
+        for pending in state.logins.lock().unwrap().values_mut() {
+            pending.created -= LOGIN_TTL_SECS;
+        }
+        assert_eq!(actix_test::call_service(&app, from("203.0.113.9")).await.status(), 302);
     }
 
     /// A stand-in for the portal's token and user endpoints.

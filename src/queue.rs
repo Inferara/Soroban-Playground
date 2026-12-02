@@ -3,10 +3,12 @@
 //! `max_waiting` jobs wait, and each client may have one job running and one waiting. Waiting
 //! jobs can watch their position so the page can show "you are 3rd in line".
 //!
-//! Each client may also start only so many builds, tests and Scout runs: `hourly_per_client` in
-//! any hour and `daily_per_client` in any 24 hours (rolling windows, counted when a job is let
-//! into the line; contract interface lookups don't count). A client is a signed-in user, or the connection address where no sign-in is needed
-//! (see `auth::client_key`). The counts live in memory and start over on a restart.
+//! A signed-in user (a `user:` key, see `auth.rs`) may also start only so many builds, tests and
+//! Scout runs: `hourly_per_user` in any hour and `daily_per_user` in any 24 hours (rolling
+//! windows, counted when a job is let into the line). That includes the jobs the AI assistant and
+//! MCP clients start for that user; contract interface lookups don't count. Connection addresses
+//! have no such limit, since many people can share one. The counts live in memory and start over
+//! on a restart.
 //!
 //! Slots are released by dropping: a `Ticket` dropped while waiting leaves the line (the user
 //! closed the page), and a `Permit` dropped when the job ends frees the slot for the next one.
@@ -24,10 +26,10 @@ pub struct QueueLimits {
     pub max_waiting: usize,
     pub max_running_per_client: usize,
     pub max_waiting_per_client: usize,
-    /// Jobs a client may start in any hour.
-    pub hourly_per_client: usize,
-    /// Jobs a client may start in any 24 hours.
-    pub daily_per_client: usize,
+    /// Jobs a signed-in user may start in any hour.
+    pub hourly_per_user: usize,
+    /// Jobs a signed-in user may start in any 24 hours.
+    pub daily_per_user: usize,
 }
 
 impl QueueLimits {
@@ -46,8 +48,8 @@ impl QueueLimits {
             max_waiting: read("BUILD_MAX_WAITING", 20),
             max_running_per_client: 1,
             max_waiting_per_client: 1,
-            hourly_per_client: read("BUILD_USER_HOURLY", 30),
-            daily_per_client: read("BUILD_USER_DAILY", 300),
+            hourly_per_user: read("BUILD_USER_HOURLY", 30),
+            daily_per_user: read("BUILD_USER_DAILY", 300),
         }
     }
 }
@@ -58,10 +60,10 @@ pub enum QueueError {
     Full,
     /// This client already has a job waiting.
     ClientBusy,
-    /// This client started `limit` jobs in the last hour.
-    HourlyLimit { limit: usize },
-    /// This client started `limit` jobs in the last 24 hours.
-    DailyLimit { limit: usize },
+    /// This user started `limit` jobs in the last hour; the next fits after `wait_secs`.
+    HourlyLimit { limit: usize, wait_secs: u64 },
+    /// This user started `limit` jobs in the last 24 hours; the next fits after `wait_secs`.
+    DailyLimit { limit: usize, wait_secs: u64 },
 }
 
 impl QueueError {
@@ -72,13 +74,25 @@ impl QueueError {
                 "You already have a job waiting in the build queue. Wait for it to start, or stop it, before starting another.\n"
                     .to_string()
             }
-            QueueError::HourlyLimit { limit } => format!(
-                "You've started {limit} builds, tests and Scout runs in the last hour, the most this server allows. Try again a little later.\n"
+            QueueError::HourlyLimit { limit, wait_secs } => format!(
+                "You've started {limit} builds, tests and Scout runs in the last hour (the AI assistant's and MCP clients' count too), the most this server allows. Try again in {}.\n",
+                wait_text(*wait_secs)
             ),
-            QueueError::DailyLimit { limit } => format!(
-                "You've started {limit} builds, tests and Scout runs in the last 24 hours, the most this server allows. Try again tomorrow.\n"
+            QueueError::DailyLimit { limit, wait_secs } => format!(
+                "You've started {limit} builds, tests and Scout runs in the last 24 hours (the AI assistant's and MCP clients' count too), the most this server allows. Try again in {}.\n",
+                wait_text(*wait_secs)
             ),
         }
+    }
+}
+
+/// Minutes, rounded up, or hours and minutes from an hour on.
+fn wait_text(secs: u64) -> String {
+    let minutes = secs.div_ceil(60).max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, 1) => "1 minute".to_string(),
+        (0, m) => format!("{m} minutes"),
+        (h, m) => format!("{h} h {m} min"),
     }
 }
 
@@ -227,12 +241,15 @@ impl BuildQueue {
         }
     }
 
-    /// Counts a job against the client's hourly and daily allowance, or refuses it.
+    /// Counts a job against a signed-in user's hourly and daily allowance, or refuses it.
     fn admit(state: &mut State, client: &str, now: u64) -> Result<(), QueueError> {
         const HOUR: u64 = 60 * 60;
         const DAY: u64 = 24 * HOUR;
-        let limits = state.limits;
-        // Forget the clients with nothing in the last 24 hours, now and then.
+        if !client.starts_with(crate::auth::USER_KEY_PREFIX) {
+            return Ok(());
+        }
+        let (hourly, daily) = (state.limits.hourly_per_user, state.limits.daily_per_user);
+        // Forget the users with nothing in the last 24 hours, now and then.
         if state.admitted.len() > 4096 {
             state.admitted.retain(|_, times| times.back().is_some_and(|t| now.saturating_sub(*t) < DAY));
         }
@@ -240,12 +257,15 @@ impl BuildQueue {
         while times.front().is_some_and(|t| now.saturating_sub(*t) >= DAY) {
             times.pop_front();
         }
-        if times.len() >= limits.daily_per_client {
-            return Err(QueueError::DailyLimit { limit: limits.daily_per_client });
+        // A window has room again when its oldest counted job leaves it.
+        if times.len() >= daily {
+            let oldest = times[times.len() - daily];
+            return Err(QueueError::DailyLimit { limit: daily, wait_secs: (oldest + DAY).saturating_sub(now) });
         }
         let last_hour = times.iter().filter(|t| now.saturating_sub(**t) < HOUR).count();
-        if last_hour >= limits.hourly_per_client {
-            return Err(QueueError::HourlyLimit { limit: limits.hourly_per_client });
+        if last_hour >= hourly {
+            let oldest = times[times.len() - hourly];
+            return Err(QueueError::HourlyLimit { limit: hourly, wait_secs: (oldest + HOUR).saturating_sub(now) });
         }
         times.push_back(now);
         Ok(())
@@ -344,8 +364,8 @@ mod tests {
             max_waiting,
             max_running_per_client: 1,
             max_waiting_per_client: 1,
-            hourly_per_client: 1000,
-            daily_per_client: 1000,
+            hourly_per_user: 1000,
+            daily_per_user: 1000,
         })
     }
 
@@ -384,30 +404,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_client_starts_only_so_many_jobs_an_hour_and_a_day() {
+    async fn each_user_starts_only_so_many_jobs_an_hour_and_a_day() {
         let q = BuildQueue::new(QueueLimits {
             max_running: 10,
             max_waiting: 10,
             max_running_per_client: 1,
             max_waiting_per_client: 1,
-            hourly_per_client: 2,
-            daily_per_client: 3,
+            hourly_per_user: 2,
+            daily_per_user: 3,
         });
         let start = 1_000_000;
         // Two jobs in the first hour, then the hourly limit.
-        drop(q.enqueue_at("alice", Some(start)).unwrap());
-        drop(q.enqueue_at("alice", Some(start + 10)).unwrap());
-        assert_eq!(q.enqueue_at("alice", Some(start + 20)).err(), Some(QueueError::HourlyLimit { limit: 2 }));
-        // A refused job doesn't count, and other clients aren't affected.
-        drop(q.enqueue_at("bob", Some(start + 20)).unwrap());
+        drop(q.enqueue_at("user:1", Some(start)).unwrap());
+        drop(q.enqueue_at("user:1", Some(start + 10)).unwrap());
+        assert_eq!(q.enqueue_at("user:1", Some(start + 20)).err(), Some(QueueError::HourlyLimit { limit: 2, wait_secs: 3580 }));
+        // A refused job doesn't count, and other users aren't affected.
+        drop(q.enqueue_at("user:2", Some(start + 20)).unwrap());
         // An hour after the first, one more fits; then the daily limit.
-        drop(q.enqueue_at("alice", Some(start + 3600)).unwrap());
-        assert_eq!(q.enqueue_at("alice", Some(start + 2 * 3600)).err(), Some(QueueError::DailyLimit { limit: 3 }));
+        drop(q.enqueue_at("user:1", Some(start + 3600)).unwrap());
+        assert_eq!(q.enqueue_at("user:1", Some(start + 2 * 3600)).err(), Some(QueueError::DailyLimit { limit: 3, wait_secs: 22 * 3600 }));
         // Interface lookups aren't counted or refused.
-        drop(q.enqueue_uncounted("alice").unwrap());
+        drop(q.enqueue_uncounted("user:1").unwrap());
         // 24 hours after the first job, its place is free again.
-        drop(q.enqueue_at("alice", Some(start + 24 * 3600)).unwrap());
-        assert!(QueueError::HourlyLimit { limit: 30 }.user_message().contains("30 builds"));
+        drop(q.enqueue_at("user:1", Some(start + 24 * 3600)).unwrap());
+        // A connection address, which many people can share, has no such limit.
+        for second in 0..10 {
+            drop(q.enqueue_at("203.0.113.9", Some(start + second)).unwrap());
+        }
+        let message = QueueError::HourlyLimit { limit: 30, wait_secs: 3580 }.user_message();
+        assert!(message.contains("30 builds") && message.contains("Try again in 1 h 0 min."), "{message}");
+        let message = QueueError::HourlyLimit { limit: 30, wait_secs: 61 }.user_message();
+        assert!(message.contains("Try again in 2 minutes."), "{message}");
     }
 
     #[tokio::test]
