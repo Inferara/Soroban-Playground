@@ -99,7 +99,7 @@ spec:
             - name: docker-data
               mountPath: /var/lib/docker
         - name: gate
-          image: ghcr.io/inferara/soropg-server@sha256:b428fed0ccb992390b4056def40270e64d1ff0d6baa8f650d1b5cb398f429ffa
+          image: ghcr.io/inferara/soropg-server@sha256:c73b1fb594e6448e0c60decb986cc2501a811ac6097be74a9b9bf37d3c04fb1b
           restartPolicy: Always
           command: ["/usr/local/bin/soroban-playground", "--docker-gate", "/var/run/gate/gate.sock"]
           env:
@@ -255,7 +255,7 @@ spec:
               mountPath: /var/run/docker
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:b428fed0ccb992390b4056def40270e64d1ff0d6baa8f650d1b5cb398f429ffa
+          image: ghcr.io/inferara/soropg-server@sha256:c73b1fb594e6448e0c60decb986cc2501a811ac6097be74a9b9bf37d3c04fb1b
           ports:
             - name: http
               containerPort: 8080
@@ -276,12 +276,14 @@ spec:
               value: 10.42.0.0/24
             - name: CLIENT_IP_HEADER
               value: X-Real-Ip
-            # The AI assistant (see README.md, "AI assistant limits") is off on dev for now: the
-            # provider is OpenRouter, whose key isn't in the Secret, so the assistant says it isn't
-            # set up. Kimi (AI_PROVIDER=kimi, AI_MONTHLY_REQUESTS, api.kimi.com on the egress
-            # proxy's allow-list) comes back once it has a working key.
+            # The AI assistant (see README.md, "AI assistant limits"). On dev it runs on Kimi's
+            # coding API (flat fee), capped at 1000 requests a month for the whole server and
+            # 50 a day per client. It reaches api.kimi.com through the egress proxy, which has
+            # that host, and only that provider's host, on its allow-list.
             - name: AI_PROVIDER
-              value: openrouter
+              value: kimi
+            - name: AI_MONTHLY_REQUESTS
+              value: "1000"
             - name: AI_EGRESS_PROXY
               value: egress-proxy.stellar-ide.svc.cluster.local
             # The keys come only from this Secret, which whoever holds them creates. Both are
@@ -389,14 +391,14 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
         - name: proxy
-          image: ghcr.io/inferara/soropg-server@sha256:b428fed0ccb992390b4056def40270e64d1ff0d6baa8f650d1b5cb398f429ffa
+          image: ghcr.io/inferara/soropg-server@sha256:c73b1fb594e6448e0c60decb986cc2501a811ac6097be74a9b9bf37d3c04fb1b
           command: ["/usr/local/bin/soroban-playground", "--egress-proxy", "0.0.0.0:8443"]
           ports:
             - name: tls
               containerPort: 8443
           env:
             - name: EGRESS_ALLOW_HOSTS
-              value: index.crates.io,static.crates.io,soroban-testnet.stellar.org,mainnet.sorobanrpc.com
+              value: index.crates.io,static.crates.io,soroban-testnet.stellar.org,mainnet.sorobanrpc.com,api.kimi.com
             - name: EGRESS_DENY
               value: 88.201.225.137/32,95.182.119.3/32,192.168.0.0/16,10.42.0.0/16,10.43.0.0/16
             - name: RUST_LOG
