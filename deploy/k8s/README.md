@@ -97,12 +97,15 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
     address, which changes whenever Traefik restarts. The ingress policy lets only Traefik
     connect, so only Traefik's `X-Real-Ip` is believed. The range also holds the node's own
     address. That's accepted as a low risk, since only processes on the node could use it.
-  - The AI assistant is off for now: `AI_PROVIDER=openrouter`, and the Secret
-    `stellar-ide-secrets` holds no `OPENROUTER_API_KEY`, so it says it isn't set up (see "AI
-    assistant limits" below). The server refers to that Secret's `KIMI_API_KEY` and
-    `OPENROUTER_API_KEY`, both optional; these are the only secrets the pod refers to, and
-    verify.sh fails on any other. With a provider set up, the server reaches its host through
-    the egress proxy (`AI_EGRESS_PROXY`), which must have that host on its allow-list.
+  - The AI assistant runs on Kimi's coding API (`AI_PROVIDER=kimi`), capped at 1000 requests a
+    month for the server and 50 a day per client (see "AI assistant limits" below). Its key,
+    `KIMI_API_KEY`, comes from the Secret `stellar-ide-secrets`, which whoever holds the key
+    creates; `OPENROUTER_API_KEY` is referenced there too, so the provider can be switched
+    back. Both references are optional: without the key the assistant says it isn't set up.
+    With `STATS_TOKEN` (see "Usage counts" below), these are the only secrets the pod refers
+    to, and verify.sh fails on any other. The server reaches api.kimi.com through the egress
+    proxy (`AI_EGRESS_PROXY`), which has that host, and only that provider's host, on its
+    allow-list.
 - The IDE pod's egress policy applies to the whole pod. That includes every container dind
   starts, since they leave through the pod's address. It allows DNS and the egress proxy, and
   nothing else.
