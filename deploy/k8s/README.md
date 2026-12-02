@@ -15,6 +15,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | `prune-loader-images.sh` | lists (or, with `--prune`, removes) loader images on the node that the deployment no longer uses |
 | `env-value.py` | reads an environment variable's value from a manifest as YAML (`apply.sh` uses it for `MCP_MIN_VERSION`); `env-value-test.sh` checks it |
 | `image-mcp-version.sh` | prints the MCP package version inside a server image, read from the registry (`apply.sh` uses it) |
+| `gate-job.py`, `gate-relay.sh` | send a job straight to the gate, for the two check scripts: the public routes need a signed-in user |
 | `load-check.sh` | checks from outside that client addresses can't be claimed and that real clients are told apart, and puts the node under load |
 | `CHECKS.md` | what `verify.sh` and `load-check.sh` reported on the deployed IDE |
 
@@ -47,7 +48,8 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 
    With `--apply` it still runs the dry run first, and applies only if that passes.
 5. `deploy/k8s/verify.sh`, then `deploy/k8s/load-check.sh client-address` from outside the
-   cluster. Besides the pod itself, `verify.sh` checks:
+   cluster. `verify.sh` sends its Scout job to the gate, so also sign in on the page and run Scout
+   there once, to see the public route stream its report, and note it in CHECKS.md. Besides the pod itself, `verify.sh` checks:
    - that the server image was built from a commit on main no older than
      `min_server_commit` (the image records its commit);
    - that dind's sandbox image is the pinned build;
@@ -208,7 +210,8 @@ everything from "A request stops when the page…" on hold for both.
 With `PORTAL_URL` set, people sign in through the Stellar Security Portal (with Google or
 Discord), and builds, tests, Scout, the AI assistant and the MCP bridge need it. The editor, the
 examples, exporting and the contract explorer work without it. Without `PORTAL_URL` there is no
-sign-in and nothing needs it. `src/auth.rs` describes how it works:
+sign-in and nothing needs it: to switch sign-in off, take `PORTAL_URL` out of `10-soropg.yaml`
+and apply (`verify.sh` then fails its sign-in checks). `src/auth.rs` describes how it works:
 - The server is an OpenID Connect client of the portal (authorization code with PKCE). The
   portal's tokens stay in the server's memory; the browser holds a random session id in an
   `HttpOnly; Secure; SameSite=Lax` cookie, and JavaScript never sees it.
