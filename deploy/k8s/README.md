@@ -48,7 +48,8 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 
    With `--apply` it still runs the dry run first, and applies only if that passes.
 5. `deploy/k8s/verify.sh`, then `deploy/k8s/load-check.sh client-address` from outside the
-   cluster. Besides the pod itself, `verify.sh` checks:
+   cluster. `verify.sh` sends its Scout job to the gate, so also sign in on the page and run Scout
+   there once, to see the public route stream its report, and note it in CHECKS.md. Besides the pod itself, `verify.sh` checks:
    - that the server image was built from a commit on main no older than
      `min_server_commit` (the image records its commit);
    - that dind's sandbox image is the pinned build;
