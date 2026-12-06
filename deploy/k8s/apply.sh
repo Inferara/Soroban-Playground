@@ -104,6 +104,7 @@ server=$(kubectl -n "$ns" config view --minify -o jsonpath='{.clusters[0].cluste
 [ "$server" = "$DEPLOY_API_SERVER" ] || stop "KUBECONFIG points at $server, not $DEPLOY_API_SERVER"
 kubectl -n "$ns" get namespace "$ns" -o name >/dev/null || stop "no namespace $ns on $server (apply 00-namespace.yaml first)"
 kubectl -n "$ns" get resourcequota "$ns" -o name >/dev/null || stop "namespace $ns on $server has no quota from 00-namespace.yaml"
+kubectl -n "$ns" get persistentvolumeclaim soropg-stats -o name >/dev/null || stop "namespace $ns on $server has no volume for the usage counts (apply 00-namespace.yaml again)"
 
 # --- A server-side dry run first; apply only if it passes.
 kubectl -n "$ns" apply --dry-run=server -f "$policies" -f "$manifest" || stop "the server-side dry run failed; nothing applied"

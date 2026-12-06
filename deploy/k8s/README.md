@@ -5,7 +5,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 
 | File | What it sets up |
 |---|---|
-| `00-namespace.yaml` | the namespace, its resource quota and container defaults |
+| `00-namespace.yaml` | the namespace, its resource quota and container defaults, and the volume for the usage counts |
 | `10-soropg.yaml` | the IDE pod (dind and Docker gate sidecars, image loader, server), its Service and Ingress, and the egress proxy |
 | `20-network-policies.yaml` | who may reach the IDE pod (Traefik only) and the egress proxy (the IDE pod only), and where each may connect |
 | `images.sh` | where images come from, the oldest server commit that may be deployed, and the pinned sandbox image |
@@ -22,7 +22,9 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 
 ## Deploying
 
-1. `kubectl apply -f deploy/k8s/00-namespace.yaml`
+1. `kubectl apply -f deploy/k8s/00-namespace.yaml`, the first time and when that file changes
+   (`apply.sh` doesn't apply it). If it says "exceeded quota", run it again: the cluster takes a
+   moment to see a new quota.
 2. The images on ghcr.io are public, so there is no pull secret to create.
 3. `10-soropg.yaml` pins the image digests the publish runs on main reported ("Published
    ghcr.io/...@sha256:..." in the run summaries):
@@ -44,7 +46,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
      own public addresses, a server that doesn't use the proxy's port for it or containers that
      aren't kept off that port, or a namespace other than `stellar-ide`;
    - a kubeconfig named for production, or one whose API server isn't `DEPLOY_API_SERVER`;
-   - a cluster without the `stellar-ide` namespace and quota;
+   - a cluster without the `stellar-ide` namespace, its quota and the volume for the usage counts;
    - an `MCP_MIN_VERSION` above the MCP package version in the pinned server image (see "The
      MCP package" below).
 
@@ -302,8 +304,12 @@ minute when something changed, and once more when it stops. It holds what `/api/
 so a saved answer can be put there to go on from. Someone who was already counted as signed in
 that day counts again after a restart. A file it can't make sense of is put aside as
 `<file>.damaged-<time>`, and counting starts over. A save isn't forced all the way to the disk's
-folder listing, so a crash of the machine itself can bring back the file from the save before. `10-soropg.yaml` doesn't set it yet, so save
-`/api/stats` before a deploy.
+folder listing, so a crash of the machine itself can bring back the file from the save before.
+
+Here the file is on a 1 GiB volume (the claim `soropg-stats` in `00-namespace.yaml`), which only
+the server mounts. The volume is on the node's disk with no copy elsewhere, and deleting the claim
+or the namespace deletes it, so save `/api/stats` now and then. To start from a saved answer, put it
+on the volume as `stats.json` while the server isn't running (it would write over it).
 
 `STATS_TOKEN` (32 characters or more) comes from `stellar-ide-secrets`, like the AI keys.
 Without it the endpoint answers 404; with a wrong token, 401. `verify.sh` checks that it never

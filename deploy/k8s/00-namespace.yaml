@@ -1,4 +1,4 @@
-# Namespace and its limits. Applied first.
+# Namespace, its limits and its volume. Applied first.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -31,7 +31,9 @@ spec:
     services.loadbalancers: "0"
     # cert-manager's HTTP-01 solver uses a NodePort Service while a certificate is issued.
     services.nodeports: "1"
-    persistentvolumeclaims: "0"
+    # The usage counts (soropg-stats, below), and nothing else.
+    persistentvolumeclaims: "1"
+    requests.storage: 1Gi
 ---
 apiVersion: v1
 kind: LimitRange
@@ -49,3 +51,17 @@ spec:
         cpu: 10m
         memory: 32Mi
         ephemeral-storage: 64Mi
+---
+# The usage counts (STATS_FILE, src/stats.rs): numbers per day, no user ids or addresses. Only
+# the server mounts it. Deleting this claim deletes the counts.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: soropg-stats
+  namespace: stellar-ide
+spec:
+  storageClassName: local-path
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
