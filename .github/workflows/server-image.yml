@@ -158,10 +158,22 @@ jobs:
               exit 1
             fi
           done
+          # The same for the server's own list, which may not share a name with the first.
+          for bad in api.github.com portal.example,8.8.8.8 index.crates.io ""; do
+            rc=0
+            timeout 20 docker run --rm --name egress-bad --entrypoint /usr/local/bin/soroban-playground \
+              -e EGRESS_ALLOW_HOSTS=index.crates.io -e EGRESS_SERVER_ALLOW_HOSTS="$bad" soropg-server:ci --egress-proxy || rc=$?
+            docker rm -f egress-bad >/dev/null 2>&1 || true
+            if [ "$rc" != 2 ]; then
+              echo "the egress proxy didn't refuse the server's allow-list \"$bad\" (exit $rc)" >&2
+              exit 1
+            fi
+          done
           docker run -d --name egress-smoke --entrypoint /usr/local/bin/soroban-playground \
-            -e EGRESS_ALLOW_HOSTS=index.crates.io -e RUST_LOG=info soropg-server:ci --egress-proxy
+            -e EGRESS_ALLOW_HOSTS=index.crates.io -e EGRESS_SERVER_ALLOW_HOSTS=portal.example \
+            -e RUST_LOG=info soropg-server:ci --egress-proxy
           sleep 3
-          docker logs egress-smoke 2>&1 | grep -q "egress proxy listening"
+          test "$(docker logs egress-smoke 2>&1 | grep -c "egress proxy listening")" = 2
           docker rm -f egress-smoke
       - name: The image's docker CLI fits the gate's memory budget
         run: |

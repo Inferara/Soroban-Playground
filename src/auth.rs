@@ -26,7 +26,6 @@
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -88,8 +87,8 @@ pub struct AuthConfig {
     pub client_id: String,
     /// This IDE's own address, for the redirect back (`IDE_PUBLIC_URL`).
     pub public_url: String,
-    /// The egress proxy's Service name (`PORTAL_EGRESS_PROXY`): connections to the portal go
-    /// to it, and it passes them on by their TLS server name.
+    /// The egress proxy (`PORTAL_EGRESS_PROXY`, its Service's `name` or `name:port`): connections
+    /// to the portal go to it, and it passes them on by their TLS server name.
     pub egress_proxy: Option<String>,
 }
 
@@ -457,18 +456,7 @@ async fn portal_client(config: &AuthConfig) -> Result<reqwest::Client, PortalErr
         .redirect(reqwest::redirect::Policy::none());
     let builder = match &config.egress_proxy {
         None => builder,
-        Some(proxy) => {
-            let host = reqwest::Url::parse(&config.portal)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_string))
-                .ok_or_else(|| PortalError::Unavailable("the portal's address has no host".to_string()))?;
-            let address: SocketAddr = tokio::net::lookup_host((proxy.as_str(), 443))
-                .await
-                .map_err(|error| PortalError::Unavailable(format!("can't resolve the egress proxy {proxy}: {error}")))?
-                .next()
-                .ok_or_else(|| PortalError::Unavailable(format!("the egress proxy {proxy} has no address")))?;
-            builder.resolve(&host, address)
-        }
+        Some(proxy) => crate::egress_proxy::through(proxy, &config.portal, builder).await.map_err(PortalError::Unavailable)?,
     };
     builder.build().map_err(|error| PortalError::Unavailable(format!("can't build the portal's client: {error}")))
 }
