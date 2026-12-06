@@ -379,6 +379,15 @@ case "$stats_status" in
     401|404) pass "/api/stats doesn't answer without its token ($stats_status)" ;;
     *) fail "/api/stats answered $stats_status without a token" ;;
 esac
+# The usage page is for signed-in portal admins: 401 without sign-in (404 with sign-in off, or
+# in an image without the page).
+for path in /admin/stats /admin/stats.csv; do
+    status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$url$path" || true)
+    case "$status" in
+        401|404) pass "$path doesn't answer without sign-in ($status)" ;;
+        *) fail "$path answered $status without sign-in" ;;
+    esac
+done
 
 # --- Sign-in: jobs, the AI assistant and the MCP bridge need it, and /auth/login leads to the
 # portal, with the way back to this IDE.

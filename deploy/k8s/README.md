@@ -146,6 +146,9 @@ containers can't reach them:
   everything containers send to port 9443, and if it can't, dind doesn't start. The Service must
   therefore use 9443 as well. `egress-port-test.sh` checks the script (CI runs it), and
   `verify.sh` the running pod.
+- The rule is for IPv4, the only protocol the cluster's pods and dind's containers use here. On
+  a cluster with IPv6 pod addresses, or with IPv6 switched on in dind, the same rule is needed
+  with `ip6tables`.
 
 ## Failing closed
 
@@ -282,12 +285,24 @@ requests, MCP clients' commands (`mcp_command`), the AI assistant's own builds a
 not set up), `invalid` (a request that couldn't run as sent) or `abandoned` (the user left first).
 `signed_in_users` is how many different users were signed in each day. Numbers only: no
 addresses, keys or user ids (`src/stats.rs`; to count different users it keeps salted hashes of
-today's login ids in memory, which it never shows). The counts are in memory and start from zero when
-the server restarts, so read them regularly:
+today's login ids in memory, which it never shows).
+
+An admin of the Stellar Security Portal who is signed in on the IDE sees the counts, by month and
+by day, at `/admin/stats`, with a CSV download. The portal decides who is an admin, and the
+server asks it again every 15 minutes. With sign-in off the page isn't there. Scripts read the
+same counts with a token:
 
 ```bash
 curl -H "Authorization: Bearer $STATS_TOKEN" https://stellar-ide.world-access.ru/api/stats
 ```
+
+The counts are in memory and start from zero when the server restarts, unless `STATS_FILE` names
+a file on a volume that outlives the pod. The server reads that file at start, writes it every
+minute when something changed, and once more when it stops. It holds what `/api/stats` answers,
+so a saved answer can be put there to go on from. Someone who was already counted as signed in
+that day counts again after a restart. A file it can't make sense of is put aside as
+`<file>.damaged-<time>`, and counting starts over. `10-soropg.yaml` doesn't set it yet, so save
+`/api/stats` before a deploy.
 
 `STATS_TOKEN` (32 characters or more) comes from `stellar-ide-secrets`, like the AI keys.
 Without it the endpoint answers 404; with a wrong token, 401. `verify.sh` checks that it never
