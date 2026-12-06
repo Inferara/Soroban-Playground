@@ -379,6 +379,27 @@ case "$stats_status" in
     401|404) pass "/api/stats doesn't answer without its token ($stats_status)" ;;
     *) fail "/api/stats answered $stats_status without a token" ;;
 esac
+# They are kept on a volume only the server mounts, and the server can read and write there.
+stats_mounts=
+for kind in initContainers containers; do
+    for c in $(spec "{.spec.$kind[*].name}"); do
+        mounts=$(spec "{.spec.$kind[?(@.name==\"$c\")].volumeMounts[*].name}")
+        case " $mounts " in *" stats "*) stats_mounts="$stats_mounts $c" ;; esac
+    done
+done
+if [ "$stats_mounts" = " server" ]; then pass "only the server mounts the usage counts"; else fail "the usage counts are mounted by:${stats_mounts:- nothing}"; fi
+if in_server bash -c 'f=$STATS_FILE; [ -n "$f" ] && { [ ! -e "$f" ] || [ -r "$f" ]; } && [ -w "$(dirname "$f")" ]'; then
+    pass "the server can keep the usage counts in its STATS_FILE"
+else
+    fail "the server can't keep the usage counts in its STATS_FILE"
+fi
+if ! server_log=$(kubectl -n "$ns" logs "$pod" -c server); then
+    fail "can't read the server's log"
+elif grep -qE "usage counts: .*(memory only|putting it aside|can't write)" <<<"$server_log"; then
+    fail "the server had trouble with its STATS_FILE (see \"usage counts\" in its log)"
+else
+    pass "the server reports no trouble with its STATS_FILE"
+fi
 # The usage page is for signed-in portal admins: 401 without sign-in (404 with sign-in off, or
 # in an image without the page).
 for path in /admin/stats /admin/stats.csv; do
