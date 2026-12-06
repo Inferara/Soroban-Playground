@@ -341,7 +341,12 @@ fn write(path: &Path, report: &Report) -> std::io::Result<()> {
 }
 
 /// The file the counts are kept in.
-pub struct StatsFile(PathBuf);
+pub struct StatsFile {
+    path: PathBuf,
+    /// Held for a whole save, so two (the minute's and the one at shutdown) run one after the
+    /// other: they write the same file on the way, and the later one has the newer counts.
+    saving: Mutex<()>,
+}
 
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
@@ -352,6 +357,10 @@ impl StatsFile {
     pub fn from_env() -> Option<Self> {
         let path = std::env::var("STATS_FILE").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty())?;
         Self::take_over(PathBuf::from(path), &STORE)
+    }
+
+    fn at(path: PathBuf) -> Self {
+        Self { path, saving: Mutex::new(()) }
     }
 
     fn take_over(path: PathBuf, counts: &Mutex<Store>) -> Option<Self> {
@@ -376,7 +385,7 @@ impl StatsFile {
                 return None;
             }
         }
-        Some(Self(path))
+        Some(Self::at(path))
     }
 
     /// Writes the counts if something was counted since the last time.
@@ -385,12 +394,13 @@ impl StatsFile {
     }
 
     fn save_from(&self, counts: &Mutex<Store>) {
+        let _one_at_a_time = self.saving.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Ok(now) = counts.lock().map(|mut store| std::mem::take(&mut store.changed).then(|| report(&store, *STARTED))) else {
             return;
         };
         let Some(now) = now else { return };
-        if let Err(e) = write(&self.0, &now) {
-            tracing::error!("usage counts: can't write {} ({e})", self.0.display());
+        if let Err(e) = write(&self.path, &now) {
+            tracing::error!("usage counts: can't write {} ({e})", self.path.display());
             if let Ok(mut store) = counts.lock() {
                 store.changed = true; // again next time
             }
@@ -623,13 +633,36 @@ mod tests {
     #[test]
     fn a_write_that_fails_is_tried_again() {
         let folder = Folder::new();
-        let file = StatsFile(folder.0.join("missing").join("stats.json"));
+        let file = StatsFile::at(folder.0.join("missing").join("stats.json"));
         let counts = Mutex::new(Store::default());
         counts.lock().unwrap().record(20_000, Event::Build, Outcome::Ok);
         file.save_from(&counts);
         std::fs::create_dir(folder.0.join("missing")).unwrap();
         file.save_from(&counts);
-        assert!(matches!(open(&file.0), Ok(Opened::Counts(_))));
+        assert!(matches!(open(&file.path), Ok(Opened::Counts(_))));
+    }
+
+    #[test]
+    fn saves_at_the_same_time_leave_the_newest_counts() {
+        let folder = Folder::new();
+        let file = StatsFile::at(folder.0.join("stats.json"));
+        let counts = Mutex::new(Store::default());
+        let start = std::sync::Barrier::new(4);
+        for round in 1..=20 {
+            std::thread::scope(|threads| {
+                for _ in 0..4 {
+                    threads.spawn(|| {
+                        start.wait();
+                        counts.lock().unwrap().record(20_000, Event::Build, Outcome::Ok);
+                        file.save_from(&counts);
+                    });
+                }
+            });
+            assert!(!counts.lock().unwrap().changed, "a save failed in round {round}");
+            let Ok(Opened::Counts(saved)) = open(&file.path) else { panic!("damaged in round {round}") };
+            assert_eq!(saved.days[&20_000][&Event::Build].ok, round * 4);
+            assert_eq!(folder.files(), ["stats.json"]);
+        }
     }
 
     #[test]

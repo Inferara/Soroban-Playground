@@ -301,7 +301,8 @@ a file on a volume that outlives the pod. The server reads that file at start, w
 minute when something changed, and once more when it stops. It holds what `/api/stats` answers,
 so a saved answer can be put there to go on from. Someone who was already counted as signed in
 that day counts again after a restart. A file it can't make sense of is put aside as
-`<file>.damaged-<time>`, and counting starts over. `10-soropg.yaml` doesn't set it yet, so save
+`<file>.damaged-<time>`, and counting starts over. A save isn't forced all the way to the disk's
+folder listing, so a crash of the machine itself can bring back the file from the save before. `10-soropg.yaml` doesn't set it yet, so save
 `/api/stats` before a deploy.
 
 `STATS_TOKEN` (32 characters or more) comes from `stellar-ide-secrets`, like the AI keys.
