@@ -150,3 +150,7 @@ jobs:
         run: |
           python3 -c 'import yaml' 2>/dev/null || pip install pyyaml
           deploy/k8s/env-value-test.sh
+      - name: The network policies are the expected ones
+        run: bash deploy/k8s/policy-check.sh --self-test
+      - name: Containers are kept off the egress proxy's port for the server
+        run: bash deploy/k8s/egress-port-test.sh

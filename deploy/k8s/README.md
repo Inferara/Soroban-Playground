@@ -12,6 +12,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | `apply.sh` | checks that `10-soropg.yaml` is ready to deploy and runs a server-side dry run; with `--apply`, then applies it and the network policies |
 | `verify.sh` | checks a running deployment |
 | `policy-check.sh` | the exact network policies `verify.sh` requires; `--self-test` checks that check offline |
+| `egress-port-test.sh` | checks, with Docker, that dind's start script keeps containers off the egress proxy's port for the server |
 | `prune-loader-images.sh` | lists (or, with `--prune`, removes) loader images on the node that the deployment no longer uses |
 | `env-value.py` | reads an environment variable's value from a manifest as YAML (`apply.sh` uses it for `MCP_MIN_VERSION`); `env-value-test.sh` checks it |
 | `image-mcp-version.sh` | prints the MCP package version inside a server image, read from the registry (`apply.sh` uses it) |
@@ -40,7 +41,8 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
    It refuses:
    - a manifest with a placeholder or unpinned image, mismatched sandbox settings, no
      `min_server_commit`, no egress proxy for the gate, an egress proxy that doesn't deny our
-     own public addresses, or a namespace other than `stellar-ide`;
+     own public addresses, a server that doesn't use the proxy's port for it or containers that
+     aren't kept off that port, or a namespace other than `stellar-ide`;
    - a kubeconfig named for production, or one whose API server isn't `DEPLOY_API_SERVER`;
    - a cluster without the `stellar-ide` namespace and quota;
    - an `MCP_MIN_VERSION` above the MCP package version in the pinned server image (see "The
@@ -106,8 +108,8 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
     back. Both references are optional: without the key the assistant says it isn't set up.
     With `STATS_TOKEN` (see "Usage counts" below), these are the only secrets the pod refers
     to, and verify.sh fails on any other. The server reaches api.kimi.com through the egress
-    proxy (`AI_EGRESS_PROXY`), which has that host, and only that provider's host, on its
-    allow-list.
+    proxy's port for the server (`AI_EGRESS_PROXY`), which has that host, and only that
+    provider's host, on its list.
 - The IDE pod's egress policy applies to the whole pod. That includes every container dind
   starts, since they leave through the pod's address. It allows DNS and the egress proxy, and
   nothing else.
@@ -133,17 +135,17 @@ checks that it still matches, so a change of home address shows up there.
 Only the IDE pod may connect to the proxy. The proxy's own egress policy allows DNS and HTTPS to
 public addresses (not ours), plus the dev node's proxy on the node's local port range.
 
-The proxy can also keep a separate allow-list for the hosts only the server needs (sign-in, the
-AI provider), so that sandbox containers can't reach them:
-- `EGRESS_SERVER_ALLOW_HOSTS` is that list. With it set, the proxy opens a second port
-  (`EGRESS_SERVER_LISTEN`, default `0.0.0.0:9443`) that forwards only those names. A name on both
-  lists stops the proxy. Each list has its own `EGRESS_MAX_CONNECTIONS`.
-- `AI_EGRESS_PROXY` and `PORTAL_EGRESS_PROXY` then name that port too (`name:9443`).
-- The server and the containers share the pod's address, so neither the proxy nor a network
-  policy can tell them apart. The deployment has to keep the containers off the second port
-  inside the pod, or the list separates nothing.
-
-`10-soropg.yaml` doesn't use it yet: there, all the hosts are on `EGRESS_ALLOW_HOSTS`.
+The hosts only the server needs (sign-in, the AI provider) have a list of their own, so sandbox
+containers can't reach them:
+- `EGRESS_SERVER_ALLOW_HOSTS` is that list. The proxy forwards its names on a second port
+  (`EGRESS_SERVER_LISTEN`, default `0.0.0.0:9443`), and only there. A name on both lists stops
+  the proxy. Each list has its own `EGRESS_MAX_CONNECTIONS`.
+- `AI_EGRESS_PROXY` and `PORTAL_EGRESS_PROXY` name that port too (`name:9443`).
+- The server and the containers leave from the pod's one address, so neither the proxy nor a
+  network policy can tell them apart. dind's start script in `10-soropg.yaml` does: it drops
+  everything containers send to port 9443, and if it can't, dind doesn't start. The Service must
+  therefore use 9443 as well. `egress-port-test.sh` checks the script (CI runs it), and
+  `verify.sh` the running pod.
 
 ## Failing closed
 

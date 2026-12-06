@@ -20,13 +20,13 @@ expected_spec() {
            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
   {"to": [{"podSelector": {"matchLabels": {"app": "egress-proxy"}}}],
-   "ports": [{"protocol": "TCP", "port": 8443}]}]}
+   "ports": [{"protocol": "TCP", "port": 8443}, {"protocol": "TCP", "port": 9443}]}]}
 JSON
             ;;
         egress-proxy-ingress) cat <<'JSON'
 {"podSelector": {"matchLabels": {"app": "egress-proxy"}}, "policyTypes": ["Ingress"], "ingress": [
   {"from": [{"podSelector": {"matchLabels": {"app": "soropg"}}}],
-   "ports": [{"protocol": "TCP", "port": 8443}]}]}
+   "ports": [{"protocol": "TCP", "port": 8443}, {"protocol": "TCP", "port": 9443}]}]}
 JSON
             ;;
         egress-proxy-egress) cat <<'JSON'

@@ -3,7 +3,8 @@
 # that 10-soropg.yaml is ready to deploy: every image pinned by a real digest, the gate and the
 # loader on the same sandbox image (the image ID in images.sh), the registry volume named after
 # it, a minimum server commit set in images.sh, and the egress proxy set up with our own
-# addresses denied. The namespace (00-namespace.yaml) is set up by hand.
+# addresses denied and its port for the server closed to containers. The namespace
+# (00-namespace.yaml) is set up by hand.
 #
 # It only runs against an explicit kubeconfig (KUBECONFIG, one file, never one named for
 # production) whose API server is the one named in DEPLOY_API_SERVER, and only into the
@@ -56,6 +57,14 @@ deny=$(awk '/name: EGRESS_DENY$/ {getline; print $2}' "$manifest")
 for own in $(awk '$1 == "-" && $2 ~ /^[0-9.]+\/32$/ {print $2}' "$policies" | sort -u); do
     case ",$deny," in *",$own,"*) ;; *) refuse "EGRESS_DENY doesn't hold $own" ;; esac
 done
+# The hosts only the server needs are on the proxy's other port, 9443: the server uses that
+# port, and dind keeps the containers off it.
+[ -n "$(awk '/name: EGRESS_SERVER_ALLOW_HOSTS$/ {getline; print $2}' "$manifest")" ] || refuse "EGRESS_SERVER_ALLOW_HOSTS is not set"
+for name in AI_EGRESS_PROXY PORTAL_EGRESS_PROXY; do
+    [[ "$(awk '/name: '"$name"'$/ {getline; print $2}' "$manifest")" == *:9443 ]] || refuse "$name doesn't name the proxy's port 9443"
+done
+grep -qE '^[^#]*iptables -t mangle -I PREROUTING -p tcp --dport 9443 -j DROP' "$manifest" \
+    || refuse "dind's start script doesn't keep containers off the proxy's port 9443"
 others=$(awk '$1 == "namespace:" && $2 != "'"$ns"'" {print $2}' "$manifest" "$policies")
 [ -z "$others" ] || refuse "the manifests name other namespaces: $others"
 # A minimum MCP package version the pinned server can serve: the server doesn't start with one

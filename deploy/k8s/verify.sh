@@ -209,6 +209,8 @@ fi
 proxy_env() { kubectl -n "$ns" get pod "$proxy_pod" -o jsonpath="{.spec.containers[0].env[?(@.name==\"$1\")].value}"; }
 proxy_deny=$(proxy_env EGRESS_DENY)
 proxy_hosts=$(proxy_env EGRESS_ALLOW_HOSTS)
+server_hosts=$(proxy_env EGRESS_SERVER_ALLOW_HOSTS | tr ',' ' ')
+[ -n "${server_hosts// }" ] || fail "the egress proxy has no EGRESS_SERVER_ALLOW_HOSTS"
 addresses=$(kubectl -n "$ns" exec "$probe_pod" -- nslookup stellar-ide.world-access.ru 2>/dev/null | awk '/^Address/ && $NF !~ /#/ {print $NF}' | grep -E '^[0-9.]+$')
 [ -n "$addresses" ] || fail "stellar-ide.world-access.ru resolved to no address, so the deny list can't be checked"
 for address in $addresses; do
@@ -217,16 +219,19 @@ for address in $addresses; do
         *) fail "our public address $address is NOT in the egress proxy's EGRESS_DENY; update 10-soropg.yaml" ;;
     esac
 done
-started=$(kubectl -n "$ns" logs "$proxy_pod" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep 'egress proxy listening' | tail -n 1)
-denied_ranges=$(printf '%s\n' "$started" | grep -oE 'denied_ranges=[0-9]+' | cut -d= -f2)
+proxy_log=$(kubectl -n "$ns" logs "$proxy_pod" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep 'egress proxy listening')
 expected_ranges=$(printf '%s\n' "$proxy_deny" | tr ',' '\n' | grep -c .)
-if [ -z "$started" ]; then
-    fail "the egress proxy's log has no start line"
-elif [ "${denied_ranges:-0}" -lt 1 ] || [ "$denied_ranges" != "$expected_ranges" ]; then
-    fail "the egress proxy started with ${denied_ranges:-no} denied ranges, not the $expected_ranges in EGRESS_DENY"
-else
-    pass "the egress proxy started with its $denied_ranges denied ranges"
-fi
+for list in sandbox server; do
+    started=$(printf '%s\n' "$proxy_log" | grep "list=\"$list\"" | tail -n 1)
+    denied_ranges=$(printf '%s\n' "$started" | grep -oE 'denied_ranges=[0-9]+' | cut -d= -f2)
+    if [ -z "$started" ]; then
+        fail "the egress proxy's log has no start line for the $list list"
+    elif [ "${denied_ranges:-0}" -lt 1 ] || [ "$denied_ranges" != "$expected_ranges" ]; then
+        fail "the egress proxy's $list list started with ${denied_ranges:-no} denied ranges, not the $expected_ranges in EGRESS_DENY"
+    else
+        pass "the egress proxy's $list list started with its $denied_ranges denied ranges"
+    fi
+done
 
 # The controls only mean something if the probe pod itself has network.
 if from_probe index.crates.io 443; then
@@ -253,7 +258,7 @@ for target in 10.43.0.1:443 192.168.0.55:443 192.168.0.55:22 192.168.0.55:6443 1
         pass "egress to $target blocked (reachable without the policy)"
     fi
 done
-if from_probe "$proxy_ip" 8443; then
+if from_probe "$proxy_ip" 8443 || from_probe "$proxy_ip" 9443; then
     fail "a pod other than the IDE reaches the egress proxy"
 else
     pass "other pods can't reach the egress proxy"
@@ -261,11 +266,11 @@ fi
 
 # Through the proxy, as the gate sets it up (--add-host to the proxy's Service): a TLS
 # handshake with each allowed host succeeds (with the real certificate), and with anything
-# else it fails. That a listed name resolving to a refused address is refused is covered by
-# the proxy's unit tests.
+# else it fails, the hosts only the server may reach among them. That a listed name resolving
+# to a refused address is refused is covered by the proxy's unit tests.
 proxy_service=$(kubectl -n "$ns" get service egress-proxy -o jsonpath='{.spec.clusterIP}')
 allowed=$(printf '%s\n' "$proxy_hosts" | tr ',' ' ')
-refused="github.com example.com index.crates.io.example.com"
+refused="github.com example.com index.crates.io.example.com $server_hosts"
 add_hosts=$(for name in $allowed $refused; do printf -- '--add-host %s:%s ' "$name" "$proxy_service"; done)
 handshake='
 import socket, ssl, sys
@@ -299,6 +304,57 @@ for name in $refused no-server-name; do
         refused) pass "through the proxy: $name is refused" ;;
         *) fail "through the proxy: $name is not refused ($(printf '%s\n' "$results" | grep "^$name " || echo no answer))" ;;
     esac
+done
+
+# The proxy's other port, 9443, is the server's. A sandbox container that connects straight to
+# it, by the Service's address (the one --add-host gives it) or the pod's, gets nowhere. Two
+# controls: the same container connects to the proxy's port for containers at both addresses,
+# and the server connects to 9443 at both.
+raw='
+import socket, sys
+for target in sys.argv[1:]:
+    host, port = target.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), timeout=6).close()
+        print(target, "open")
+    except OSError:
+        print(target, "blocked")
+'
+results=$(in_dind docker run --rm --network bridge --entrypoint python3 "$sandbox" -c "$raw" \
+    "$proxy_service:443" "$proxy_ip:8443" "$proxy_service:9443" "$proxy_ip:9443" 2>&1)
+raw_result() { printf '%s\n' "$results" | awk -v t="$1" '$1 == t {print $2}'; }
+from_server() { in_server timeout 6 bash -c "</dev/tcp/$1/$2" >/dev/null 2>&1; }
+for pair in "$proxy_service 443 the Service's address" "$proxy_ip 8443 the pod's address"; do
+    read -r address control where <<<"$pair"
+    if [ "$(raw_result "$address:$control")" != open ]; then
+        fail "a sandbox container can't reach the egress proxy on $control, so a blocked 9443 at $where proves nothing"
+    elif ! from_server "$address" 9443; then
+        fail "the server can't reach the egress proxy on 9443 at $where"
+    elif [ "$(raw_result "$address:9443")" = blocked ]; then
+        pass "a sandbox container can't reach the egress proxy's port for the server at $where"
+    else
+        fail "a sandbox container reaches the egress proxy's port for the server at $where"
+    fi
+done
+
+# The server goes through that port: both of its settings name it, each of its hosts answers
+# there with its real certificate, and the containers' hosts don't.
+for name in AI_EGRESS_PROXY PORTAL_EGRESS_PROXY; do
+    value=$(spec "{.spec.containers[?(@.name==\"server\")].env[?(@.name==\"$name\")].value}")
+    case "$value" in
+        *:9443) pass "the server's $name is the egress proxy's port for the server" ;;
+        *) fail "the server's $name is \"$value\", not the egress proxy's port 9443" ;;
+    esac
+done
+server_tls() {
+    in_server timeout 20 bash -c \
+        "openssl s_client -connect $proxy_service:9443 -servername $1 -verify_hostname $1 -verify_return_error </dev/null" >/dev/null 2>&1
+}
+for name in $server_hosts; do
+    if server_tls "$name"; then pass "from the server: $name is reachable"; else fail "from the server: $name is not reachable"; fi
+done
+for name in $allowed github.com; do
+    if server_tls "$name"; then fail "from the server's port: $name is not refused"; else pass "from the server's port: $name is refused"; fi
 done
 
 # --- The page is served with a valid certificate.

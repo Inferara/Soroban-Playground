@@ -5,7 +5,8 @@
 #           unprivileged host users (--userns-remap). Listens only on a unix socket in an
 #           emptyDir that the gate and the puller mount, the server doesn't. /var/lib/docker is
 #           an emptyDir with a size limit, so a full disk evicts this pod and never fills the
-#           node. Containers it starts can't reach the server's port inside the pod.
+#           node. Containers it starts can't reach the server's port inside the pod, nor the
+#           egress proxy's port for the server.
 #   gate    The Docker gate (also a native sidecar): the server binary started with
 #           --docker-gate. The only part that talks to Docker. It takes typed job requests
 #           (build/test/Scout this project, look up this interface) on a socket of its own and
@@ -20,8 +21,9 @@
 # needs a registry credential. dind refers to the sandbox image by its image ID, which is the
 # config digest of the pinned sandbox image (images.sh records both).
 #
-# The egress proxy (its own pod, below) is the only way out for sandbox containers with
-# network: the gate sends the hosts each job needs to it with --add-host.
+# The egress proxy (its own pod, below) is the only way out: for sandbox containers with
+# network (the gate sends the hosts each job needs to it with --add-host), and, on a port of its
+# own, for the server.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -61,6 +63,13 @@ spec:
               # this pod; only Traefik should.
               iptables -C INPUT -s 172.16.0.0/12 -p tcp --dport 8080 -j DROP 2>/dev/null \
                 || iptables -I INPUT -s 172.16.0.0/12 -p tcp --dport 8080 -j DROP
+              # Nor the egress proxy's port for the server (9443): they leave from the same pod
+              # address as the server, so nothing outside the pod can tell them apart.
+              # PREROUTING sees what the containers send, not what the pod's own processes (the
+              # server) send. If the rule can't be set, dind doesn't start.
+              # (egress-port-test.sh runs this script.)
+              iptables -t mangle -C PREROUTING -p tcp --dport 9443 -j DROP 2>/dev/null \
+                || iptables -t mangle -I PREROUTING -p tcp --dport 9443 -j DROP
               exec dind dockerd \
                 --host=unix:///var/run/docker/docker.sock \
                 --group=10001 \
@@ -278,14 +287,14 @@ spec:
               value: X-Real-Ip
             # The AI assistant (see README.md, "AI assistant limits"). On dev it runs on Kimi's
             # coding API (flat fee), capped at 1000 requests a month for the whole server and
-            # 50 a day per client. It reaches api.kimi.com through the egress proxy, which has
-            # that host, and only that provider's host, on its allow-list.
+            # 50 a day per client. It reaches api.kimi.com through the egress proxy's port for
+            # the server, which has that host, and only that provider's host, on its list.
             - name: AI_PROVIDER
               value: kimi
             - name: AI_MONTHLY_REQUESTS
               value: "1000"
             - name: AI_EGRESS_PROXY
-              value: egress-proxy.stellar-ide.svc.cluster.local
+              value: egress-proxy.stellar-ide.svc.cluster.local:9443
             # The keys come only from this Secret, which whoever holds them creates. Both are
             # optional: without the active provider's key the assistant says it isn't set up,
             # and everything else works. OPENROUTER_API_KEY is there so the provider can be
@@ -311,13 +320,13 @@ spec:
                   key: STATS_TOKEN
                   optional: true
             # Sign-in through the Stellar Security Portal (see README.md, "Sign-in"). The server
-            # reaches the portal through the egress proxy, which has its host on the allow-list.
+            # reaches the portal through the egress proxy's port for the server.
             - name: PORTAL_URL
               value: https://stellarsecurityportal.com
             - name: IDE_PUBLIC_URL
               value: https://stellar-ide.world-access.ru
             - name: PORTAL_EGRESS_PROXY
-              value: egress-proxy.stellar-ide.svc.cluster.local
+              value: egress-proxy.stellar-ide.svc.cluster.local:9443
             - name: RUST_LOG
               value: info
           securityContext:
@@ -373,8 +382,10 @@ spec:
             sizeLimit: 256Mi
 ---
 # The egress proxy (src/egress_proxy.rs): forwards TLS connections whose server name is on
-# EGRESS_ALLOW_HOSTS to a checked public address, and nothing else. EGRESS_DENY adds our own
-# public addresses and the node, pod and service ranges to the ranges it always refuses.
+# the port's list to a checked public address, and nothing else. Port 8443 is for the sandbox
+# containers (EGRESS_ALLOW_HOSTS), port 9443 for the server (EGRESS_SERVER_ALLOW_HOSTS); dind's
+# start script keeps the containers off 9443. EGRESS_DENY adds our own public addresses and the
+# node, pod and service ranges to the ranges it always refuses.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -404,9 +415,13 @@ spec:
           ports:
             - name: tls
               containerPort: 8443
+            - name: tls-server
+              containerPort: 9443
           env:
             - name: EGRESS_ALLOW_HOSTS
-              value: index.crates.io,static.crates.io,soroban-testnet.stellar.org,mainnet.sorobanrpc.com,api.kimi.com,stellarsecurityportal.com
+              value: index.crates.io,static.crates.io,soroban-testnet.stellar.org,mainnet.sorobanrpc.com
+            - name: EGRESS_SERVER_ALLOW_HOSTS
+              value: api.kimi.com,stellarsecurityportal.com
             - name: EGRESS_DENY
               value: 88.201.225.137/32,95.182.119.3/32,192.168.0.0/16,10.42.0.0/16,10.43.0.0/16
             - name: RUST_LOG
@@ -448,6 +463,11 @@ spec:
     - name: tls
       port: 443
       targetPort: tls
+    # The same number as the pod's port: inside the IDE pod a connection still has the Service's
+    # port, and dind's rule goes by it.
+    - name: tls-server
+      port: 9443
+      targetPort: tls-server
 ---
 apiVersion: v1
 kind: Service
