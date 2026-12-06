@@ -1,6 +1,8 @@
 # Traffic rules for the IDE pod and the egress proxy. The sandbox containers run inside the
 # IDE pod's dind and leave through the pod's own address, so its egress rule covers every
-# container a job starts: they may reach DNS and the egress proxy, nothing else.
+# container a job starts: they may reach DNS and the egress proxy, nothing else. Of the proxy's
+# two ports, 9443 is the server's: these rules can't tell the server from a container, so dind's
+# start script (10-soropg.yaml) drops what containers send to it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -56,6 +58,8 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+        - protocol: TCP
+          port: 9443
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -76,6 +80,8 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+        - protocol: TCP
+          port: 9443
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
