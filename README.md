@@ -62,7 +62,7 @@ sudo apt update
 sudo apt install -y build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev
 
 # Clone the repo
-git clone https://github.com/jamesbachini/Soroban-Playground.git
+git clone https://github.com/Inferara/Soroban-Playground.git
 cd Soroban-Playground
 
 # Add permissions and start docker, change $USER to whoever is running it
@@ -88,7 +88,8 @@ npm --prefix docs run build; cargo build --release; ./target/release/Soroban-Pla
 The hosted IDE sends a Content-Security-Policy (`src/csp.rs`): it runs only its own scripts and connects only to GitHub, the Stellar endpoints listed in `frontend/js/allowed-hosts.js` and servers on the user's computer. A custom network in Settings may use one of those or `localhost`; to use another RPC host, run the IDE locally and add it to both lists (a test keeps them equal).
 
 ## Production
-Additional steps to run it up on a remote server
+
+The hosted IDE runs on Kubernetes from the published images; [deploy/k8s/README.md](deploy/k8s/README.md) says how to deploy it, how it is isolated, and how to update the SDK, the CLI and Scout.
 
 Sandboxed jobs (compile, test, Scout, contract interface) go through a build queue: up to `BUILD_MAX_RUNNING` run at once (default 2), each limited to 2 CPUs and 2 GB, and up to `BUILD_MAX_WAITING` wait (default 20). Size `BUILD_MAX_RUNNING` to the CPUs you want the sandboxes to use. Jobs are stopped after `BUILD_TIMEOUT_SECS` (default 180) or `SCOUT_TIMEOUT_SECS` (default 300).
 
@@ -97,6 +98,8 @@ Both images are published to ghcr.io from main only, tagged with the commit: `gh
 The sandboxes share one Docker volume, `soropg-registry` (the crate cache), created on first use and filled from the image. When it has grown past `SANDBOX_REGISTRY_MAX_MB` (default 5120), the oldest crates the image did not come with are removed, at a moment when no job is running (checked at most every `SANDBOX_REGISTRY_PRUNE_SECS`, default 600). Once it is past 150% of the cap, new jobs wait until the running ones finish and the cache is pruned. Every job also gets a `target` volume of its own, filled from the pre-built output in the image and removed with the job's container. `SANDBOX_IMAGE` and `SANDBOX_REGISTRY_VOLUME` override the image and volume names.
 
 Projects may only use crates.io dependencies (no `git`, `path` or other registries, no `[patch]` or `[replace]`), and may have at most 100 files and 2 MB in total.
+
+The steps below run it on a single server instead of Kubernetes, without the isolation between the app and the Docker daemon and with sign-in off unless you set it up. Don't open such a server to the public.
 
 ```bash
 # Enable docker after reset
@@ -154,7 +157,8 @@ sudo setcap 'cap_net_bind_service=+ep' target/release/Soroban-Playground
 # Restart server
 sudo reboot
 ```
-# The soropg-mcp package
+
+## The soropg-mcp package
 
 The IDE serves its own build of the MCP server at `/mcp/soropg-mcp-<hash>.tgz`, named after
 the package's own content, and the AI page's setup command names it (from `mcpPackage` in

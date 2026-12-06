@@ -4,7 +4,7 @@ import starlight from '@astrojs/starlight';
 
 // https://astro.build/config
 export default defineConfig({
-	site: 'https://soropg.com',
+	site: 'https://stellar-ide.world-access.ru',
 	base: '/docs',
 	integrations: [
 		starlight({
@@ -19,7 +19,7 @@ export default defineConfig({
 				Sidebar: './src/components/DocsSidebar.astro',
 				TableOfContents: './src/components/DocsTableOfContents.astro',
 			},
-			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/jamesbachini/Soroban-Playground' }],
+			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Inferara/Soroban-Playground' }],
 			sidebar: [
 				{
 					label: 'Start Here',
