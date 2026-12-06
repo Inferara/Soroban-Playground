@@ -133,6 +133,18 @@ checks that it still matches, so a change of home address shows up there.
 Only the IDE pod may connect to the proxy. The proxy's own egress policy allows DNS and HTTPS to
 public addresses (not ours), plus the dev node's proxy on the node's local port range.
 
+The proxy can also keep a separate allow-list for the hosts only the server needs (sign-in, the
+AI provider), so that sandbox containers can't reach them:
+- `EGRESS_SERVER_ALLOW_HOSTS` is that list. With it set, the proxy opens a second port
+  (`EGRESS_SERVER_LISTEN`, default `0.0.0.0:9443`) that forwards only those names. A name on both
+  lists stops the proxy. Each list has its own `EGRESS_MAX_CONNECTIONS`.
+- `AI_EGRESS_PROXY` and `PORTAL_EGRESS_PROXY` then name that port too (`name:9443`).
+- The server and the containers share the pod's address, so neither the proxy nor a network
+  policy can tell them apart. The deployment has to keep the containers off the second port
+  inside the pod, or the list separates nothing.
+
+`10-soropg.yaml` doesn't use it yet: there, all the hosts are on `EGRESS_ALLOW_HOSTS`.
+
 ## Failing closed
 
 All of this holds only while the cluster enforces the IDE pod's egress policy, so the pod checks
@@ -200,10 +212,11 @@ everything from "A request stops when the page…" on hold for both.
   memory and start over when the pod restarts.
 - What the user sees: "You've used today's 50 AI requests. They reset at 00:00 UTC." and "The
   AI assistant is paused for this month (budget reached). Building and testing still work."
-- With `AI_EGRESS_PROXY` set to the egress proxy's Service name, the server reaches the
-  provider's host (openrouter.ai, or api.kimi.com) through that proxy, so that host must be on
-  `EGRESS_ALLOW_HOSTS`, and only the one in use. `OPENROUTER_API_BASE` and `KIMI_API_BASE`
-  replace the providers' API addresses (for stand-ins in tests).
+- With `AI_EGRESS_PROXY` set to the egress proxy's Service (`name` or `name:port`, port 443
+  without one), the server reaches the provider's host (openrouter.ai, or api.kimi.com) through
+  that proxy, so that host must be on the list behind that port (see "The egress proxy" above),
+  and only the one in use. `OPENROUTER_API_BASE` and `KIMI_API_BASE` replace the providers' API
+  addresses (for stand-ins in tests); one with a port in it can't go through the proxy.
 
 ## Sign-in
 
@@ -227,7 +240,7 @@ and apply (`verify.sh` then fails its sign-in checks). `src/auth.rs` describes h
 | `PORTAL_URL` | none | the portal's address (`https://...`, nothing after the host); unset = sign-in off |
 | `IDE_PUBLIC_URL` | none | this IDE's own address, for the way back from the portal; required with `PORTAL_URL` |
 | `PORTAL_CLIENT_ID` | `SorobanSecurityPortal` | the client id the portal expects |
-| `PORTAL_EGRESS_PROXY` | none | the egress proxy's Service name; the portal's host must then be on `EGRESS_ALLOW_HOSTS` |
+| `PORTAL_EGRESS_PROXY` | none | the egress proxy's Service (`name` or `name:port`, port 443 without one); the portal's host must then be on the list behind that port |
 | `BUILD_USER_HOURLY` | 30 | builds, tests and Scout runs a signed-in user may start in any hour |
 | `BUILD_USER_DAILY` | 300 | the same in any 24 hours |
 

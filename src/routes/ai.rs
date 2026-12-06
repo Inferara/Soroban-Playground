@@ -1,4 +1,4 @@
-use std::{env, fs, future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{env, fs, future::Future, sync::Arc, time::Duration};
 
 use actix_web::{
     post,
@@ -627,27 +627,15 @@ async fn call_kimi(client: &reqwest::Client, api_key: &str, messages: &[ChatMess
     })
 }
 
-/// The HTTP client for the provider. With `AI_EGRESS_PROXY` set (the egress proxy's Service
-/// name), connections to the provider's host go to that proxy, which passes them through by
-/// their TLS server name; the certificate is still checked against the provider's host.
+/// The HTTP client for the provider. With `AI_EGRESS_PROXY` set (the egress proxy's Service,
+/// `name` or `name:port`), connections to the provider's host go to that proxy, which passes
+/// them through by their TLS server name; the certificate is still checked against the
+/// provider's host.
 async fn provider_client(provider: Provider) -> Result<reqwest::Client, String> {
     let builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
     let builder = match env::var("AI_EGRESS_PROXY").ok().filter(|v| !v.trim().is_empty()) {
         None => builder,
-        Some(proxy) => {
-            let base = provider.api_base();
-            let host = reqwest::Url::parse(&base)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_string))
-                .ok_or_else(|| format!("the AI provider's address {base:?} has no host"))?;
-            let proxy = proxy.trim().to_string();
-            let address: SocketAddr = tokio::net::lookup_host((proxy.as_str(), 443))
-                .await
-                .map_err(|error| format!("can't resolve the egress proxy {proxy}: {error}"))?
-                .next()
-                .ok_or_else(|| format!("the egress proxy {proxy} has no address"))?;
-            builder.resolve(&host, address)
-        }
+        Some(proxy) => crate::egress_proxy::through(&proxy, &provider.api_base(), builder).await?,
     };
     builder.build().map_err(|error| format!("can't build the AI provider's client: {error}"))
 }

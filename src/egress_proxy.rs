@@ -1,4 +1,5 @@
-//! The egress proxy: how sandbox containers with network reach the few hosts their jobs need.
+//! The egress proxy: how sandbox containers with network reach the few hosts their jobs need,
+//! and how the server reaches the hosts only it needs.
 //!
 //! It runs as `soropg-server --egress-proxy [address]` (default `0.0.0.0:8443`), in a pod of its
 //! own. The gate starts a container that needs network with `--add-host <name>:<proxy>` for
@@ -17,6 +18,13 @@
 //!
 //! The allow-list never takes the names in `REFUSED_SUFFIXES` (GitHub's, Docker's, Azure blob
 //! storage): nothing a job does needs them.
+//!
+//! The server's own connections (sign-in, the AI provider) have an allow-list of their own,
+//! `EGRESS_SERVER_ALLOW_HOSTS`, on a port of its own (`EGRESS_SERVER_LISTEN`, default
+//! `0.0.0.0:9443`). Both come from the same pod address, so the proxy can't tell the server
+//! from a sandbox container; the port does. What makes that hold is the deployment, which must
+//! keep the containers off the server's port. Without `EGRESS_SERVER_ALLOW_HOSTS` the port
+//! isn't opened. The two lists share no name and no connection limit.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -30,6 +38,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8443";
+const DEFAULT_SERVER_LISTEN: &str = "0.0.0.0:9443";
+/// The port a proxy named without one is reached on (its Service's port for the containers).
+const DEFAULT_PROXY_PORT: u16 = 443;
 /// The largest TLS record (RFC 8446, 5.1). The ClientHello must fit in one.
 const MAX_RECORD: usize = 16384;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -88,18 +99,18 @@ pub fn normalize_host(raw: &str) -> Result<String, &'static str> {
 pub struct AllowList(BTreeSet<String>);
 
 impl AllowList {
-    /// Names separated by commas or whitespace.
-    pub fn parse(list: &str) -> Result<Self, String> {
+    /// Names separated by commas or whitespace. `setting` is where they come from, for errors.
+    pub fn parse(setting: &str, list: &str) -> Result<Self, String> {
         let mut names = BTreeSet::new();
         for entry in list.split(|c: char| c == ',' || c.is_whitespace()).filter(|e| !e.is_empty()) {
-            let name = normalize_host(entry).map_err(|e| format!("EGRESS_ALLOW_HOSTS: {entry:?} is {e}"))?;
+            let name = normalize_host(entry).map_err(|e| format!("{setting}: {entry:?} is {e}"))?;
             if REFUSED_SUFFIXES.iter().any(|s| name == *s || name.ends_with(&format!(".{s}"))) {
-                return Err(format!("EGRESS_ALLOW_HOSTS: {name} may not be on the allow-list"));
+                return Err(format!("{setting}: {name} may not be on the allow-list"));
             }
             names.insert(name);
         }
         if names.is_empty() {
-            return Err("EGRESS_ALLOW_HOSTS is empty".into());
+            return Err(format!("{setting} is empty"));
         }
         Ok(Self(names))
     }
@@ -367,36 +378,11 @@ impl EgressProxy {
         }
     }
 
-    /// `EGRESS_ALLOW_HOSTS` (required), `EGRESS_DENY` (address ranges, optional) and
-    /// `EGRESS_MAX_CONNECTIONS` (default 64, at most 256).
-    pub fn from_env() -> Result<Self, String> {
-        Self::from_settings(|name| std::env::var(name).ok())
-    }
-
-    fn from_settings(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let allow = AllowList::parse(&get("EGRESS_ALLOW_HOSTS").unwrap_or_default())?;
-        let deny = get("EGRESS_DENY")
-            .unwrap_or_default()
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|e| !e.is_empty())
-            .map(|e| Cidr::parse(e).map_err(|err| format!("EGRESS_DENY: {err}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        let max_connections = match get("EGRESS_MAX_CONNECTIONS").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
-            None => DEFAULT_MAX_CONNECTIONS,
-            Some(v) => v
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=MAX_CONNECTIONS_CEILING).contains(n))
-                .ok_or_else(|| format!("EGRESS_MAX_CONNECTIONS must be 1 to {MAX_CONNECTIONS_CEILING}"))?,
-        };
-        Ok(Self::new(allow, deny, max_connections))
-    }
-
     /// Handles one connection: forwards it, or refuses and logs why.
-    async fn handle(&self, client: TcpStream, peer: SocketAddr) {
+    async fn handle(&self, list: &'static str, client: TcpStream, peer: SocketAddr) {
         if let Err(refusal) = self.forward(client).await {
             let host = refusal.host.as_deref().map(printable).unwrap_or_else(|| "-".into());
-            tracing::warn!(peer = %peer.ip(), host = %host, reason = %refusal.reason, "egress refused");
+            tracing::warn!(list, peer = %peer.ip(), host = %host, reason = %refusal.reason, "egress refused");
         }
     }
 
@@ -457,19 +443,85 @@ impl EgressProxy {
     }
 }
 
-/// Runs the proxy on `listen` until the process ends. Refuses to start with a bad
-/// configuration.
+/// The proxy's two allow-lists, each with its own connection limit: the sandbox containers',
+/// and the server's with the address it listens on, if there is one.
+struct Lists {
+    sandbox: EgressProxy,
+    server: Option<(String, EgressProxy)>,
+}
+
+impl Lists {
+    /// `EGRESS_ALLOW_HOSTS` (required), `EGRESS_SERVER_ALLOW_HOSTS` and `EGRESS_SERVER_LISTEN`
+    /// (the server's list, optional), `EGRESS_DENY` (address ranges, optional) and
+    /// `EGRESS_MAX_CONNECTIONS` (for each list; default 64, at most 256).
+    fn from_settings(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let allow = AllowList::parse("EGRESS_ALLOW_HOSTS", &get("EGRESS_ALLOW_HOSTS").unwrap_or_default())?;
+        // Set but empty is an error, like the other list: it's a mistake, not "no list".
+        let server_allow = get("EGRESS_SERVER_ALLOW_HOSTS")
+            .map(|list| AllowList::parse("EGRESS_SERVER_ALLOW_HOSTS", &list))
+            .transpose()?;
+        if let Some(name) = server_allow.iter().flat_map(AllowList::names).find(|name| allow.allows(name)) {
+            return Err(format!(
+                "{name} is on EGRESS_ALLOW_HOSTS and on EGRESS_SERVER_ALLOW_HOSTS; a host only the server needs \
+                 must not be on EGRESS_ALLOW_HOSTS"
+            ));
+        }
+        let deny = get("EGRESS_DENY")
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|e| !e.is_empty())
+            .map(|e| Cidr::parse(e).map_err(|err| format!("EGRESS_DENY: {err}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let setting = |name: &str| get(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let max_connections = match setting("EGRESS_MAX_CONNECTIONS") {
+            None => DEFAULT_MAX_CONNECTIONS,
+            Some(v) => v
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=MAX_CONNECTIONS_CEILING).contains(n))
+                .ok_or_else(|| format!("EGRESS_MAX_CONNECTIONS must be 1 to {MAX_CONNECTIONS_CEILING}"))?,
+        };
+        let server_listen = setting("EGRESS_SERVER_LISTEN").unwrap_or_else(|| DEFAULT_SERVER_LISTEN.to_string());
+        Ok(Self {
+            server: server_allow.map(|allow| (server_listen, EgressProxy::new(allow, deny.clone(), max_connections))),
+            sandbox: EgressProxy::new(allow, deny, max_connections),
+        })
+    }
+}
+
+/// Runs the proxy on `listen` (and the server's list on its own address) until the process
+/// ends. Refuses to start with a bad configuration.
 pub async fn run(listen: &str) -> std::io::Result<()> {
-    let proxy = match EgressProxy::from_env() {
-        Ok(proxy) => Arc::new(proxy),
+    let lists = match Lists::from_settings(|name| std::env::var(name).ok()) {
+        Ok(lists) => lists,
         Err(e) => {
             eprintln!("egress proxy: {e}");
             std::process::exit(2);
         }
     };
-    let listener = TcpListener::bind(listen).await?;
+    serve(lists, listen).await
+}
+
+async fn serve(lists: Lists, listen: &str) -> std::io::Result<()> {
+    // Both ports open before either takes a connection.
+    let sandbox = TcpListener::bind(listen).await?;
+    let server = match lists.server {
+        Some((address, proxy)) => Some((TcpListener::bind(&address).await?, proxy)),
+        None => None,
+    };
+    let sandbox = accept("sandbox", sandbox, lists.sandbox);
+    match server {
+        Some((listener, proxy)) => tokio::try_join!(sandbox, accept("server", listener, proxy)).map(|_| ()),
+        None => sandbox.await,
+    }
+}
+
+/// Takes connections for one list, for as long as the process runs.
+async fn accept(list: &'static str, listener: TcpListener, proxy: EgressProxy) -> std::io::Result<()> {
+    let proxy = Arc::new(proxy);
     tracing::info!(
-        listen,
+        list,
+        listen = %listener.local_addr()?,
         hosts = %proxy.allow.names().collect::<Vec<_>>().join(","),
         denied_ranges = proxy.deny.len(),
         "egress proxy listening"
@@ -478,21 +530,52 @@ pub async fn run(listen: &str) -> std::io::Result<()> {
         let (conn, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
-                tracing::warn!(error = %e, "egress proxy accept failed");
+                tracing::warn!(list, error = %e, "egress proxy accept failed");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
         let Ok(permit) = proxy.connections.clone().try_acquire_owned() else {
-            tracing::warn!(peer = %peer.ip(), host = "-", reason = "too many connections", "egress refused");
+            tracing::warn!(list, peer = %peer.ip(), host = "-", reason = "too many connections", "egress refused");
             continue;
         };
         let proxy = proxy.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            proxy.handle(conn, peer).await;
+            proxy.handle(list, conn, peer).await;
         });
     }
+}
+
+/// Splits a proxy setting, `name` or `name:port` (port 443 without one).
+fn proxy_name_and_port(proxy: &str) -> Result<(&str, u16), String> {
+    let bad = || format!("the egress proxy {proxy:?} isn't a name or name:port");
+    let (name, port) = match proxy.trim().split_once(':') {
+        Some((name, port)) => (name, port.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(bad)?),
+        None => (proxy.trim(), DEFAULT_PROXY_PORT),
+    };
+    if name.is_empty() {
+        return Err(bad());
+    }
+    Ok((name, port))
+}
+
+/// An HTTP client builder whose connections to `url`'s host go to the egress proxy `proxy`
+/// (`name` or `name:port`). The certificate is still checked against the host's own name.
+pub async fn through(proxy: &str, url: &str, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, String> {
+    let url = reqwest::Url::parse(url).map_err(|error| format!("{url:?} isn't an address: {error}"))?;
+    let host = url.host_str().ok_or_else(|| format!("{url} has no host"))?;
+    // A port in the address itself would win over the proxy's.
+    if url.port().is_some() {
+        return Err(format!("{url} has a port, so it can't go through the egress proxy"));
+    }
+    let (name, port) = proxy_name_and_port(proxy)?;
+    let address = tokio::net::lookup_host((name, port))
+        .await
+        .map_err(|error| format!("can't resolve the egress proxy {name}: {error}"))?
+        .next()
+        .ok_or_else(|| format!("the egress proxy {name} has no address"))?;
+    Ok(builder.resolve(host, address))
 }
 
 #[cfg(test)]
@@ -564,22 +647,22 @@ mod tests {
             "docker.io", "registry-1.docker.io", "docker.com", "download.docker.com",
         ] {
             let list = format!("index.crates.io,{bad}");
-            assert!(AllowList::parse(&list).is_err(), "{bad} was allowed");
+            assert!(AllowList::parse("LIST", &list).is_err(), "{bad} was allowed");
         }
         // Only the names and their subdomains, not lookalikes.
-        assert!(AllowList::parse("notgithub.com, mydocker.io, core.windows.net").is_ok());
+        assert!(AllowList::parse("LIST", "notgithub.com, mydocker.io, core.windows.net").is_ok());
     }
 
     #[test]
     fn the_allow_list_matches_exact_names_only() {
-        let allow = AllowList::parse("index.crates.io, static.crates.io\nsoroban-testnet.stellar.org").unwrap();
+        let allow = AllowList::parse("LIST", "index.crates.io, static.crates.io\nsoroban-testnet.stellar.org").unwrap();
         assert!(allow.allows("index.crates.io"));
         assert!(allow.allows("soroban-testnet.stellar.org"));
         for other in ["crates.io", "xindex.crates.io", "a.index.crates.io", "index.crates.io.evil.com", "stellar.org"] {
             assert!(!allow.allows(other), "{other} was allowed");
         }
-        assert!(AllowList::parse("").is_err());
-        assert!(AllowList::parse("8.8.8.8").is_err());
+        assert!(AllowList::parse("LIST", "").is_err());
+        assert!(AllowList::parse("LIST", "8.8.8.8").is_err());
     }
 
     #[test]
@@ -659,12 +742,117 @@ mod tests {
                 _ => None,
             }
         };
-        assert!(EgressProxy::from_settings(settings("index.crates.io", "88.201.225.137/32", "")).is_ok());
-        assert!(EgressProxy::from_settings(settings("index.crates.io,ghcr.io", "", "")).is_err());
-        assert!(EgressProxy::from_settings(settings("", "", "")).is_err());
-        assert!(EgressProxy::from_settings(settings("index.crates.io", "not-a-range", "")).is_err());
-        assert!(EgressProxy::from_settings(settings("index.crates.io", "", "0")).is_err());
-        assert!(EgressProxy::from_settings(settings("index.crates.io", "", "257")).is_err());
+        assert!(Lists::from_settings(settings("index.crates.io", "88.201.225.137/32", "")).is_ok());
+        assert!(Lists::from_settings(settings("index.crates.io,ghcr.io", "", "")).is_err());
+        assert!(Lists::from_settings(settings("", "", "")).is_err());
+        assert!(Lists::from_settings(settings("index.crates.io", "not-a-range", "")).is_err());
+        assert!(Lists::from_settings(settings("index.crates.io", "", "0")).is_err());
+        assert!(Lists::from_settings(settings("index.crates.io", "", "257")).is_err());
+    }
+
+    fn server_settings(server: Option<&'static str>) -> impl Fn(&str) -> Option<String> {
+        move |name| match name {
+            "EGRESS_ALLOW_HOSTS" => Some("index.crates.io, static.crates.io".to_string()),
+            "EGRESS_SERVER_ALLOW_HOSTS" => server.map(str::to_string),
+            "EGRESS_DENY" => Some("88.201.225.137/32".to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_server_has_a_list_of_its_own() {
+        let lists = Lists::from_settings(server_settings(Some("api.kimi.com,portal.example"))).unwrap();
+        let (listen, server) = lists.server.unwrap();
+        assert_eq!(listen, DEFAULT_SERVER_LISTEN);
+        assert_eq!(server.allow.names().collect::<Vec<_>>(), ["api.kimi.com", "portal.example"]);
+        assert_eq!(lists.sandbox.allow.names().collect::<Vec<_>>(), ["index.crates.io", "static.crates.io"]);
+        assert_eq!(server.deny, lists.sandbox.deny, "both refuse the same addresses");
+        assert!(!Arc::ptr_eq(&server.connections, &lists.sandbox.connections), "each has its own connection limit");
+        assert!(Lists::from_settings(server_settings(None)).unwrap().server.is_none(), "no list, no port");
+    }
+
+    #[test]
+    fn a_bad_server_list_is_refused() {
+        for bad in ["", " , ", "api.github.com", "api.kimi.com,8.8.8.8"] {
+            let refused = Lists::from_settings(server_settings(Some(bad))).err();
+            assert!(refused.is_some_and(|e| e.contains("EGRESS_SERVER_ALLOW_HOSTS")), "{bad:?} was accepted");
+        }
+        // However it is written, a name may be on only one of the lists.
+        for both in ["index.crates.io", "api.kimi.com,Static.Crates.io."] {
+            let refused = Lists::from_settings(server_settings(Some(both))).err();
+            assert!(refused.is_some_and(|e| e.contains("only the server needs")), "{both:?} was accepted");
+        }
+    }
+
+    /// Whether `name` gets through the proxy on `port` (its upstream answers with one byte).
+    async fn gets_through(port: u16, name: &str) -> bool {
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        conn.write_all(&client_hello(&[name.as_bytes()], 1)).await.unwrap();
+        let mut byte = [0u8; 1];
+        matches!(tokio::time::timeout(Duration::from_secs(5), conn.read(&mut byte)).await, Ok(Ok(1)))
+    }
+
+    #[tokio::test]
+    async fn each_port_forwards_only_its_own_list() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = upstream.accept().await {
+                let _ = conn.read(&mut [0u8; 4096]).await;
+                let _ = conn.write_all(b"u").await;
+            }
+        });
+        let list = |names: &str| {
+            let mut proxy = EgressProxy::new(AllowList::parse("LIST", names).unwrap(), Vec::new(), 4);
+            proxy.resolve = Arc::new(|_| Box::pin(async { Ok(loopback()) }));
+            proxy.check = |_, _| None;
+            proxy.upstream_port = upstream_port;
+            proxy
+        };
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (sandbox_port, server_port) = (free_port(), free_port());
+        let lists = Lists {
+            sandbox: list("crates.example"),
+            server: Some((format!("127.0.0.1:{server_port}"), list("portal.example"))),
+        };
+        tokio::spawn(async move { serve(lists, &format!("127.0.0.1:{sandbox_port}")).await });
+        for port in [sandbox_port, server_port] {
+            while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert!(gets_through(sandbox_port, "crates.example").await);
+        assert!(!gets_through(sandbox_port, "portal.example").await, "a container reached the server's host");
+        assert!(gets_through(server_port, "portal.example").await);
+        assert!(!gets_through(server_port, "crates.example").await);
+    }
+
+    #[test]
+    fn a_proxy_setting_is_a_name_with_or_without_a_port() {
+        assert_eq!(proxy_name_and_port("egress-proxy.ns.svc.cluster.local"), Ok(("egress-proxy.ns.svc.cluster.local", 443)));
+        assert_eq!(proxy_name_and_port(" egress-proxy:9443 "), Ok(("egress-proxy", 9443)));
+        for bad in ["", ":9443", "egress-proxy:", "egress-proxy:0", "egress-proxy:x", "egress-proxy:70000", "a:1:2"] {
+            assert!(proxy_name_and_port(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_goes_to_the_proxys_port_with_the_hosts_own_name() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let setting = format!("127.0.0.1:{}", proxy.local_addr().unwrap().port());
+        let client = through(&setting, "https://portal.example", reqwest::Client::builder()).await.unwrap().build().unwrap();
+        tokio::spawn(async move { client.get("https://portal.example/api").send().await });
+        let (mut conn, _) = tokio::time::timeout(Duration::from_secs(10), proxy.accept()).await.unwrap().unwrap();
+        let mut hello = Vec::new();
+        let name = loop {
+            match server_name(&hello).unwrap() {
+                Hello::ServerName(name) => break name,
+                Hello::Incomplete => assert!(conn.read_buf(&mut hello).await.unwrap() > 0, "closed early"),
+            }
+        };
+        assert_eq!(name, "portal.example");
+        assert!(through(&setting, "https://portal.example:8443", reqwest::Client::builder()).await.is_err());
+        assert!(through("proxy:0", "https://portal.example", reqwest::Client::builder()).await.is_err());
     }
 
     /// A proxy whose resolver answers from `answers` and that connects to `port`. With
@@ -673,7 +861,7 @@ mod tests {
     fn test_proxy(answers: Vec<(&'static str, Vec<IpAddr>)>, port: u16, allow_loopback: bool) -> EgressProxy {
         let answers = Arc::new(answers);
         let mut proxy = EgressProxy::new(
-            AllowList::parse("allowed.test.example, other.test.example").unwrap(),
+            AllowList::parse("LIST", "allowed.test.example, other.test.example").unwrap(),
             vec![Cidr::parse("203.0.114.9").unwrap()],
             4,
         );
