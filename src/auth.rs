@@ -22,7 +22,8 @@
 //! Discord only.
 //!
 //! Sessions live in memory (the namespace has no volume), so a restart signs everyone out.
-//! Only the login id and the name are kept, never the email address.
+//! Only the login id, the name and whether the portal says the login is an admin's (for the
+//! usage page, routes/admin_stats.rs) are kept, never the email address.
 
 use std::{
     collections::HashMap,
@@ -185,6 +186,8 @@ fn session_key(id: &str) -> String {
 pub struct User {
     pub login_id: i64,
     pub name: String,
+    /// An admin on the portal.
+    pub admin: bool,
 }
 
 impl User {
@@ -254,6 +257,10 @@ struct LoginAnswer {
     login: Option<String>,
     #[serde(alias = "IsEnabled", rename = "isEnabled")]
     is_enabled: bool,
+    /// The portal sends a name ("User", "Admin"). Read as any value, so that a change there
+    /// can't stop people from signing in.
+    #[serde(alias = "Role", default)]
+    role: serde_json::Value,
 }
 
 impl LoginAnswer {
@@ -264,7 +271,7 @@ impl LoginAnswer {
             .map(str::trim)
             .find(|name| !name.is_empty())
             .unwrap_or("Portal user");
-        User { login_id: self.login_id, name: name.chars().take(80).collect() }
+        User { login_id: self.login_id, name: name.chars().take(80).collect(), admin: self.role == "Admin" }
     }
 }
 
@@ -664,6 +671,21 @@ pub async fn logout(req: HttpRequest, state: web::Data<AuthState>) -> HttpRespon
         .finish()
 }
 
+/// For tests elsewhere: sign-in on, with `user` signed in, and that session's cookie.
+#[cfg(test)]
+pub(crate) fn signed_in_as(user: User) -> (AuthState, Cookie<'static>) {
+    let config = AuthConfig {
+        portal: "https://portal.example".into(),
+        client_id: "c".into(),
+        public_url: "https://ide.example".into(),
+        egress_proxy: None,
+    };
+    let state = AuthState::new(Some(config));
+    let tokens = Tokens { access: "a".into(), refresh: None, id_token: None, access_expires: u64::MAX };
+    let session = state.start_session(user, tokens, now_unix()).unwrap();
+    (state, Cookie::new(SESSION_COOKIE, session))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,6 +725,21 @@ mod tests {
     }
 
     #[test]
+    fn only_the_portals_admin_role_is_an_admin() {
+        let admin = |role: &str| {
+            let answer = format!(r#"{{"loginId":7,"login":"ada","isEnabled":true{role}}}"#);
+            serde_json::from_str::<LoginAnswer>(&answer).unwrap().user().admin
+        };
+        assert!(admin(r#","role":"Admin""#));
+        assert!(admin(r#","Role":"Admin""#));
+        for not in ["", r#","role":null"#, r#","role":"User""#, r#","role":"Moderator""#, r#","role":"admin""#,
+            r#","role":" Admin""#, r#","role":1000"#, r#","role":["Admin"]"#, r#","role":{"Admin":true}"#]
+        {
+            assert!(!admin(not), "{not}");
+        }
+    }
+
+    #[test]
     fn the_authorize_address_carries_pkce_and_the_provider() {
         let config = AuthConfig {
             portal: "https://portal.example".into(),
@@ -730,7 +767,7 @@ mod tests {
             r#"{"loginId":7,"login":"someone@example.com","fullName":"Ada","email":"someone@example.com","role":"User","isEnabled":true}"#,
         )
         .unwrap();
-        assert_eq!(answer.user(), User { login_id: 7, name: "Ada".into() });
+        assert_eq!(answer.user(), User { login_id: 7, name: "Ada".into(), admin: false });
         let answer: LoginAnswer = serde_json::from_str(r#"{"LoginId":8,"Login":"ada","FullName":" ","IsEnabled":false}"#).unwrap();
         assert_eq!(answer.user().name, "ada");
         assert!(!answer.is_enabled);

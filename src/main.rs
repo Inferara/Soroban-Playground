@@ -116,7 +116,13 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    HttpServer::new(move || {
+    // The usage counts, kept across restarts when STATS_FILE is set (stats.rs).
+    let stats_file = stats::StatsFile::from_env().map(std::sync::Arc::new);
+    if let Some(file) = stats_file.clone() {
+        actix_web::rt::spawn(file.keep_saving());
+    }
+
+    let served = HttpServer::new(move || {
         App::new()
             .app_data(mcp_state.clone())
             .app_data(ai_state.clone())
@@ -169,11 +175,17 @@ async fn main() -> std::io::Result<()> {
             .service(routes::features::features)
             .service(mcp_package::package)
             .service(stats::stats)
+            .service(routes::admin_stats::page)
+            .service(routes::admin_stats::csv)
             .service(Files::new("/docs", "./docs/dist").index_file("index.html"))
             .service(Files::new("/", "./frontend").index_file("index.html"))
     })
     .bind(("0.0.0.0", port))?
     .workers(4)
     .run()
-    .await
+    .await;
+    if let Some(file) = stats_file {
+        file.save();
+    }
+    served
 }

@@ -1,3 +1,4 @@
+pub mod admin_stats;
 pub mod ai;
 pub mod ai_anthropic;
 pub mod compile;
