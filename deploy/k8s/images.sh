@@ -5,10 +5,10 @@ source_repo=https://github.com/Inferara/Soroban-Playground.git
 source_branch=main
 
 # The oldest commit whose server image may be deployed (the gate in that image has the limits
-# and the egress check, and the image has the egress proxy and sign-in, the deployment relies on;
+# and the egress check, and the image has the egress proxy with its two lists and sign-in, the deployment relies on;
 # an image without sign-in would ignore PORTAL_URL and run everyone's jobs). Set together with the server
 # digest in 10-soropg.yaml; until then nothing is applied.
-min_server_commit=bbe4b2df82f5e3f12e61e929a74b39ebd753c3da
+min_server_commit=50f1413b51ab4c0c0261d4f1246eed2170411e30
 
 # The sandbox image: the pinned build on ghcr.io, and its config digest, which is the image ID
 # dind gives it once the loader has loaded it (SANDBOX_IMAGE in 10-soropg.yaml). The loader
