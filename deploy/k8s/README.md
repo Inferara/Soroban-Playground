@@ -326,6 +326,11 @@ which builds every template once so jobs start from a warm cache:
    `SCOUT_COMMIT` / `CLIPPY_COMMIT` in `Dockerfile.sandbox` (see the comments there; a new Scout
    nightly needs its matching clippy commit for the dylint driver). Check OpenZeppelin's
    required `soroban-sdk` range first: the default template can only move when they do.
+
+   The versions are also written in these places, which no check compares:
+   - `STELLAR_CLI_VERSION` and the CLI's sha256 in `.github/workflows/ci.yml`;
+   - the template names users see, in `frontend/js/workspaces.js` and `frontend/pages/create.html`;
+   - `README.md` ("Crates Available") and `docs/src/content/docs/continue-locally.md`.
 2. CI checks the change before merge: each template builds to WASM and passes its test with the
    pinned `stellar-cli` (the "Contract template" jobs, which also pin the CLI's sha256), the
    Academy lessons still show their flaw and can be solved ("Academy security lessons"), and the
