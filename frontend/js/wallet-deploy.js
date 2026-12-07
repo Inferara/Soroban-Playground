@@ -101,8 +101,8 @@ document.querySelectorAll('.wallet-disconnect').forEach(button => {
       if (!ok) return;
       localStorage.removeItem('secretKey');
       keypair = null;
-      walletKitAddress = null;
-      publicKey = null;
+      // Normally none, but a browser wallet that couldn't be disconnected is in use again.
+      publicKey = walletKitAddress;
       updateWalletUi();
       return;
     }
