@@ -25,8 +25,9 @@ async function init() {
   }
   setupWalletMenus();
 
+  // A browser wallet that is still connected was chosen after the saved key.
   const keyStore = localStorage.getItem('secretKey');
-  if (keyStore) {
+  if (keyStore && !walletKitAddress) {
     keypair = StellarSdk.Keypair.fromSecret(keyStore);
     publicKey = keypair.publicKey();
   }

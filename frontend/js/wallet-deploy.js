@@ -14,13 +14,34 @@ StellarWalletsKit.on(KitEventType.STATE_UPDATED, event => {
   }
 });
 
+// Disconnects the browser wallet, if one is connected. If that fails, the wallet button goes on
+// showing its address, so this says so.
+async function disconnectBrowserWallet() {
+  if (!walletKitAddress) return true;
+  try {
+    await StellarWalletsKit.disconnect();
+  } catch (err) {
+    console.error(err);
+    alert('Your browser wallet is still connected. Disconnect it in the wallet.');
+    return false;
+  }
+  walletKitAddress = null;
+  return true;
+}
+
+// Switches to a wallet kept in this browser. A connected browser wallet is disconnected, so only
+// the one in use is shown.
+async function switchToLocalWallet(newKeypair) {
+  keypair = newKeypair;
+  localStorage.setItem('secretKey', keypair.secret());
+  publicKey = keypair.publicKey();
+  updateWalletUi();
+  await disconnectBrowserWallet();
+}
+
 document.querySelectorAll('.wallet-generate').forEach(button => {
   button.addEventListener('click', async () => {
-    keypair = StellarSdk.Keypair.random();
-    walletKitAddress = null;
-    localStorage.setItem('secretKey', keypair.secret());
-    publicKey = keypair.publicKey();
-    updateWalletUi();
+    await switchToLocalWallet(StellarSdk.Keypair.random());
     showFundingStatus(20000);
     await Promise.allSettled([
       fundAddressOnNetwork(publicKey, 'TESTNET'),
@@ -34,11 +55,14 @@ document.querySelectorAll('.wallet-load-secret').forEach(button => {
   button.addEventListener('click', async () => {
     const secretKey = prompt('Enter a secret key (do not use in production): ');
     if (!secretKey) return;
-    localStorage.setItem('secretKey', secretKey);
-    keypair = StellarSdk.Keypair.fromSecret(secretKey);
-    walletKitAddress = null;
-    publicKey = keypair.publicKey();
-    updateWalletUi();
+    let imported;
+    try {
+      imported = StellarSdk.Keypair.fromSecret(secretKey.trim());
+    } catch (err) {
+      alert("That isn't a valid secret key.");
+      return;
+    }
+    await switchToLocalWallet(imported);
   });
 });
 
@@ -72,7 +96,7 @@ document.querySelectorAll('.wallet-fund').forEach(button => {
 document.querySelectorAll('.wallet-disconnect').forEach(button => {
   button.addEventListener('click', async () => {
     if (!publicKey) return;
-    if (keypair || localStorage.getItem('secretKey')) {
+    if (keypair) {
       const ok = confirm('Disconnecting will remove the local wallet from this browser. If you have not exported the keys, they will be lost forever. Continue?');
       if (!ok) return;
       localStorage.removeItem('secretKey');
@@ -83,12 +107,7 @@ document.querySelectorAll('.wallet-disconnect').forEach(button => {
       return;
     }
     if (walletKitAddress) {
-      try {
-        await StellarWalletsKit.disconnect();
-      } catch (err) {
-        console.error(err);
-      }
-      walletKitAddress = null;
+      if (!await disconnectBrowserWallet()) return;
       publicKey = null;
       updateWalletUi();
     }

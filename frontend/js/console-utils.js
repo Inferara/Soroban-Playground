@@ -302,10 +302,12 @@ function appendConsoleText(consoleEl, text) {
 function scrollJobIntoView(buttonEl) {
   const panelContainer = document.getElementById('panel-container');
   const panel = buttonEl?.closest('.panel');
-  if (!panelContainer || !panel) return;
+  const consoleEl = panel?.querySelector('.console');
+  if (!panelContainer || !consoleEl) return;
   const gap = 12;
-  const bottom = panel.querySelector('.console').getBoundingClientRect().bottom;
-  const starts = [panel.querySelector('h1'), panel.querySelector('.info-card'), buttonEl.closest('.build-controls')]
+  const bottom = consoleEl.getBoundingClientRect().bottom;
+  const starts = [panel.querySelector('h1'), panel.querySelector('.info-card'), buttonEl.closest('.build-controls') || buttonEl]
+    .filter(Boolean)
     .map((el) => el.getBoundingClientRect().top - gap);
   const start = starts.find((top) => bottom - top <= panelContainer.clientHeight) ?? starts.at(-1);
   panelContainer.scrollTo({
