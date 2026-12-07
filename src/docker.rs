@@ -1802,6 +1802,23 @@ mod tests {
     }
 
     #[test]
+    fn the_hosted_jobs_fit_into_dind_s_memory() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/k8s/10-soropg.yaml")).unwrap();
+        // The value on the first line that has `key`, from the first line that has `after`.
+        let value = |after: &str, key: &str| -> u64 {
+            let from = &manifest[manifest.find(after).unwrap_or_else(|| panic!("{after} in the manifest"))..];
+            let text = from.lines().find_map(|line| line.trim().strip_prefix(key)).unwrap_or_else(|| panic!("{key} after {after}"));
+            text.trim().trim_matches('"').trim_end_matches("Mi").parse().unwrap_or_else(|_| panic!("{key} {text}"))
+        };
+        let jobs = value("- name: GATE_MAX_JOBS", "value:");
+        assert_eq!(jobs, value("- name: BUILD_MAX_RUNNING", "value:"), "the server's queue and the gate run as many jobs");
+        // dind is the first container in the manifest, so the first limits are its.
+        let dind_mb = value("limits:", "memory:");
+        let job_mb = JOB_LIMITS.memory.strip_suffix('g').unwrap().parse::<u64>().unwrap() * 1024;
+        assert!(jobs * job_mb + 1024 <= dind_mb, "{jobs} jobs of {job_mb} MB and the daemon in dind's {dind_mb} MB");
+    }
+
+    #[test]
     fn a_job_says_when_it_ran_out_of_memory() {
         let limit = JOB_LIMITS.memory.strip_suffix('g').expect("whole gigabytes");
         assert!(OUT_OF_MEMORY_NOTE.contains(&format!("may use {} GB", limit)), "{OUT_OF_MEMORY_NOTE}");

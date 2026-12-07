@@ -99,8 +99,9 @@ spec:
               ephemeral-storage: 2Gi
             limits:
               cpu: 3700m
-              # Three jobs of at most 2g each (a fetch takes 1g), a prune of 256m, and the
-              # daemon itself.
+              # GATE_MAX_JOBS (2) jobs of at most 3g each, so 6Gi (a fetch takes 1g, a lookup
+              # 512m, and nothing else runs during a prune), and over 3Gi for the daemon and the
+              # files it reads. A unit test in src/docker.rs checks the sum.
               memory: 9600Mi
               ephemeral-storage: 42Gi
           volumeMounts:
@@ -135,12 +136,12 @@ spec:
               value: "10.43.0.1:443 1.1.1.1:443"
             - name: SANDBOX_REGISTRY_MAX_MB
               value: "5120"
-            # The gate's own limits, whatever the server's queue does: two builds and an
-            # interface lookup at once, and no more than 12 requests open. These are also the
-            # gate's ceilings: with them, its requests, results and docker CLI processes stay
-            # within 3/4 of its 768Mi (a unit test checks the sum).
+            # The gate's own limits, whatever the server's queue does: two jobs at once, as many
+            # as BUILD_MAX_RUNNING below (lookups wait in that queue too), and no more than 12
+            # requests open. At its ceilings (3 and 12), the gate's requests, results and docker
+            # CLI processes stay within 3/4 of its 768Mi (a unit test checks the sum).
             - name: GATE_MAX_JOBS
-              value: "3"
+              value: "2"
             - name: GATE_MAX_CONNECTIONS
               value: "12"
             - name: RUST_LOG
