@@ -3,13 +3,13 @@
 What `verify.sh` and `load-check.sh` reported on the deployed IDE. Re-run them after any change
 to the manifests or the images, and replace the output below.
 
-Last run on the dev cluster on 2026-12-07 (verify.sh and the jobs) with main at 9444266 applied by
+Last run on the dev cluster on 2026-12-07 (verify.sh and the jobs) with main at f8c263d applied by
 `apply.sh --apply`; the other sections are from earlier runs, as dated. Addresses on the node's LAN are left out below.
 
 ## Deployed images
 
-- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:8b35f3a5c6605d38120595b201df91f55300e7e9e9fe3bfb28157c2e2c1f4d65`,
-  built from c730521bc3086c5ddc1b69b9b9f22f2af9365dad.
+- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:180546b6c0b2d41192e198f4bdc2415858c0910f5507a0a42ed17a586ab25345`,
+  built from 9d8f5933fcf115195eff2d577b276d6a81780ca7.
 - Egress proxy: the same server image, run with `--egress-proxy`.
 - dind: `docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac`.
 - Loader: `ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed`
@@ -21,16 +21,16 @@ Last run on the dev cluster on 2026-12-07 (verify.sh and the jobs) with main at 
 ## verify.sh
 
 ```
-pod soropg-769c5949f6-wzxch
-egress proxy pod egress-proxy-779f5696f9-hhvh2
+pod soropg-85c4b489bd-qwnwc
+egress proxy pod egress-proxy-86b44949d9-fjw2p
 ok    pinned: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:8b35f3a5c6605d38120595b201df91f55300e7e9e9fe3bfb28157c2e2c1f4d65
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:180546b6c0b2d41192e198f4bdc2415858c0910f5507a0a42ed17a586ab25345
 ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:8b35f3a5c6605d38120595b201df91f55300e7e9e9fe3bfb28157c2e2c1f4d65
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:8b35f3a5c6605d38120595b201df91f55300e7e9e9fe3bfb28157c2e2c1f4d65
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:180546b6c0b2d41192e198f4bdc2415858c0910f5507a0a42ed17a586ab25345
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:180546b6c0b2d41192e198f4bdc2415858c0910f5507a0a42ed17a586ab25345
 ok    dind has the sandbox image sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
 ok    ghcr.io/inferara/soropg-sandbox@sha256:eaf467307a6d7ae036058cf8c7baf5f873f9756fce060f06da97d066f3942b0c has config sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
-ok    server and gate run commit c730521bc3086c5ddc1b69b9b9f22f2af9365dad, on main and no older than c730521bc308
+ok    server and gate run commit 9d8f5933fcf115195eff2d577b276d6a81780ca7, on main and no older than c730521bc308
 ok    dind has no TCP listener
 ok    user namespace remap: container root is host uid 165536
 ok    sandbox containers are within dind's CPU and memory limits
@@ -110,8 +110,8 @@ ok    Scout reports unsafe-unwrap divide-before-multiply unprotected-update-curr
 
 ## Jobs
 
-On 2026-12-07, the contract template sent to the gate, before and after the deploy. The times
-include the `kubectl exec` that sends the job.
+On 2026-12-07, the contract template sent to the gate, before and after the deploy of 9444266. The
+times include the `kubectl exec` that sends the job.
 
 | Job | Before (server from 23188d8) | After |
 |---|---|---|
@@ -120,6 +120,8 @@ include the `kubectl exec` that sends the job.
 
 A test that keeps allocating memory was stopped after 32 s, with "The job ran out of memory (a job
 may use 3 GB)" at the end of its output. dind kept running, and the next build passed.
+
+After the deploy of f8c263d the same day, the build took 19.2 s and the test 14.2 s.
 
 ## load-check.sh client-address
 
@@ -146,7 +148,8 @@ most 1.9 CPU of its 3.7 limit, and the node's temperature stayed flat (40-41 °C
   the pin changed: 14m43s for 5.2 GB, so the IDE pod found it on the node. The earlier loader
   took kubelet 7m31s.
   On 2026-12-07 the b83cd26 loader took 9m35s to pull and 4m41s to load, and the pod was Ready
-  16 minutes after the apply.
+  16 minutes after the apply. The next deploy that day kept the loader, and the pod was Ready in
+  under 6 minutes.
 - Load: the loader init container (`docker load` and the image ID check) took 4m48s on an idle
   node, and 7m19s to 9m23s on a loaded one; for the 817feeb loader, about 7 minutes (the pod was
   Ready about 8 minutes after the apply).
