@@ -37,7 +37,7 @@ use tokio::{
 pub const WASM_BASE64_START: &str = "<<<SOROBAN_WASM_BASE64_START>>>";
 pub const WASM_BASE64_END: &str = "<<<SOROBAN_WASM_BASE64_END>>>";
 
-const DEFAULT_JOB_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_JOB_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_SCOUT_TIMEOUT_SECS: u64 = 300;
 const FETCH_TIMEOUT_SECS: u64 = 120;
 const INTERFACE_TIMEOUT_SECS: u64 = 60;
@@ -68,7 +68,10 @@ const SCOUT_SCRIPT: &str = concat!(
     // the script before the checks below.
     "{ status=0; ",
     "CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly || status=$?; ",
-    "echo \"$status\" > \"${TMPDIR:-/tmp}/scout-status\"; } 2>&1 | tee \"${TMPDIR:-/tmp}/scout-output\"; ",
+    "echo \"$status\" > \"${TMPDIR:-/tmp}/scout-status\"; } 2>&1 | ",
+    // Scout asks crates.io for a newer Scout first, and a job has no network: its error (and
+    // the cause on the next line) would look like a failed audit.
+    "sed -u -e '/Failed to check for scout updates/d' -e '/Caused by: Failed to connect to crates.io API/d' | tee \"${TMPDIR:-/tmp}/scout-output\"; ",
     // Only Scout's own words count: its summary row for a crate ("| name | Compilation errors |")
     // and its whole "Nothing was analyzed" line, colours removed. The same phrase quoted from
     // the contract's source by the compiler doesn't.
@@ -107,6 +110,14 @@ const REGISTRY_FORCE_PRUNE_PERCENT: u64 = 150;
 static REGISTRY_IN_USE: once_cell::sync::Lazy<tokio::sync::RwLock<()>> =
     once_cell::sync::Lazy::new(|| tokio::sync::RwLock::new(()));
 static LAST_PRUNE_CHECK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// The crate versions the sandbox image is built with (Dockerfile.sandbox uses the same file), for
+/// both templates. Every project gets it as its Cargo.lock: without one, Cargo takes the newest
+/// version of everything, and each crate released since the image was built makes a job compile
+/// that crate and all that depends on it again. It doesn't limit a project: Cargo adds what the
+/// manifest names beyond this, and moves a crate the manifest wants in another version.
+const TEMPLATE_LOCK: &str = include_str!("template.Cargo.lock");
+const LOCK_FILE: &str = "Cargo.lock";
 
 /// How much of the log a stopped job still returns when its output was not streamed.
 const STOPPED_JOB_LOG_TAIL_BYTES: usize = 32 * 1024;
@@ -464,10 +475,13 @@ struct Limits {
     pids: &'static str,
 }
 
+/// A job that compiles the templates' dependencies itself needs 2.0 GB for the tests (two rustc,
+/// each on its own stellar-xdr), and more to keep the files it reads in memory: it is killed at
+/// 2 GB.
 const JOB_LIMITS: Limits = Limits {
     network: false,
     cpus: "2",
-    memory: "2g",
+    memory: "3g",
     pids: "512",
 };
 
@@ -532,10 +546,24 @@ fn isolation_args(name: &str, limits: &Limits, toolchain: &str) -> Vec<String> {
     .collect()
 }
 
+/// Printed at the end of a failed job if the kernel killed one of its processes for going over
+/// the job's memory limit; all the job itself says then is that a process got SIGKILL.
+macro_rules! out_of_memory_note {
+    () => {
+        "The job ran out of memory (a job may use 3 GB). A project with many dependencies is best built locally with stellar-cli."
+    };
+}
+#[cfg(test)]
+const OUT_OF_MEMORY_NOTE: &str = out_of_memory_note!();
+
 /// Shell prologue run inside every job container: a private CARGO_HOME whose registry is the
 /// read-only shared cache, then the project unpacked from stdin.
 const JOB_PROLOGUE: &str = concat!(
     "set -eu; ",
+    // The container's own cgroup; the note leaves the job's exit status as it is.
+    "trap 'if [ $? -ne 0 ] && grep -qs \"^oom_kill [1-9]\" /sys/fs/cgroup/memory.events; then echo \"",
+    out_of_memory_note!(),
+    "\" >&2; fi' EXIT; ",
     "mkdir -p /tmp/cargo-home/bin /tmp/home /workspace/project; ",
     // Scout looks for rustup in $CARGO_HOME/bin.
     "ln -s /usr/local/cargo/bin/rustup /tmp/cargo-home/bin/rustup; ",
@@ -796,9 +824,24 @@ impl Project {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut builder = tar::Builder::new(Vec::new());
+        let mut append = |path: &str, content: &str| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mtime(now);
+            // Never executable, whatever the project intends.
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, content.as_bytes())
+                .map_err(|e| e.to_string())
+        };
         for (path, content) in &self.files {
             if !is_safe_relative_path(path) {
                 return Err(format!("Invalid filename: {}", path));
+            }
+            // A project's own lock file is never used (see TEMPLATE_LOCK).
+            if file_name(path) == LOCK_FILE {
+                continue;
             }
             let content = if is_forbidden_file(path) {
                 if !self.sends_toolchain_files() {
@@ -808,16 +851,9 @@ impl Project {
             } else {
                 content_for(path, content)
             };
-            let mut header = tar::Header::new_gnu();
-            header.set_size(content.len() as u64);
-            header.set_mtime(now);
-            // Never executable, whatever the project intends.
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, path, content.as_bytes())
-                .map_err(|e| e.to_string())?;
+            append(path, content)?;
         }
+        append(LOCK_FILE, TEMPLATE_LOCK)?;
         builder.into_inner().map_err(|e| e.to_string())
     }
 }
@@ -1610,7 +1646,7 @@ mod tests {
     }
 
     #[test]
-    fn scout_gets_the_longer_timeout() {
+    fn each_kind_of_job_has_its_own_timeout() {
         assert_eq!(Job::Test.timeout(), Duration::from_secs(DEFAULT_JOB_TIMEOUT_SECS));
         assert_eq!(Job::Scout.timeout(), Duration::from_secs(DEFAULT_SCOUT_TIMEOUT_SECS));
     }
@@ -1634,8 +1670,8 @@ mod tests {
             "--read-only",
             "--pids-limit 512",
             "--cpus 2",
-            "--memory 2g",
-            "--memory-swap 2g",
+            "--memory 3g",
+            "--memory-swap 3g",
             "--network none",
         ] {
             assert!(job.contains(expected), "missing {expected} in {job}");
@@ -1700,7 +1736,7 @@ mod tests {
         );
         for tar in [project.tar().unwrap(), project.manifests_tar().unwrap()] {
             let names = tar_entries(&tar).into_iter().map(|(n, _, _)| n).collect::<Vec<_>>();
-            assert_eq!(names, vec!["Cargo.toml"]);
+            assert_eq!(names, vec!["Cargo.toml", "Cargo.lock"]);
         }
     }
 
@@ -1723,9 +1759,83 @@ mod tests {
                 ("build.rs", ""),
                 ("src/lib.rs", ""),
                 ("member/Cargo.toml", "[package] member"),
+                ("Cargo.lock", TEMPLATE_LOCK),
             ]
         );
         assert!(entries.iter().all(|(_, _, mode)| mode & 0o111 == 0), "nothing executable");
+    }
+
+    #[test]
+    fn every_project_gets_the_image_s_crate_versions() {
+        let project = Project::unchecked(
+            vec![
+                ("Cargo.toml".into(), "[package]".into()),
+                ("Cargo.lock".into(), "the project's own".into()),
+                ("member/Cargo.lock".into(), "a member's own".into()),
+            ],
+            "A",
+        );
+        for tar in [project.tar().unwrap(), project.manifests_tar().unwrap()] {
+            let locks: Vec<_> = tar_entries(&tar).into_iter().filter(|(name, _, _)| name.ends_with("Cargo.lock")).collect();
+            assert_eq!(locks.len(), 1, "{locks:?}");
+            assert_eq!((locks[0].0.as_str(), locks[0].1.as_str()), ("Cargo.lock", TEMPLATE_LOCK));
+        }
+    }
+
+    #[test]
+    fn the_crate_versions_come_from_crates_io_and_cover_both_templates() {
+        let lock: toml::Table = TEMPLATE_LOCK.parse().expect("TEMPLATE_LOCK is TOML");
+        let mut sdks = Vec::new();
+        for package in lock["package"].as_array().expect("packages") {
+            let name = package["name"].as_str().expect("a name");
+            match package.get("source").and_then(|s| s.as_str()) {
+                Some(source) => assert_eq!(source, "registry+https://github.com/rust-lang/crates.io-index", "{name}"),
+                None => assert!(name.starts_with("template_"), "{name} has no source"),
+            }
+            if name == "soroban-sdk" {
+                sdks.push(package["version"].as_str().expect("a version").to_string());
+            }
+        }
+        for major in ["28.", "30."] {
+            assert!(sdks.iter().any(|v| v.starts_with(major)), "soroban-sdk {major}x in {sdks:?}");
+        }
+    }
+
+    #[test]
+    fn the_hosted_jobs_fit_into_dind_s_memory() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/k8s/10-soropg.yaml")).unwrap();
+        // The value on the first line that has `key`, from the first line that has `after`.
+        let value = |after: &str, key: &str| -> u64 {
+            let from = &manifest[manifest.find(after).unwrap_or_else(|| panic!("{after} in the manifest"))..];
+            let text = from.lines().find_map(|line| line.trim().strip_prefix(key)).unwrap_or_else(|| panic!("{key} after {after}"));
+            text.trim().trim_matches('"').trim_end_matches("Mi").parse().unwrap_or_else(|_| panic!("{key} {text}"))
+        };
+        let jobs = value("- name: GATE_MAX_JOBS", "value:");
+        assert_eq!(jobs, value("- name: BUILD_MAX_RUNNING", "value:"), "the server's queue and the gate run as many jobs");
+        // dind is the first container in the manifest, so the first limits are its.
+        let dind_mb = value("limits:", "memory:");
+        let job_mb = JOB_LIMITS.memory.strip_suffix('g').unwrap().parse::<u64>().unwrap() * 1024;
+        assert!(jobs * job_mb + 1024 <= dind_mb, "{jobs} jobs of {job_mb} MB and the daemon in dind's {dind_mb} MB");
+    }
+
+    #[test]
+    fn a_job_says_when_it_ran_out_of_memory() {
+        let limit = JOB_LIMITS.memory.strip_suffix('g').expect("whole gigabytes");
+        assert!(OUT_OF_MEMORY_NOTE.contains(&format!("may use {} GB", limit)), "{OUT_OF_MEMORY_NOTE}");
+        for job in [Job::Build, Job::Test, Job::Scout] {
+            let script = job_script(job, "a");
+            assert!(script.contains("trap"), "{script}");
+            assert!(script.contains("memory.events") && script.contains("ran out of memory"), "{script}");
+        }
+    }
+
+    #[test]
+    fn scout_runs_without_its_update_check() {
+        // Jobs have no network, so Scout's check for a newer Scout always fails; the audit
+        // doesn't depend on it.
+        assert!(SCOUT_SCRIPT.contains("sed -u"));
+        assert!(SCOUT_SCRIPT.contains("/Failed to check for scout updates/d"));
+        assert!(SCOUT_SCRIPT.contains("| tee \"${TMPDIR:-/tmp}/scout-output\""));
     }
 
     fn tar_entries(tar: &[u8]) -> Vec<(String, String, u32)> {
@@ -2271,7 +2381,7 @@ echo base-1 > "$1/baseline.txt""#;
     }
 
     #[test]
-    fn project_tar_contains_exactly_the_files() {
+    fn project_tar_contains_exactly_the_files_and_the_lock() {
         let project = Project::unchecked(
             vec![
                 ("Cargo.toml".into(), "a".into()),
@@ -2286,7 +2396,7 @@ echo base-1 > "$1/baseline.txt""#;
             .unwrap()
             .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
             .collect();
-        assert_eq!(names, vec!["Cargo.toml", "src/lib.rs"]);
+        assert_eq!(names, vec!["Cargo.toml", "src/lib.rs", "Cargo.lock"]);
     }
 
     #[test]

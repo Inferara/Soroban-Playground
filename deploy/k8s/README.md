@@ -327,6 +327,12 @@ which builds every template once so jobs start from a warm cache:
    nightly needs its matching clippy commit for the dylint driver). Check OpenZeppelin's
    required `soroban-sdk` range first: the default template can only move when they do.
 
+   Then run `scripts/template-lock.sh upgrade`. `src/template.Cargo.lock` holds the version of
+   every crate the templates use. The sandbox image is built with it and each job gets it as its
+   `Cargo.lock`, so that jobs find their dependencies built in the image. (A project can still
+   add crates or ask for other versions.) When it changes, deploy the new sandbox image together
+   with the server: in between, every job compiles the crates that differ, which is slow.
+
    The versions are also written in these places, which no check compares:
    - `STELLAR_CLI_VERSION` and the CLI's sha256 in `.github/workflows/ci.yml`;
    - the template names users see, in `frontend/js/workspaces.js` and `frontend/pages/create.html`;

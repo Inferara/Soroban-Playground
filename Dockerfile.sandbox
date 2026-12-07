@@ -90,21 +90,26 @@ COPY frontend/templates/lib.rs /templates/default/src/lib.rs
 COPY frontend/templates/test.rs /templates/default/src/test.rs
 COPY frontend/templates/lib.rs /templates/sdk30/src/lib.rs
 COPY frontend/templates/test.rs /templates/sdk30/src/test.rs
+# The crate versions every job gets as its Cargo.lock (TEMPLATE_LOCK in src/docker.rs): built here
+# with the same ones, the dependencies below are the ones a job asks for.
+COPY src/template.Cargo.lock /templates/Cargo.lock
 COPY frontend/templates/scout-check /templates/scout-check
 COPY scripts/scout-check.sh /templates/scout-check/scout-check.sh
 # The same CARGO_HOME as the job prologue (JOB_PROLOGUE in src/docker.rs); Scout looks for
 # rustup in $CARGO_HOME/bin. /opt/registry-baseline.txt lists the crates the image comes with,
-# which the fetch step never prunes.
+# which the fetch step never prunes. STELLAR_CLI_VERSION (the ARG above) is a variable soroban-sdk's
+# build script reads, and a job's `cargo test` doesn't have it.
 RUN set -eux; \
     mkdir -p /cargo-registry/registry /cargo-registry/git /tmp/cargo-home/bin; \
     ln -s /usr/local/cargo/bin/rustup /tmp/cargo-home/bin/rustup; \
     ln -s /cargo-registry/registry /tmp/cargo-home/registry; \
     ln -s /cargo-registry/git /tmp/cargo-home/git; \
     export CARGO_HOME=/tmp/cargo-home; \
+    unset STELLAR_CLI_VERSION; \
     mkdir -p /target/release; \
     cp -f /opt/scout-prebuilt/scout-driver /opt/scout-prebuilt/detector-helper /target/release/; \
     use_template() { \
-        rm -rf /workspace/project; mkdir -p /workspace; cp -r /templates/$1 /workspace/project; cd /workspace/project; \
+        rm -rf /workspace/project; mkdir -p /workspace; cp -r /templates/$1 /workspace/project; cp /templates/Cargo.lock /workspace/project/; cd /workspace/project; \
         sed -i 's/^name = "project"$/name = "example_contract"/' Cargo.toml; \
         grep -qx 'name = "example_contract"' Cargo.toml; \
     }; \

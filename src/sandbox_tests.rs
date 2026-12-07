@@ -104,7 +104,13 @@ fn compiled_crates(output: &[u8]) -> Vec<String> {
             let line = line.trim_start();
             line.strip_prefix("Compiling ")
                 .or_else(|| line.strip_prefix("Checking "))
-                .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
+                .and_then(|rest| {
+                    let mut words = rest.split_whitespace();
+                    let name = words.next()?;
+                    // "Compiling name v1.2.3", not Scout's "Checking with toolchain ...".
+                    let version = words.next()?.strip_prefix('v')?;
+                    version.starts_with(|c: char| c.is_ascii_digit()).then(|| name.to_string())
+                })
         })
         .collect()
 }
@@ -161,9 +167,6 @@ async fn sandbox_builds_tests_and_audits_both_templates() {
         .expect("default template builds");
     let wasm = build.wasm.as_ref().expect("wasm returned");
     assert!(wasm.starts_with(b"\0asm"), "not a wasm module");
-    // The template's dependencies are pre-built in the image; only the contract itself is not.
-    let compiled = compiled_crates(&build.output);
-    assert!(compiled.len() <= 3, "the build should reuse the pre-built dependencies, compiled {compiled:?}");
 
     timed(&config, Job::Test, &template(TEMPLATE_CARGO), "default test")
         .await
@@ -196,6 +199,101 @@ async fn sandbox_builds_tests_and_audits_both_templates() {
             "Scout did not report {detector} on the known-bad contract:\n{report}"
         );
     }
+    cleanup(&config).await;
+}
+
+/// The image comes with the templates' dependencies built, and a job must find every one of them
+/// usable: a job that compiles them again takes minutes and may run out of memory. That happens
+/// when a job resolves to other crate versions than the image was built with, so CI also runs
+/// this against the image that is deployed, which is older than the newest crates.
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_template_jobs_compile_only_the_contract() {
+    let config = config();
+    let mut again = Vec::new();
+    for (job, cargo, what) in [
+        (Job::Build, TEMPLATE_CARGO, "default build"),
+        (Job::Test, TEMPLATE_CARGO, "default test"),
+        (Job::Scout, TEMPLATE_CARGO, "default scout"),
+        (Job::Build, TEMPLATE_SDK30_CARGO, "sdk30 build"),
+        (Job::Test, TEMPLATE_SDK30_CARGO, "sdk30 test"),
+    ] {
+        match timed(&config, job, &template(cargo), what).await {
+            Ok(output) => {
+                let mut compiled = compiled_crates(&output.output);
+                assert!(compiled.iter().any(|c| c == "example_contract"), "{what}: the contract itself is compiled");
+                compiled.retain(|c| c != "example_contract");
+                if what == "sdk30 test" {
+                    // Images built before December 2026 had STELLAR_CLI_VERSION set, which makes
+                    // soroban-sdk 30 build again without it. A few seconds.
+                    compiled.retain(|c| c != "soroban-sdk");
+                }
+                if !compiled.is_empty() {
+                    again.push(format!("{what} compiled {compiled:?}"));
+                }
+            }
+            Err(error) => {
+                let tail: String = error.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+                again.push(format!("{what} failed: {tail}"));
+            }
+        }
+    }
+    cleanup(&config).await;
+    assert!(again.is_empty(), "dependencies compiled again:\n{}", again.join("\n"));
+}
+
+/// The image's crate versions are where a project starts, not all it may have.
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_a_project_may_add_and_move_dependencies() {
+    let config = config();
+    let build = |dependencies: &str, expression: &str| {
+        let cargo = TEMPLATE_CARGO.replacen("[dependencies]\n", &format!("[dependencies]\n{dependencies}\n"), 1);
+        assert_ne!(cargo, TEMPLATE_CARGO, "the edit applies");
+        let lib = TEMPLATE_LIB.replace(
+            "        a + b\n    }",
+            &format!("        a + b\n    }}\n\n    pub fn extra(_env: Env) -> u32 {{\n        {expression}\n    }}"),
+        );
+        assert_ne!(lib, TEMPLATE_LIB, "the edit applies");
+        Project::unchecked(files(&cargo, &lib, TEMPLATE_TEST), "ExampleContract")
+    };
+
+    // A crate the image doesn't have: it is compiled, the rest still comes from the image.
+    let added = build(
+        "fastrand = { version = \"2\", default-features = false }",
+        "fastrand::Rng::with_seed(7).u32(..)",
+    );
+    let output = timed(&config, Job::Build, &added, "an added dependency").await.expect("it builds");
+    let mut compiled = compiled_crates(&output.output);
+    compiled.sort();
+    assert_eq!(compiled, ["example_contract", "fastrand"]);
+
+    // A crate the image has in a newer version, which `num-bigint` there needs: both have to
+    // move, and what depends on them is compiled again.
+    let moved = build(
+        "num-integer = { version = \"=0.1.45\", default-features = false }",
+        "num_integer::gcd(8u32, 12)",
+    );
+    let output = timed(&config, Job::Build, &moved, "a moved dependency").await.expect("it builds");
+    let compiled = compiled_crates(&output.output);
+    assert!(compiled.iter().any(|c| c == "num-integer"), "{compiled:?}");
+    cleanup(&config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_a_job_that_runs_out_of_memory_says_so() {
+    let config = config();
+    let hungry = probing_project(
+        r#"
+    let mut kept = Vec::new();
+    for _ in 0..64 { kept.push(vec![1u8; 256 << 20]); }
+    println!("cargo:warning=PROBE kept {}", kept.len());
+"#,
+    );
+    let error = timed(&config, Job::Build, &hungry, "out of memory").await.expect_err("the build is killed");
+    assert!(error.contains("SIGKILL"), "{error}");
+    assert!(error.contains("The job ran out of memory"), "{error}");
     cleanup(&config).await;
 }
 
