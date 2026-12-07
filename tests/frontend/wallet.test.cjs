@@ -35,6 +35,7 @@ function page(kitDisconnect) {
     },
     alert: (message) => alerts.push(message),
     prompt: () => 'SLOCAL',
+    confirm: () => true,
     updateWalletUi() {},
     showFundingStatus() {},
     fundAddressOnNetwork: async () => {},
@@ -82,4 +83,19 @@ test('disconnecting a browser wallet keeps the key saved in the browser', async 
   await click('.wallet-disconnect');
   assert.equal(context.publicKey, null);
   assert.equal(saved.get('secretKey'), 'SLOCAL');
+});
+
+test('disconnecting the local wallet leaves none, or the browser wallet that stayed connected', async () => {
+  const plain = page(works);
+  await plain.click('.wallet-generate');
+  await plain.click('.wallet-disconnect');
+  assert.equal(plain.context.publicKey, null);
+  assert.equal(plain.saved.has('secretKey'), false);
+
+  const stuck = page(fails);
+  await stuck.click('.wallet-generate');
+  await stuck.click('.wallet-disconnect');
+  assert.equal(stuck.context.publicKey, 'GBROWSER');
+  await stuck.click('.wallet-generate');
+  assert.equal(stuck.alerts.length, 2, 'the next new wallet says so again');
 });
