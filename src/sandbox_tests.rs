@@ -161,9 +161,6 @@ async fn sandbox_builds_tests_and_audits_both_templates() {
         .expect("default template builds");
     let wasm = build.wasm.as_ref().expect("wasm returned");
     assert!(wasm.starts_with(b"\0asm"), "not a wasm module");
-    // The template's dependencies are pre-built in the image; only the contract itself is not.
-    let compiled = compiled_crates(&build.output);
-    assert!(compiled.len() <= 3, "the build should reuse the pre-built dependencies, compiled {compiled:?}");
 
     timed(&config, Job::Test, &template(TEMPLATE_CARGO), "default test")
         .await
@@ -197,6 +194,43 @@ async fn sandbox_builds_tests_and_audits_both_templates() {
         );
     }
     cleanup(&config).await;
+}
+
+/// The image comes with the templates' dependencies built, and a job must find every one of them
+/// usable: a job that compiles them again takes minutes and may run out of memory. That happens
+/// when a job resolves to other crate versions than the image was built with, so CI also runs
+/// this against the image that is deployed, which is older than the newest crates.
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_template_jobs_compile_only_the_contract() {
+    let config = config();
+    let mut again = Vec::new();
+    for (job, cargo, what) in [
+        (Job::Build, TEMPLATE_CARGO, "default build"),
+        (Job::Test, TEMPLATE_CARGO, "default test"),
+        (Job::Scout, TEMPLATE_CARGO, "default scout"),
+        (Job::Build, TEMPLATE_SDK30_CARGO, "sdk30 build"),
+        (Job::Test, TEMPLATE_SDK30_CARGO, "sdk30 test"),
+    ] {
+        match timed(&config, job, &template(cargo), what).await {
+            Ok(output) => {
+                let mut compiled = compiled_crates(&output.output);
+                assert!(compiled.iter().any(|c| c == "example_contract"), "{what}: the contract itself is compiled");
+                compiled.retain(|c| c != "example_contract");
+                if !compiled.is_empty() {
+                    again.push(format!("{what} compiled {compiled:?}"));
+                }
+            }
+            Err(error) => {
+                let tail: String = error.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+                again.push(format!("{what} failed: {tail}"));
+            }
+        }
+    }
+    cleanup(&config).await;
+    assert!(again.is_empty(), "dependencies compiled again:
+{}", again.join("
+"));
 }
 
 #[tokio::test]
