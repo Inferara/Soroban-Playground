@@ -97,13 +97,15 @@ COPY frontend/templates/scout-check /templates/scout-check
 COPY scripts/scout-check.sh /templates/scout-check/scout-check.sh
 # The same CARGO_HOME as the job prologue (JOB_PROLOGUE in src/docker.rs); Scout looks for
 # rustup in $CARGO_HOME/bin. /opt/registry-baseline.txt lists the crates the image comes with,
-# which the fetch step never prunes.
+# which the fetch step never prunes. STELLAR_CLI_VERSION (the ARG above) is a variable soroban-sdk's
+# build script reads, and a job's `cargo test` doesn't have it.
 RUN set -eux; \
     mkdir -p /cargo-registry/registry /cargo-registry/git /tmp/cargo-home/bin; \
     ln -s /usr/local/cargo/bin/rustup /tmp/cargo-home/bin/rustup; \
     ln -s /cargo-registry/registry /tmp/cargo-home/registry; \
     ln -s /cargo-registry/git /tmp/cargo-home/git; \
     export CARGO_HOME=/tmp/cargo-home; \
+    unset STELLAR_CLI_VERSION; \
     mkdir -p /target/release; \
     cp -f /opt/scout-prebuilt/scout-driver /opt/scout-prebuilt/detector-helper /target/release/; \
     use_template() { \

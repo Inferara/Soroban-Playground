@@ -475,10 +475,13 @@ struct Limits {
     pids: &'static str,
 }
 
+/// A job that compiles the templates' dependencies itself needs 2.0 GB for the tests (two rustc,
+/// each on its own stellar-xdr), and more to keep the files it reads in memory: it is killed at
+/// 2 GB.
 const JOB_LIMITS: Limits = Limits {
     network: false,
     cpus: "2",
-    memory: "2g",
+    memory: "3g",
     pids: "512",
 };
 
@@ -547,7 +550,7 @@ fn isolation_args(name: &str, limits: &Limits, toolchain: &str) -> Vec<String> {
 /// the job's memory limit; all the job itself says then is that a process got SIGKILL.
 macro_rules! out_of_memory_note {
     () => {
-        "The job ran out of memory (a job may use 2 GB). A project with many dependencies is best built locally with stellar-cli."
+        "The job ran out of memory (a job may use 3 GB). A project with many dependencies is best built locally with stellar-cli."
     };
 }
 #[cfg(test)]
@@ -558,7 +561,7 @@ const OUT_OF_MEMORY_NOTE: &str = out_of_memory_note!();
 const JOB_PROLOGUE: &str = concat!(
     "set -eu; ",
     // The container's own cgroup; the note leaves the job's exit status as it is.
-    "trap 'if grep -qs \"^oom_kill [1-9]\" /sys/fs/cgroup/memory.events; then echo \"",
+    "trap 'if [ $? -ne 0 ] && grep -qs \"^oom_kill [1-9]\" /sys/fs/cgroup/memory.events; then echo \"",
     out_of_memory_note!(),
     "\" >&2; fi' EXIT; ",
     "mkdir -p /tmp/cargo-home/bin /tmp/home /workspace/project; ",
@@ -1667,8 +1670,8 @@ mod tests {
             "--read-only",
             "--pids-limit 512",
             "--cpus 2",
-            "--memory 2g",
-            "--memory-swap 2g",
+            "--memory 3g",
+            "--memory-swap 3g",
             "--network none",
         ] {
             assert!(job.contains(expected), "missing {expected} in {job}");
