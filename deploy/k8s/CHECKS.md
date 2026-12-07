@@ -158,11 +158,14 @@ most 1.9 CPU of its 3.7 limit, and the node's temperature stayed flat (40-41 °C
   fixed.
 - Kubelet's image garbage collection runs at its defaults on this node (start at 85% disk use,
   stop at 80%, no age limit), so a replaced loader would stay on disk.
-  `prune-loader-images.sh` removes it. Its listing after this deploy:
+  `prune-loader-images.sh` removes it. Its listing after the 2026-12-07 deploy, with the previous
+  loader kept for a rollback and to be pruned later:
 
   ```
-  keeping ghcr.io/inferara/soropg-sandbox@sha256:d6acb8359ae3beb6dcd72c18dde8d0fdb22c08039adb4bd4007f6997a49dc8e9
-  no other loader images on andreysrv1
+  keeping ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed
+  loader images no longer used:
+    sha256:b8fe816e3c60782e1e174ce46cf221260e44a10fb1678ab3824b07619354bae2 5.2 GB ghcr.io/inferara/soropg-sandbox@sha256:d6acb8359ae3beb6dcd72c18dde8d0fdb22c08039adb4bd4007f6997a49dc8e9
+  (listed only; run with --prune to remove them)
   ```
 
 ## Network policies
