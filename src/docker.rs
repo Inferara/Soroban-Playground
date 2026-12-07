@@ -37,7 +37,7 @@ use tokio::{
 pub const WASM_BASE64_START: &str = "<<<SOROBAN_WASM_BASE64_START>>>";
 pub const WASM_BASE64_END: &str = "<<<SOROBAN_WASM_BASE64_END>>>";
 
-const DEFAULT_JOB_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_JOB_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_SCOUT_TIMEOUT_SECS: u64 = 300;
 const FETCH_TIMEOUT_SECS: u64 = 120;
 const INTERFACE_TIMEOUT_SECS: u64 = 60;
@@ -1643,7 +1643,7 @@ mod tests {
     }
 
     #[test]
-    fn scout_gets_the_longer_timeout() {
+    fn each_kind_of_job_has_its_own_timeout() {
         assert_eq!(Job::Test.timeout(), Duration::from_secs(DEFAULT_JOB_TIMEOUT_SECS));
         assert_eq!(Job::Scout.timeout(), Duration::from_secs(DEFAULT_SCOUT_TIMEOUT_SECS));
     }

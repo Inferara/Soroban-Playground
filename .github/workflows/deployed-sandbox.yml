@@ -4,6 +4,9 @@ name: Deployed sandbox image
 # (deploy/k8s/images.sh), which can be weeks older than the code and the newest crates. They must
 # compile nothing but the contract: the crate versions jobs get (src/template.Cargo.lock) have to
 # be the ones that image was built with.
+#
+# A pull request that changes those versions can't pass this before its image is built and
+# deployed, so it is left out there; the sandbox image workflow tests its new image instead.
 on:
   pull_request:
     paths:
@@ -31,11 +34,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Does this pull request change the crate versions?
+        id: versions
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed=false
+          if [ -n "$BASE" ]; then
+            git fetch --quiet --depth 1 origin "$BASE"
+            if git cat-file -e "$BASE:src/template.Cargo.lock" 2>/dev/null; then
+              git diff --quiet "$BASE" HEAD -- src/template.Cargo.lock || changed=true
+            fi
+          fi
+          echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
       - name: Free disk space (the image is large)
+        if: steps.versions.outputs.changed == 'false'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           docker image prune -af
       - name: Pull the deployed image
+        if: steps.versions.outputs.changed == 'false'
         run: |
           . deploy/k8s/images.sh
           docker pull --quiet "$sandbox_repo@$sandbox_digest"
@@ -43,4 +61,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Template jobs compile only the contract
+        if: steps.versions.outputs.changed == 'false'
         run: cargo test -- --ignored --test-threads=1 --nocapture sandbox_template_jobs_compile_only_the_contract
