@@ -325,9 +325,10 @@ textarea::placeholder {
 
 .sidebar-label {
   font-size: 0.5rem;
-  margin-top: 4px;
+  margin-top: 2px;
   color: var(--text-light);
-  line-height: 1;
+  /* Room above and below the letters: overflow cuts off what is outside the line. */
+  line-height: 1.5;
   max-width: 48px;
   overflow: hidden;
   text-overflow: ellipsis;

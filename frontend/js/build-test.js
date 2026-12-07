@@ -8,20 +8,22 @@ async function compileCode() {
   let buildStatus = 'failed';
   let buildFailureReason = '';
 
-  // Save current file content and get all files
-  saveCurrentFile();
-  const allFiles = { ...files };
-
   const statusEl = document.getElementById('build-status');
   const consoleEl = document.getElementById('build-console');
-  resetConsoleText(consoleEl);
-  scrollJobIntoView(compileButton);
-  statusEl.innerText = 'Compiling... (Estimated build time 30s)';
-  const interval = setInterval(() => {
-    const msg = funnyMessages[Math.floor(Math.random() * funnyMessages.length)];
-    statusEl.innerText = 'Compiling... ' + msg;
-  }, FUNNY_MESSAGE_INTERVAL_MS);
+  let interval;
+  // The finally below enables the button again, so everything that could fail is inside the try.
   try {
+    // Save current file content and get all files
+    saveCurrentFile();
+    const allFiles = { ...files };
+
+    resetConsoleText(consoleEl);
+    scrollJobIntoView(compileButton);
+    statusEl.innerText = 'Compiling... (Estimated build time 30s)';
+    interval = setInterval(() => {
+      const msg = funnyMessages[Math.floor(Math.random() * funnyMessages.length)];
+      statusEl.innerText = 'Compiling... ' + msg;
+    }, FUNNY_MESSAGE_INTERVAL_MS);
     const response = await fetch('/compile', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -182,20 +184,22 @@ async function runTestPanelCommand({
   let commandStatus = 'failed';
   let failureReason = '';
 
-  saveCurrentFile();
-  const allFiles = { ...files };
-
   const statusEl = document.getElementById('test-status');
   const consoleEl = document.getElementById('test-console');
-  resetConsoleText(consoleEl);
-  scrollJobIntoView(activeButton);
-  statusEl.innerText = startStatus;
-  const interval = setInterval(() => {
-    const msgIndex = Math.floor(Math.random() * funnyMessages.length);
-    statusEl.innerText = `${runningPrefix} ${funnyMessages[msgIndex]}`;
-  }, FUNNY_MESSAGE_INTERVAL_MS);
-
+  let interval;
+  // The finally below enables the buttons again, so everything that could fail is inside the try.
   try {
+    saveCurrentFile();
+    const allFiles = { ...files };
+
+    resetConsoleText(consoleEl);
+    scrollJobIntoView(activeButton);
+    statusEl.innerText = startStatus;
+    interval = setInterval(() => {
+      const msgIndex = Math.floor(Math.random() * funnyMessages.length);
+      statusEl.innerText = `${runningPrefix} ${funnyMessages[msgIndex]}`;
+    }, FUNNY_MESSAGE_INTERVAL_MS);
+
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

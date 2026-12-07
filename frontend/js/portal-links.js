@@ -15,7 +15,8 @@ function portalDecompilerUrl(contractAddress) {
 // portal's vulnerabilities page filters by one tag (?tag=); it has no free-text search. The tags
 // are the portal's curated list, read on 2026-11-30 from GET /api/v1/tags (Access Control,
 // Configuration, Deployment, Documentation, Inflation, Logic Bug, Rounding, Rust, Storage,
-// Testing). A finding that fits none gets no link.
+// Testing). A finding that fits none gets no link, and neither does one that would fit only Logic
+// Bug, which covers too much to be of help.
 const SCOUT_LINT_PORTAL_TAGS = {
   // Who may do what.
   unprotected_update_current_contract_wasm: 'Access Control',
@@ -37,8 +38,6 @@ const SCOUT_LINT_PORTAL_TAGS = {
   // Arithmetic and precision.
   divide_before_multiply: 'Rounding',
   incorrect_exponentiation: 'Rounding',
-  integer_overflow_or_underflow: 'Logic Bug',
-  overflow_check: 'Logic Bug',
   // Rust-level hazards.
   unsafe_unwrap: 'Rust',
   unsafe_expect: 'Rust',
@@ -51,14 +50,7 @@ const SCOUT_LINT_PORTAL_TAGS = {
   soroban_version: 'Configuration',
   known_vulnerabilities: 'Configuration',
   contract_import_dependency: 'Configuration',
-  // Contract logic.
-  front_running: 'Logic Bug',
-  insufficiently_random_values: 'Logic Bug',
-  dos_unbounded_operation: 'Logic Bug',
-  unused_return_enum: 'Logic Bug',
-  iterators_over_indexing: 'Logic Bug',
-  token_interface_events: 'Logic Bug',
-  token_interface_inference: 'Logic Bug',
+  // Deployment.
   init_instead_of_constructor: 'Deployment',
 };
 
@@ -94,4 +86,8 @@ function appendPortalVulnerabilityLinks(consoleEl, report) {
     box.appendChild(link);
   }
   consoleEl.appendChild(box);
+}
+
+if (typeof module !== 'undefined') {
+  module.exports = { portalTagsForScoutReport };
 }
