@@ -196,7 +196,7 @@
   background: var(--interactive-hover-bg);
 }
 
-.academy-course-card.coming-soon {
+.academy-course-card.unavailable {
   opacity: 0.78;
 }
 
@@ -210,8 +210,8 @@
   color: var(--success-color);
 }
 
-.academy-course-card.coming-soon > i,
-.academy-state-pill.coming-soon {
+.academy-course-card.unavailable > i,
+.academy-state-pill.unavailable {
   color: var(--text-dim);
 }
 
@@ -712,4 +712,8 @@
   .academy-course-actions {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+.academy-tag:empty {
+  display: none;
 }

@@ -24,6 +24,7 @@ const LEGACY_SCRIPTS = [
   './js/academy.js?v=0.8.2',
   './js/editor-init.js?v=0.8.2',
   './js/console-utils.js?v=0.8.2',
+  './js/copy-button.js?v=0.8.2',
   './js/allowed-hosts.js?v=0.8.2',
   './js/portal-links.js?v=0.8.2',
   './js/github-publish.js?v=0.8.2',

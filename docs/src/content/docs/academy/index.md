@@ -28,6 +28,6 @@ Three security lessons are each built on real audit findings published on the [S
 5. Use the course action buttons to load material, run tests, build, deploy, or open AI tooling.
 6. Return to Academy to verify or mark the course complete.
 
-## Coming soon
+## Not available
 
-Future Academy chapters will cover Soroban storage, authorization, tokens, events, testing, and production readiness. Coming-soon chapters appear in the Academy list so you can see the intended path, but their action buttons remain disabled until the course material is ready.
+The chapters on Soroban storage, authorization, tokens, events, testing, and production readiness have no material. They are marked **Not available** in the Academy list, and their action buttons are disabled.
