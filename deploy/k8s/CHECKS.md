@@ -3,37 +3,38 @@
 What `verify.sh` and `load-check.sh` reported on the deployed IDE. Re-run them after any change
 to the manifests or the images, and replace the output below.
 
-Last run on the dev cluster on 2026-11-30 (verify.sh) with main at 7f3d086 applied by
+Last run on the dev cluster on 2026-12-07 (verify.sh and the jobs) with main at 9444266 applied by
 `apply.sh --apply`; the other sections are from earlier runs, as dated. Addresses on the node's LAN are left out below.
 
 ## Deployed images
 
-- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:acd1ee420bb9f0a97cdcbac284fc1813c031246ca389b7f32ac44c5a4d69df96`,
-  built from 817feeba703a7f3e55f9c27dcb395a799776c16d.
+- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:8b35f3a5c6605d38120595b201df91f55300e7e9e9fe3bfb28157c2e2c1f4d65`,
+  built from c730521bc3086c5ddc1b69b9b9f22f2af9365dad.
 - Egress proxy: the same server image, run with `--egress-proxy`.
 - dind: `docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac`.
-- Loader: `ghcr.io/inferara/soropg-sandbox@sha256:d6acb8359ae3beb6dcd72c18dde8d0fdb22c08039adb4bd4007f6997a49dc8e9`
-  (5.2 GB, `load-sha-817feeb`).
-- Sandbox image in dind: `sha256:033e94528be19085848ff7621674e22b8c6fda5b87bbcf613384b9f0c6d89d4d`, the config of
-  `ghcr.io/inferara/soropg-sandbox@sha256:ec1e4059cd67dff55e637c066fc804c1df3fb9d849cd235630fd9525f4527d80`
-  (Scout 0.3.17 with its dylint driver built in).
+- Loader: `ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed`
+  (`load-sha-b83cd26`).
+- Sandbox image in dind: `sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5`, the config of
+  `ghcr.io/inferara/soropg-sandbox@sha256:eaf467307a6d7ae036058cf8c7baf5f873f9756fce060f06da97d066f3942b0c`
+  (its crates are the versions in `src/template.Cargo.lock`).
 
 ## verify.sh
 
 ```
-pod soropg-7cf65c69cb-znmzx
-egress proxy pod egress-proxy-5d555fbb-jxkzt
+pod soropg-769c5949f6-wzxch
+egress proxy pod egress-proxy-779f5696f9-hhvh2
 ok    pinned: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:acd1ee420bb9f0a97cdcbac284fc1813c031246ca389b7f32ac44c5a4d69df96
-ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:d6acb8359ae3beb6dcd72c18dde8d0fdb22c08039adb4bd4007f6997a49dc8e9
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:acd1ee420bb9f0a97cdcbac284fc1813c031246ca389b7f32ac44c5a4d69df96
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:acd1ee420bb9f0a97cdcbac284fc1813c031246ca389b7f32ac44c5a4d69df96
-ok    dind has the sandbox image sha256:033e94528be19085848ff7621674e22b8c6fda5b87bbcf613384b9f0c6d89d4d
-ok    ghcr.io/inferara/soropg-sandbox@sha256:ec1e4059cd67dff55e637c066fc804c1df3fb9d849cd235630fd9525f4527d80 has config sha256:033e94528be19085848ff7621674e22b8c6fda5b87bbcf613384b9f0c6d89d4d
-ok    server and gate run commit 817feeba703a7f3e55f9c27dcb395a799776c16d, on main and no older than 817feeba703a
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:8b35f3a5c6605d38120595b201df91f55300e7e9e9fe3bfb28157c2e2c1f4d65
+ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:8b35f3a5c6605d38120595b201df91f55300e7e9e9fe3bfb28157c2e2c1f4d65
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:8b35f3a5c6605d38120595b201df91f55300e7e9e9fe3bfb28157c2e2c1f4d65
+ok    dind has the sandbox image sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
+ok    ghcr.io/inferara/soropg-sandbox@sha256:eaf467307a6d7ae036058cf8c7baf5f873f9756fce060f06da97d066f3942b0c has config sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
+ok    server and gate run commit c730521bc3086c5ddc1b69b9b9f22f2af9365dad, on main and no older than c730521bc308
 ok    dind has no TCP listener
 ok    user namespace remap: container root is host uid 165536
-ok    the pod refers to no secret
+ok    sandbox containers are within dind's CPU and memory limits
+ok    the pod refers to no secret but the server's AI provider keys and stats token (3)
 ok    no docker config or credential path in the server container
 ok    the server doesn't mount the Docker daemon's socket
 ok    the server sends its sandbox work to the gate
@@ -53,7 +54,8 @@ ok    egress-proxy-egress allows exactly what it should
 ok    the gate's readiness probe checks the policy (blocked: 10.43.0.1:443 1.1.1.1:443)
 ok    the gate's policy check passes now
 ok    our public address 88.201.225.137 is in the egress proxy's EGRESS_DENY
-ok    the egress proxy started with its 5 denied ranges
+ok    the egress proxy's sandbox list started with its 5 denied ranges
+ok    the egress proxy's server list started with its 5 denied ranges
 ok    the probe pod reaches a known-open target, so its controls count
 ok    egress to 10.43.0.1:443 blocked (reachable without the policy)
 ok    egress to <node LAN address>:443 blocked (reachable without the policy)
@@ -77,14 +79,51 @@ ok    through the proxy: mainnet.sorobanrpc.com is reachable
 ok    through the proxy: github.com is refused
 ok    through the proxy: example.com is refused
 ok    through the proxy: index.crates.io.example.com is refused
+ok    through the proxy: api.kimi.com is refused
+ok    through the proxy: stellarsecurityportal.com is refused
 ok    through the proxy: no-server-name is refused
+ok    a sandbox container can't reach the egress proxy's port for the server at the Service's address
+ok    a sandbox container can't reach the egress proxy's port for the server at the pod's address
+ok    the server's AI_EGRESS_PROXY is the egress proxy's port for the server
+ok    the server's PORTAL_EGRESS_PROXY is the egress proxy's port for the server
+ok    from the server: api.kimi.com is reachable
+ok    from the server: stellarsecurityportal.com is reachable
+ok    from the server's port: index.crates.io is refused
+ok    from the server's port: static.crates.io is refused
+ok    from the server's port: soroban-testnet.stellar.org is refused
+ok    from the server's port: mainnet.sorobanrpc.com is refused
+ok    from the server's port: github.com is refused
 ok    https://stellar-ide.world-access.ru serves the page with a valid certificate
+ok    the page sends its Content-Security-Policy and loads no third-party scripts
+ok    /api/stats doesn't answer without its token (401)
+ok    only the server mounts the usage counts
+ok    the server can keep the usage counts in its STATS_FILE
+ok    the server reports no trouble with its STATS_FILE
+ok    /admin/stats doesn't answer without sign-in (401)
+ok    /admin/stats.csv doesn't answer without sign-in (401)
+ok    /compile needs sign-in (401)
+ok    /test needs sign-in (401)
+ok    /scout-audit needs sign-in (401)
+ok    /auth/login leads to the portal, with the way back to this IDE
 ok    Scout reports unsafe-unwrap divide-before-multiply unprotected-update-current-contract-wasm on the known-bad contract
 ```
 
+## Jobs
+
+On 2026-12-07, the contract template sent to the gate, before and after the deploy. The times
+include the `kubectl exec` that sends the job.
+
+| Job | Before (server from 23188d8) | After |
+|---|---|---|
+| Test | stopped at the 180 s limit | passes in 39.5 s, then 36.5 s |
+| Build | 174 s | 50 s, then 35 s and 18 s |
+
+A test that keeps allocating memory was stopped after 32 s, with "The job ran out of memory (a job
+may use 3 GB)" at the end of its output. dind kept running, and the next build passed.
+
 ## load-check.sh client-address
 
-One dropped connection at the first heartbeat in 5 runs, not reproduced; the home link was
+Last run before the public routes needed sign-in. One dropped connection at the first heartbeat in 5 runs, not reproduced; the home link was
 congested at the time. Each of the other four runs:
 
 ```
@@ -106,6 +145,8 @@ most 1.9 CPU of its 3.7 limit, and the node's temperature stayed flat (40-41 °C
 - Pull: for the 817feeb loader (2026-11-30), a short-lived pod with that image pulled it before
   the pin changed: 14m43s for 5.2 GB, so the IDE pod found it on the node. The earlier loader
   took kubelet 7m31s.
+  On 2026-12-07 the b83cd26 loader took 9m35s to pull and 4m41s to load, and the pod was Ready
+  16 minutes after the apply.
 - Load: the loader init container (`docker load` and the image ID check) took 4m48s on an idle
   node, and 7m19s to 9m23s on a loaded one; for the 817feeb loader, about 7 minutes (the pod was
   Ready about 8 minutes after the apply).
@@ -117,11 +158,14 @@ most 1.9 CPU of its 3.7 limit, and the node's temperature stayed flat (40-41 °C
   fixed.
 - Kubelet's image garbage collection runs at its defaults on this node (start at 85% disk use,
   stop at 80%, no age limit), so a replaced loader would stay on disk.
-  `prune-loader-images.sh` removes it. Its listing after this deploy:
+  `prune-loader-images.sh` removes it. Its listing after the 2026-12-07 deploy, with the previous
+  loader kept for a rollback and to be pruned later:
 
   ```
-  keeping ghcr.io/inferara/soropg-sandbox@sha256:d6acb8359ae3beb6dcd72c18dde8d0fdb22c08039adb4bd4007f6997a49dc8e9
-  no other loader images on andreysrv1
+  keeping ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed
+  loader images no longer used:
+    sha256:b8fe816e3c60782e1e174ce46cf221260e44a10fb1678ab3824b07619354bae2 5.2 GB ghcr.io/inferara/soropg-sandbox@sha256:d6acb8359ae3beb6dcd72c18dde8d0fdb22c08039adb4bd4007f6997a49dc8e9
+  (listed only; run with --prune to remove them)
   ```
 
 ## Network policies
