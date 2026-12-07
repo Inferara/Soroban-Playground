@@ -95,7 +95,11 @@ spec:
               mkdir -p "$cgroup/jobs"
               memory=$(cat "$cgroup/memory.max" 2>/dev/null || echo max)
               [ "$memory" = max ] || echo $((memory - 536870912)) > "$cgroup/jobs/memory.max"
-              # What the image's dind wrapper does besides.
+              # This script stands in for the image's own wrapper, /usr/local/bin/dind (the cgroup
+              # part above is its, too). These are the wrapper's other duties, as of Docker
+              # 28.5.2: the container variable and securityfs, which AppArmor goes by, a tmpfs
+              # on /tmp, and shared mounts. job-cgroup-test.sh fails when a new image has another
+              # wrapper: see what changed there, do the same here, and update its checksum.
               export container=docker
               mountpoint -q /sys/kernel/security || mount -t securityfs none /sys/kernel/security || true
               mountpoint -q /tmp || mount -t tmpfs none /tmp

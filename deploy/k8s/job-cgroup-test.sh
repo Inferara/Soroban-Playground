@@ -32,6 +32,9 @@ trap 'docker rm -fv "$dind" >/dev/null 2>&1 || true' EXIT
 
 docker pull -q "$image" >/dev/null
 docker tag "$image" "$tag"
+# The start script does what the image's own wrapper would (see there), as it was in this version.
+wrapper=$(docker run --rm --network none --entrypoint sha256sum "$image" /usr/local/bin/dind | cut -d' ' -f1)
+check "$wrapper" 673bb7adc8b463b56e9e929672ea74b40951f655a023d0b9801f46c9da4bc509 "the image's dind wrapper is the one the start script was written from"
 docker run -d --privileged --cgroupns host --memory 1g --memory-swap 1g --cpus 1 --oom-score-adj 968 --name "$dind" \
     -e DOCKER_HOST=unix:///var/run/docker/docker.sock --entrypoint sh "$image" -c "$script" >/dev/null
 in_dind() { docker exec "$dind" "$@"; }
