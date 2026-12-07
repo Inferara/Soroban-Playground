@@ -296,14 +296,20 @@ function appendConsoleText(consoleEl, text) {
   }
 }
 
-function scrollButtonToPanelTop(buttonEl) {
+// Scrolls the panel so a started job's output is in view. It starts at the panel's title or its
+// description if everything down to the output fits, else at the buttons, so no text is cut off
+// at the top. Call it once the console is shown.
+function scrollJobIntoView(buttonEl) {
   const panelContainer = document.getElementById('panel-container');
-  if (!panelContainer || !buttonEl) return;
-  const containerRect = panelContainer.getBoundingClientRect();
-  const buttonRect = buttonEl.getBoundingClientRect();
-  const delta = buttonRect.top - containerRect.top;
+  const panel = buttonEl?.closest('.panel');
+  if (!panelContainer || !panel) return;
+  const gap = 12;
+  const bottom = panel.querySelector('.console').getBoundingClientRect().bottom;
+  const starts = [panel.querySelector('h1'), panel.querySelector('.info-card'), buttonEl.closest('.build-controls')]
+    .map((el) => el.getBoundingClientRect().top - gap);
+  const start = starts.find((top) => bottom - top <= panelContainer.clientHeight) ?? starts.at(-1);
   panelContainer.scrollTo({
-    top: panelContainer.scrollTop + delta,
+    top: panelContainer.scrollTop + start - panelContainer.getBoundingClientRect().top,
     behavior: 'smooth'
   });
 }

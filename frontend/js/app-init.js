@@ -246,6 +246,7 @@ async function init() {
   }
   startMcpBridge();
   setupAiAssistant();
+  setupConsoleCopyButtons();
   setLocalNetworkInputs(localNetworkConfig);
   const allowedHostsList = document.getElementById('local-network-allowed-hosts');
   if (allowedHostsList) {

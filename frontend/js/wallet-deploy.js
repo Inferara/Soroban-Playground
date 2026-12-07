@@ -124,11 +124,7 @@ document.getElementById('deploy-button').addEventListener('click', async () => {
   });
   document.getElementById('deploy-button').disabled = true;
   setTimeout(() => document.getElementById('deploy-button').disabled = false, 3000);
-  document.getElementById('panel-container').scrollTo({
-    top: document.getElementById('deploy-console').offsetTop,
-    left: document.getElementById('panel-container').scrollLeft,
-    behavior: 'smooth'
-  });
+  document.getElementById('deploy-console').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = '.wasm';

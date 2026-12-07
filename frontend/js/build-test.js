@@ -1,8 +1,9 @@
+const FUNNY_MESSAGE_INTERVAL_MS = 12000;
+
 async function compileCode() {
   const compileButton = document.getElementById('compile-code');
   trackAnalyticsEvent('compile_to_wasm_click');
   compileButton.disabled = true;
-  scrollButtonToPanelTop(compileButton);
   const startTime = performance.now();
   let buildStatus = 'failed';
   let buildFailureReason = '';
@@ -14,11 +15,12 @@ async function compileCode() {
   const statusEl = document.getElementById('build-status');
   const consoleEl = document.getElementById('build-console');
   resetConsoleText(consoleEl);
+  scrollJobIntoView(compileButton);
   statusEl.innerText = 'Compiling... (Estimated build time 30s)';
   const interval = setInterval(() => {
     const msg = funnyMessages[Math.floor(Math.random() * funnyMessages.length)];
     statusEl.innerText = 'Compiling... ' + msg;
-  }, 3000);
+  }, FUNNY_MESSAGE_INTERVAL_MS);
   try {
     const response = await fetch('/compile', {
       method: 'POST',
@@ -176,7 +178,6 @@ async function runTestPanelCommand({
 }) {
   const activeButton = document.getElementById(buttonId);
   setTestActionButtonsDisabled(true);
-  scrollButtonToPanelTop(activeButton);
   const startTime = performance.now();
   let commandStatus = 'failed';
   let failureReason = '';
@@ -187,11 +188,12 @@ async function runTestPanelCommand({
   const statusEl = document.getElementById('test-status');
   const consoleEl = document.getElementById('test-console');
   resetConsoleText(consoleEl);
+  scrollJobIntoView(activeButton);
   statusEl.innerText = startStatus;
   const interval = setInterval(() => {
     const msgIndex = Math.floor(Math.random() * funnyMessages.length);
     statusEl.innerText = `${runningPrefix} ${funnyMessages[msgIndex]}`;
-  }, 3000);
+  }, FUNNY_MESSAGE_INTERVAL_MS);
 
   try {
     const response = await fetch(endpoint, {

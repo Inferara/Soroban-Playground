@@ -171,6 +171,18 @@ body[data-theme="light"] .ai-terminal-form {
   min-height: 18px;
 }
 
+.ai-terminal-line.copyable {
+  position: relative;
+  min-height: 32px;
+  padding-right: 40px;
+}
+
+.ai-terminal-line.copyable .copy-button {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+
 .ai-terminal-line.user {
   color: #8fb4ff;
 }

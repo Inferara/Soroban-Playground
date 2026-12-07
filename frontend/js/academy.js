@@ -37,7 +37,7 @@ function getAcademyLessonCompletion(lesson) {
 }
 
 function getAcademyAvailableLessons() {
-  return getAcademyLessons().filter((lesson) => !lesson.comingSoon);
+  return getAcademyLessons().filter((lesson) => !lesson.unavailable);
 }
 
 function getAcademyCourseProgressPercent() {
@@ -49,7 +49,7 @@ function getAcademyCourseProgressPercent() {
 
 function getAcademyLessonStatus(lesson) {
   const progress = getAcademyLessonProgress(lesson.id);
-  if (lesson.comingSoon) return 'coming-soon';
+  if (lesson.unavailable) return 'unavailable';
   if (progress.completedAt) return 'completed';
   if (progress.videoStartedAt || progress.codeImportedAt) return 'in-progress';
   return 'available';
@@ -153,7 +153,7 @@ function renderAcademyWelcome() {
       'completed': 'fas fa-check-circle',
       'in-progress': 'fas fa-circle',
       'available': 'far fa-circle',
-      'coming-soon': 'fas fa-lock',
+      'unavailable': 'fas fa-lock',
     }[status];
 
     card.innerHTML = `
@@ -172,7 +172,7 @@ function renderAcademyWelcome() {
     card.querySelector('img')?.addEventListener('error', (event) => event.currentTarget.remove());
     card.querySelector('strong').textContent = getAcademyLessonDisplayTitle(lesson);
     card.querySelector('small').textContent = lesson.summary;
-    card.querySelector('.academy-card-meta').textContent = lesson.comingSoon ? 'Coming soon' : `${lesson.duration} - ${lesson.level}`;
+    card.querySelector('.academy-card-meta').textContent = lesson.unavailable ? 'Not available' : `${lesson.duration} - ${lesson.level}`;
     card.addEventListener('click', () => selectAcademyLesson(lesson.id));
     container.appendChild(card);
   });
@@ -181,7 +181,7 @@ function renderAcademyWelcome() {
 function getAcademyStatusLabel(status) {
   if (status === 'completed') return 'Completed';
   if (status === 'in-progress') return 'In progress';
-  if (status === 'coming-soon') return 'Coming soon';
+  if (status === 'unavailable') return 'Not available';
   return 'Available';
 }
 
@@ -214,7 +214,7 @@ function renderAcademyFindings(findings) {
 }
 
 function renderAcademyTooling(lesson) {
-  const isComingSoon = Boolean(lesson.comingSoon);
+  const isUnavailable = Boolean(lesson.unavailable);
   const primaryButton = document.getElementById('academy-import-code');
   const testButton = document.getElementById('academy-run-tests');
   const compileButton = document.getElementById('academy-compile-code');
@@ -245,17 +245,17 @@ function renderAcademyTooling(lesson) {
       if (primaryHelp) primaryHelp.textContent = 'Load lesson files into the editor';
       if (primaryIcon) primaryIcon.className = 'far fa-folder-open';
     }
-    primaryButton.disabled = isComingSoon;
+    primaryButton.disabled = isUnavailable;
   }
 
   if (writtenDoc) {
     writtenDoc.href = getAcademyDocsHref(lesson);
-    writtenDoc.classList.toggle('disabled', isComingSoon || !lesson.docsSlug);
-    writtenDoc.setAttribute('aria-disabled', String(isComingSoon || !lesson.docsSlug));
+    writtenDoc.classList.toggle('disabled', isUnavailable || !lesson.docsSlug);
+    writtenDoc.setAttribute('aria-disabled', String(isUnavailable || !lesson.docsSlug));
   }
 
   [testButton, compileButton, deployButton].forEach((button) => {
-    if (button) button.disabled = isComingSoon;
+    if (button) button.disabled = isUnavailable;
   });
 
   if (deployButton) {
@@ -271,18 +271,18 @@ function renderAcademyTooling(lesson) {
   }
 
   const needsDeployment = lesson.completionMode === 'deploy';
-  if (envBox) envBox.hidden = isComingSoon || !needsDeployment;
-  if (verifyRow) verifyRow.hidden = isComingSoon || !needsDeployment;
-  if (verifyButton) verifyButton.disabled = isComingSoon || !needsDeployment;
+  if (envBox) envBox.hidden = isUnavailable || !needsDeployment;
+  if (verifyRow) verifyRow.hidden = isUnavailable || !needsDeployment;
+  if (verifyButton) verifyButton.disabled = isUnavailable || !needsDeployment;
   if (contractInput && activeAcademyLessonId !== lesson.id) contractInput.value = '';
   if (markButton) {
-    markButton.hidden = isComingSoon || needsDeployment;
-    markButton.disabled = isComingSoon;
+    markButton.hidden = isUnavailable || needsDeployment;
+    markButton.disabled = isUnavailable;
   }
-  if (liveTitle) liveTitle.textContent = isComingSoon ? 'Coming Soon' : needsDeployment ? 'Live Environment' : 'Lesson Completion';
+  if (liveTitle) liveTitle.textContent = isUnavailable ? 'Not Available' : needsDeployment ? 'Live Environment' : 'Lesson Completion';
   if (liveDescription) {
-    liveDescription.textContent = isComingSoon
-      ? 'This course is planned and will be added to the Academy soon.'
+    liveDescription.textContent = isUnavailable
+      ? 'This course has no material.'
       : needsDeployment
         ? 'Deploy to Testnet, then paste the contract ID here to verify completion.'
         : 'Mark this course complete after you finish the tutorial and checklist.';
@@ -304,8 +304,8 @@ function renderAcademyCourse() {
   setElementText('academy-course-title', getAcademyLessonDisplayTitle(lesson));
   setElementText('academy-course-summary', lesson.summary);
   setElementText('academy-course-level', lesson.level || 'Course');
-  setElementText('academy-course-duration', lesson.duration || 'Coming soon');
-  setElementText('academy-course-format', lesson.format || 'Coming soon');
+  setElementText('academy-course-duration', lesson.duration || '');
+  setElementText('academy-course-format', lesson.format || '');
   setElementText('academy-current-video-title', lesson.videoTitle || getAcademyLessonDisplayTitle(lesson));
 
   const stateEl = document.getElementById('academy-lesson-state');
@@ -314,8 +314,8 @@ function renderAcademyCourse() {
     stateEl.className = `academy-state-pill ${status}`;
   }
 
-  renderAcademyList('academy-objectives-list', lesson.objectives || ['This course is planned and will be added soon.']);
-  renderAcademyList('academy-practice-list', lesson.practice || ['Course material will be available when this chapter launches.']);
+  renderAcademyList('academy-objectives-list', lesson.objectives || ["This course isn't available."]);
+  renderAcademyList('academy-practice-list', lesson.practice || ['This course has no material.']);
   renderAcademyFindings(lesson.portalFindings || []);
   setAcademyStepState('academy-video-progress', videoStarted, 'Started', 'Not started');
   setAcademyStepState('academy-import-progress', codeImported, getAcademyPrimaryProgressLabel(lesson), getAcademyPrimaryPendingLabel(lesson));
@@ -399,7 +399,7 @@ function initAcademyVideo() {
     stage.innerHTML = `
       <div class="academy-video-placeholder">
         <i class="fab fa-youtube"></i>
-        <span>${lesson.comingSoon ? 'This course is coming soon.' : 'Video will appear here when available.'}</span>
+        <span>${lesson.unavailable ? "This course isn't available." : 'This lesson has no video.'}</span>
       </div>
     `;
     return;
@@ -449,7 +449,7 @@ function showAcademyWelcome() {
 
 function openAcademyPrimaryTool() {
   const lesson = getAcademyLesson();
-  if (lesson.comingSoon) return;
+  if (lesson.unavailable) return;
 
   if (lesson.primaryAction === 'ai-assistant') {
     activateAiTab('assistant');
@@ -487,8 +487,8 @@ async function loadAcademyProject(lesson) {
 
 async function importAcademyLessonCode() {
   const lesson = getAcademyLesson();
-  if (lesson.comingSoon) {
-    setAcademyStatus('This course is coming soon.');
+  if (lesson.unavailable) {
+    setAcademyStatus("This course isn't available.");
     return;
   }
   if (!lesson.githubUrl && !lesson.projectDir) return;
@@ -514,20 +514,20 @@ async function importAcademyLessonCode() {
 }
 
 async function runAcademyTests() {
-  if (getAcademyLesson().comingSoon) return;
+  if (getAcademyLesson().unavailable) return;
   activatePanel('test-panel', { splitRatio: 0.38 });
   await runTests();
 }
 
 async function compileAcademyCode() {
-  if (getAcademyLesson().comingSoon) return;
+  if (getAcademyLesson().unavailable) return;
   activatePanel('build-panel', { splitRatio: 0.38 });
   await compileCode();
 }
 
 function openAcademyDeploy() {
   const lesson = getAcademyLesson();
-  if (lesson.comingSoon) return;
+  if (lesson.unavailable) return;
   if (lesson.primaryAction === 'mcp-setup') {
     activatePanel('create-panel', { resetSplit: true });
     return;
@@ -551,7 +551,7 @@ function isValidContractId(contractId) {
 
 async function verifyAcademyContract() {
   const lesson = getAcademyLesson();
-  if (lesson.comingSoon || lesson.completionMode !== 'deploy') return;
+  if (lesson.unavailable || lesson.completionMode !== 'deploy') return;
   const input = document.getElementById('academy-contract-id');
   const button = document.getElementById('academy-verify-contract');
   const contractId = input?.value.trim();
@@ -589,7 +589,7 @@ async function verifyAcademyContract() {
 
 function completeAcademyLesson() {
   const lesson = getAcademyLesson();
-  if (lesson.comingSoon || lesson.completionMode === 'deploy') return;
+  if (lesson.unavailable || lesson.completionMode === 'deploy') return;
   setAcademyLessonProgress(lesson.id, {
     completedAt: Date.now(),
     videoStartedAt: getAcademyLessonProgress(lesson.id).videoStartedAt || Date.now(),
@@ -599,7 +599,7 @@ function completeAcademyLesson() {
 
 function openAcademyWrittenDoc(event) {
   const lesson = getAcademyLesson();
-  if (lesson.comingSoon || !lesson.docsSlug) {
+  if (lesson.unavailable || !lesson.docsSlug) {
     event.preventDefault();
   }
 }

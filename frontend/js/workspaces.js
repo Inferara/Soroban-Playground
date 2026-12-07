@@ -320,6 +320,12 @@ function appendAiTerminalLine(text, className = 'system') {
   return line;
 }
 
+// The assistant's answer, or why there is none, with a button to copy it.
+function appendAiTerminalAnswer(text, className) {
+  const line = appendAiTerminalLine(text, `${className} copyable`);
+  line?.appendChild(createCopyButton(() => text, 'Copy the message'));
+}
+
 function getAiAssistantInputValue() {
   const input = document.getElementById('ai-assistant-input');
   return (input?.innerText || '').replace(/\u00a0/g, ' ').trim();
@@ -365,12 +371,12 @@ function handleAiAssistantEvent(payload) {
     const suffix = data.message ? ` - ${data.message}` : '';
     appendAiTerminalLine(`tool: ${data.name} ${marker}${suffix}`, data.ok ? 'tool' : 'error');
   } else if (event === 'assistant_message') {
-    appendAiTerminalLine(data.message || '(no message)', 'assistant');
+    appendAiTerminalAnswer(data.message || '(no message)', 'assistant');
   } else if (event === 'complete') {
     appendAiTerminalLine(`> ${data.message || 'Done'}`, 'system');
   } else if (event === 'error') {
     const line = data.code && data.message ? data.message : `error: ${data.message || 'Assistant request failed'}`;
-    appendAiTerminalLine(line, 'error');
+    appendAiTerminalAnswer(line, 'error');
   }
 }
 
