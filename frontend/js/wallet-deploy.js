@@ -14,23 +14,29 @@ StellarWalletsKit.on(KitEventType.STATE_UPDATED, event => {
   }
 });
 
+// Disconnects the browser wallet, if one is connected. If that fails, the wallet button goes on
+// showing its address, so this says so.
 async function disconnectBrowserWallet() {
+  if (!walletKitAddress) return true;
   try {
     await StellarWalletsKit.disconnect();
   } catch (err) {
     console.error(err);
+    alert('Your browser wallet is still connected. Disconnect it in the wallet.');
+    return false;
   }
+  walletKitAddress = null;
+  return true;
 }
 
 // Switches to a wallet kept in this browser. A connected browser wallet is disconnected, so only
 // the one in use is shown.
 async function switchToLocalWallet(newKeypair) {
   keypair = newKeypair;
-  walletKitAddress = null;
   localStorage.setItem('secretKey', keypair.secret());
   publicKey = keypair.publicKey();
-  await disconnectBrowserWallet();
   updateWalletUi();
+  await disconnectBrowserWallet();
 }
 
 document.querySelectorAll('.wallet-generate').forEach(button => {
@@ -101,8 +107,7 @@ document.querySelectorAll('.wallet-disconnect').forEach(button => {
       return;
     }
     if (walletKitAddress) {
-      await disconnectBrowserWallet();
-      walletKitAddress = null;
+      if (!await disconnectBrowserWallet()) return;
       publicKey = null;
       updateWalletUi();
     }
