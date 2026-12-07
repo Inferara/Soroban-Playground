@@ -233,6 +233,60 @@ async fn sandbox_template_jobs_compile_only_the_contract() {
 "));
 }
 
+/// The image's crate versions are where a project starts, not all it may have.
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_a_project_may_add_and_move_dependencies() {
+    let config = config();
+    // `fastrand` is new to the image; `hex-literal` is in it, in a newer version.
+    let cargo = TEMPLATE_CARGO.replacen(
+        "[dependencies]
+",
+        "[dependencies]
+fastrand = { version = \"2\", default-features = false }
+hex-literal = \"=0.4.0\"
+",
+        1,
+    );
+    assert_ne!(cargo, TEMPLATE_CARGO);
+    let lib = TEMPLATE_LIB.replace(
+        "        a + b
+    }",
+        "        a + b
+    }
+
+    pub fn extra(_env: Env) -> u32 {
+                 fastrand::Rng::with_seed(7).u32(..) + hex_literal::hex!(\"05\")[0] as u32
+    }",
+    );
+    assert_ne!(lib, TEMPLATE_LIB, "the edit applies");
+    let project = Project::unchecked(files(&cargo, &lib, TEMPLATE_TEST), "ExampleContract");
+    let output = timed(&config, Job::Build, &project, "extra dependencies")
+        .await
+        .expect("a project with dependencies of its own builds");
+    let mut compiled = compiled_crates(&output.output);
+    compiled.sort();
+    assert_eq!(compiled, ["example_contract", "fastrand", "hex-literal"], "only what the project added");
+    cleanup(&config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_a_job_that_runs_out_of_memory_says_so() {
+    let config = config();
+    let hungry = probing_project(
+        r#"
+    let mut kept = Vec::new();
+    for _ in 0..64 { kept.push(vec![1u8; 256 << 20]); }
+    println!("cargo:warning=PROBE kept {}", kept.len());
+"#,
+    );
+    let error = timed(&config, Job::Build, &hungry, "out of memory").await.expect_err("the build is killed");
+    assert!(error.contains("SIGKILL"), "{error}");
+    assert!(error.contains("The job ran out of memory"), "{error}");
+    cleanup(&config).await;
+}
+
 #[tokio::test]
 #[ignore = "needs Docker and the sandbox image"]
 async fn sandbox_an_edited_project_is_built_and_tested_again() {

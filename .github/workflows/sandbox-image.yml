@@ -12,6 +12,7 @@ on:
       - Dockerfile.sandbox
       - frontend/templates/**
       - src/docker.rs
+      - src/template.Cargo.lock
       - src/sandbox_tests.rs
       - src/gate.rs
       - scripts/scan-image-secrets.sh
@@ -25,6 +26,7 @@ on:
       - Dockerfile.sandbox
       - frontend/templates/**
       - src/docker.rs
+      - src/template.Cargo.lock
       - src/sandbox_tests.rs
       - src/gate.rs
       - scripts/scan-image-secrets.sh

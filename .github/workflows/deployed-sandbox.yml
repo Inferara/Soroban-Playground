@@ -1,0 +1,46 @@
+name: Deployed sandbox image
+
+# Runs template jobs with this commit's server code in the sandbox image that is deployed
+# (deploy/k8s/images.sh), which can be weeks older than the code and the newest crates. They must
+# compile nothing but the contract: the crate versions jobs get (src/template.Cargo.lock) have to
+# be the ones that image was built with.
+on:
+  pull_request:
+    paths:
+      - src/docker.rs
+      - src/sandbox_tests.rs
+      - src/template.Cargo.lock
+      - frontend/templates/**
+      - deploy/k8s/images.sh
+      - .github/workflows/deployed-sandbox.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deployed-sandbox-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  template-jobs:
+    name: Template jobs reuse the deployed image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Free disk space (the image is large)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af
+      - name: Pull the deployed image
+        run: |
+          . deploy/k8s/images.sh
+          docker pull --quiet "$sandbox_repo@$sandbox_digest"
+          echo "SANDBOX_IMAGE=$sandbox_repo@$sandbox_digest" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Template jobs compile only the contract
+        run: cargo test -- --ignored --test-threads=1 --nocapture sandbox_template_jobs_compile_only_the_contract
