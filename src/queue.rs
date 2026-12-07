@@ -32,6 +32,10 @@ pub struct QueueLimits {
     pub daily_per_user: usize,
 }
 
+/// How many jobs run at once unless `BUILD_MAX_RUNNING` says otherwise. The docker gate, whose
+/// own limit is `GATE_MAX_JOBS`, has the same default.
+pub const DEFAULT_MAX_RUNNING: usize = 2;
+
 impl QueueLimits {
     /// Reads BUILD_MAX_RUNNING / BUILD_MAX_WAITING (defaults 2 and 20) and BUILD_USER_HOURLY /
     /// BUILD_USER_DAILY (defaults 30 and 300) from the environment.
@@ -44,7 +48,7 @@ impl QueueLimits {
                 .unwrap_or(default)
         };
         Self {
-            max_running: read("BUILD_MAX_RUNNING", 2),
+            max_running: read("BUILD_MAX_RUNNING", DEFAULT_MAX_RUNNING),
             max_waiting: read("BUILD_MAX_WAITING", 20),
             max_running_per_client: 1,
             max_waiting_per_client: 1,

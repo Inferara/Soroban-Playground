@@ -94,6 +94,22 @@ else
     fail "no user namespace remap (uid_map: $map)"
 fi
 
+# --- Sandbox containers are below dind's own cgroup, so its CPU and memory limits hold for them.
+# dockerd's own processes are in <dind's cgroup>/init.
+dind_cgroup=$(in_dind sed -n 's/^0:://p' /proc/1/cgroup 2>/dev/null)
+job_cgroup=$(in_dind sh -c '
+    id=$(docker run -d --rm --network none --memory 64m --entrypoint sleep "$1" 30) || exit 1
+    sed -n "s/^0:://p" "/proc/$(docker inspect -f "{{.State.Pid}}" "$id")/cgroup"
+    docker rm -f "$id" >/dev/null' sh "$sandbox" 2>/dev/null)
+case "$dind_cgroup" in
+    /*/init)
+        case "$job_cgroup" in
+            "${dind_cgroup%/init}"/jobs/*) pass "sandbox containers are within dind's CPU and memory limits" ;;
+            *) fail "a sandbox container's cgroup is ${job_cgroup:-unknown}, not below dind's" ;;
+        esac ;;
+    *) fail "dind's cgroup is ${dind_cgroup:-unknown}" ;;
+esac
+
 # --- The server container holds no registry credential: the pod refers to no secret (pull
 # secrets, also ones its ServiceAccount adds; volumes; env) except the server's own AI provider
 # keys, and there is no docker config in the server's environment or the usual places.

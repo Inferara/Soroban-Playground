@@ -231,8 +231,9 @@ pub struct GateLimits {
 }
 
 impl GateLimits {
-    /// `GATE_MAX_JOBS` (default 3: two builds and an interface lookup) and
-    /// `GATE_MAX_CONNECTIONS` (default 12, at most `MAX_CONNECTIONS_CEILING`).
+    /// `GATE_MAX_JOBS` (default 2, as many as the server's queue runs; at most
+    /// `MAX_JOBS_CEILING`) and `GATE_MAX_CONNECTIONS` (default 12, at most
+    /// `MAX_CONNECTIONS_CEILING`).
     pub fn from_env() -> Self {
         Self::from_settings(|name| std::env::var(name).ok())
     }
@@ -246,7 +247,7 @@ impl GateLimits {
         };
         let max_connections = read("GATE_MAX_CONNECTIONS", 12).min(MAX_CONNECTIONS_CEILING);
         Self {
-            max_jobs: read("GATE_MAX_JOBS", 3).min(MAX_JOBS_CEILING).min(max_connections),
+            max_jobs: read("GATE_MAX_JOBS", crate::queue::DEFAULT_MAX_RUNNING).min(MAX_JOBS_CEILING).min(max_connections),
             max_connections,
         }
     }
@@ -760,7 +761,7 @@ mod tests {
             })
         };
         let defaults = GateLimits::from_settings(|_| None);
-        assert_eq!((defaults.max_connections, defaults.max_jobs), (12, 3));
+        assert_eq!((defaults.max_connections, defaults.max_jobs), (12, crate::queue::DEFAULT_MAX_RUNNING));
         // Set too high, the limits stop at their ceilings.
         let highest = settings("100000", "100000");
         assert_eq!((highest.max_connections, highest.max_jobs), (MAX_CONNECTIONS_CEILING, MAX_JOBS_CEILING));
