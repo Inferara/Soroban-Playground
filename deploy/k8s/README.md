@@ -13,6 +13,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | `verify.sh` | checks a running deployment |
 | `policy-check.sh` | the exact network policies `verify.sh` requires; `--self-test` checks that check offline |
 | `egress-port-test.sh` | checks, with Docker, that dind's start script keeps containers off the egress proxy's port for the server |
+| `job-cgroup-test.sh` | checks, with Docker, that dind's start script keeps the containers within dind's CPU and memory limits |
 | `prune-loader-images.sh` | lists (or, with `--prune`, removes) loader images on the node that the deployment no longer uses |
 | `env-value.py` | reads an environment variable's value from a manifest as YAML (`apply.sh` uses it for `MCP_MIN_VERSION`); `env-value-test.sh` checks it |
 | `image-mcp-version.sh` | prints the MCP package version inside a server image, read from the registry (`apply.sh` uses it) |

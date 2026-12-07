@@ -71,7 +71,37 @@ spec:
               # (egress-port-test.sh runs this script.)
               iptables -t mangle -C PREROUTING -p tcp --dport 9443 -j DROP 2>/dev/null \
                 || iptables -t mangle -I PREROUTING -p tcp --dport 9443 -j DROP
-              exec dind dockerd \
+              # The sandbox containers go below this container's own cgroup, so its limits hold
+              # for all of them together. A cgroup that has others below it can't hold processes
+              # itself, so what runs here moves to one of its own first.
+              # (job-cgroup-test.sh runs this script.)
+              own=$(sed -n 's/^0:://p' /proc/self/cgroup)
+              case "$own" in /*) own=${own%/} ;; *) echo "no cgroup v2" >&2; exit 1 ;; esac
+              cgroup=/sys/fs/cgroup$own
+              mkdir -p "$cgroup/init"
+              tries=0
+              until
+                xargs -rn1 < "$cgroup/cgroup.procs" > "$cgroup/init/cgroup.procs" 2>/dev/null || true
+                sed -e 's/ / +/g' -e 's/^/+/' "$cgroup/cgroup.controllers" > "$cgroup/cgroup.subtree_control"
+              do
+                # A probe's process may have come in between.
+                tries=$((tries + 1))
+                [ "$tries" -lt 50 ] || exit 1
+                sleep 0.2
+              done
+              # All but 512 MiB of the memory is for the sandbox containers. Running out of it stops
+              # one of their processes; at the dind container's own limit, Kubernetes has the
+              # kernel stop everything in it, the daemon included.
+              mkdir -p "$cgroup/jobs"
+              memory=$(cat "$cgroup/memory.max" 2>/dev/null || echo max)
+              [ "$memory" = max ] || echo $((memory - 536870912)) > "$cgroup/jobs/memory.max"
+              # What the image's dind wrapper does besides.
+              export container=docker
+              mountpoint -q /sys/kernel/security || mount -t securityfs none /sys/kernel/security || true
+              mountpoint -q /tmp || mount -t tmpfs none /tmp
+              mount --make-rshared /
+              exec dockerd \
+                --cgroup-parent="$own/jobs" \
                 --host=unix:///var/run/docker/docker.sock \
                 --group=10001 \
                 --userns-remap=default \
@@ -94,14 +124,16 @@ spec:
             failureThreshold: 4
           resources:
             requests:
-              cpu: 250m
+              # What the builds get when the node is full goes by this.
+              cpu: 350m
               memory: 2Gi
               ephemeral-storage: 2Gi
             limits:
               cpu: 3700m
               # GATE_MAX_JOBS (2) jobs of at most 3g each, so 6Gi (a fetch takes 1g, a lookup
-              # 512m, and nothing else runs during a prune), and over 3Gi for the daemon and the
-              # files it reads. A unit test in src/docker.rs checks the sum.
+              # 512m, and nothing else runs during a prune), 512Mi for the daemon (see the script
+              # above), and the rest for the files they read. A unit test in src/docker.rs checks
+              # the sum.
               memory: 9600Mi
               ephemeral-storage: 42Gi
           volumeMounts:

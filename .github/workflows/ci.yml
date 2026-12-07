@@ -156,3 +156,5 @@ jobs:
         run: bash deploy/k8s/policy-check.sh --self-test
       - name: Containers are kept off the egress proxy's port for the server
         run: bash deploy/k8s/egress-port-test.sh
+      - name: Sandbox containers are within dind's limits
+        run: bash deploy/k8s/job-cgroup-test.sh
