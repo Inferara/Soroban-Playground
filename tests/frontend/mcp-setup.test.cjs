@@ -17,6 +17,12 @@ test('the Claude Code command', () => {
   );
 });
 
+test('a key with shell characters is quoted', () => {
+  const command = (windows) => mcpSetupText('claude-code', { ...ide, windows, apiKey: "a b;$c&'d" });
+  assert.ok(command(false).includes("--env 'SOROPG_API_KEY=a b;$c&'\\''d' --scope"));
+  assert.ok(command(true).includes("--env 'SOROPG_API_KEY=a b;$c&''d' --scope"));
+});
+
 test('the Codex config', () => {
   assert.equal(
     mcpSetupText('codex', { ...ide, windows: true }),

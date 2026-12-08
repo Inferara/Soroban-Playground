@@ -12,7 +12,7 @@ function mcpSetupText(client, { windows, origin, packagePath, apiKey }) {
   if (client === 'claude-code') {
     // --env takes every word up to the next option, so the name can't follow it directly. Windows
     // PowerShell drops a bare --.
-    const vars = Object.entries(env).map(([name, value]) => `--env ${name}=${value}`).join(' ');
+    const vars = Object.entries(env).map(([name, value]) => `--env ${shellWord(`${name}=${value}`, windows)}`).join(' ');
     return `claude mcp add ${vars} --scope user soropg ${windows ? "'--'" : '--'} ${[command, ...args].join(' ')}`;
   }
   if (client === 'codex') {
@@ -25,6 +25,13 @@ function mcpSetupText(client, { windows, origin, packagePath, apiKey }) {
     ].join('\n');
   }
   return JSON.stringify({ mcpServers: { soropg: { command, args, env } } }, null, 2);
+}
+
+// One word of a command, in quotes if it has anything the shell (PowerShell on Windows) could read
+// as more than text. A key that the user typed can have anything in it.
+function shellWord(word, windows) {
+  if (/^[\w./:=+-]*$/.test(word)) return word;
+  return `'${word.replaceAll("'", windows ? "''" : "'\\''")}'`;
 }
 
 // Where that text goes.
