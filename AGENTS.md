@@ -44,6 +44,8 @@
   - `academy.js`: Academy rendering, progress, video, lesson import, deployment verification.
   - `editor-init.js`: Monaco editor creation and editor resize wiring.
   - `console-utils.js`: contract name extraction, ANSI console rendering, analytics helpers.
+  - `cargo-output.js`: finds errors and warnings in job output, for the console's colours and the marks in the editor.
+  - `ai-markdown.js`: shows the Markdown in the AI assistant's answers.
   - `build-test.js`: compile, test, and Scout audit flows.
   - `explore.js`: contract explorer forms, spec parsing, method invocation.
   - `contract-access.js`: works out from a contract's WASM which functions only read.

@@ -513,14 +513,34 @@ async function importAcademyLessonCode() {
   }
 }
 
+// Whether a lesson's own code is in the editor, opening its workspace if it isn't. A lesson without
+// code of its own works on whatever is open.
+function openAcademyWorkspace(lesson) {
+  if (lesson.primaryAction !== 'import') return true;
+  const belongs = (workspace) => {
+    const source = workspace?.source;
+    return lesson.projectDir
+      ? source?.type === 'academy' && source.lesson === lesson.id
+      : source?.type === 'github' && source.url === lesson.githubUrl;
+  };
+  if (belongs(getActiveWorkspace())) return true;
+  const workspace = workspaces.find(belongs);
+  if (!workspace) {
+    setAcademyStatus("This course's code isn't in your workspaces. Use Open Course Material first.", 'error');
+    return false;
+  }
+  setActiveWorkspace(workspace.id);
+  return true;
+}
+
 async function runAcademyTests() {
-  if (getAcademyLesson().unavailable) return;
+  if (getAcademyLesson().unavailable || !openAcademyWorkspace(getAcademyLesson())) return;
   activatePanel('test-panel', { splitRatio: 0.38 });
   await runTests();
 }
 
 async function compileAcademyCode() {
-  if (getAcademyLesson().unavailable) return;
+  if (getAcademyLesson().unavailable || !openAcademyWorkspace(getAcademyLesson())) return;
   activatePanel('build-panel', { splitRatio: 0.38 });
   await compileCode();
 }
@@ -532,6 +552,7 @@ function openAcademyDeploy() {
     activatePanel('create-panel', { resetSplit: true });
     return;
   }
+  if (!openAcademyWorkspace(lesson)) return;
   setActiveNetwork('TESTNET', { persist: true, logToDeployConsole: true });
   activatePanel('deploy-panel', { splitRatio: 0.38 });
 }
