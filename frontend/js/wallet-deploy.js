@@ -39,8 +39,28 @@ async function switchToLocalWallet(newKeypair) {
   await disconnectBrowserWallet();
 }
 
+// The browser keeps one secret key, so a new one overwrites it. The key can be there while an
+// extension wallet is in use, too. Resolves to false if the user wants to keep it.
+async function mayReplaceLocalWallet(newSecret = null) {
+  const secret = localStorage.getItem('secretKey') || keypair?.secret();
+  if (!secret || secret === newSecret) return true;
+  let address = 'Unknown';
+  try {
+    address = StellarSdk.Keypair.fromSecret(secret).publicKey();
+  } catch (err) {
+    console.error(err);
+  }
+  return askToConfirm({
+    title: 'Replace the wallet in this browser?',
+    message: "Its secret key will be deleted. If you haven't exported it, the wallet and everything in it are lost forever.",
+    details: [['Wallet', address]],
+    confirmLabel: 'Replace wallet',
+  });
+}
+
 document.querySelectorAll('.wallet-generate').forEach(button => {
   button.addEventListener('click', async () => {
+    if (!await mayReplaceLocalWallet()) return;
     await switchToLocalWallet(StellarSdk.Keypair.random());
     showFundingStatus(20000);
     await Promise.allSettled([
@@ -62,6 +82,7 @@ document.querySelectorAll('.wallet-load-secret').forEach(button => {
       alert("That isn't a valid secret key.");
       return;
     }
+    if (!await mayReplaceLocalWallet(imported.secret())) return;
     await switchToLocalWallet(imported);
   });
 });
@@ -97,7 +118,12 @@ document.querySelectorAll('.wallet-disconnect').forEach(button => {
   button.addEventListener('click', async () => {
     if (!publicKey) return;
     if (keypair) {
-      const ok = confirm('Disconnecting will remove the local wallet from this browser. If you have not exported the keys, they will be lost forever. Continue?');
+      const ok = await askToConfirm({
+        title: 'Disconnect the wallet in this browser?',
+        message: "Its secret key will be deleted. If you haven't exported it, the wallet and everything in it are lost forever.",
+        details: [['Wallet', publicKey]],
+        confirmLabel: 'Disconnect',
+      });
       if (!ok) return;
       localStorage.removeItem('secretKey');
       keypair = null;
