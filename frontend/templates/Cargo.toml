@@ -32,6 +32,10 @@ stellar-accounts = "0.8.0"
 stellar-fee-abstraction = "0.8.0"
 stellar-governance = "0.8.0"
 
+# The template comes with more crates than a contract needs.
+[lints.cargo]
+unused_dependencies = "allow"
+
 [profile.release]
 opt-level = "z"
 overflow-checks = true
