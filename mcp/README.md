@@ -10,7 +10,7 @@ MCP client -> soropg-mcp over stdio -> SoroPG API -> open browser IDE workspace
 
 Use the package the IDE itself serves. It is built from this repository for this IDE's API; the `soropg-mcp` package on the npm registry is a separate build, made for a different server.
 
-Copy the exact command from **AI > MCP Setup** in the IDE. The package's address (for example `https://your-ide-address/mcp/soropg-mcp-HASH.tgz`) is named after the package itself, so it changes only when the MCP server changes, not with every IDE update, and an address you already use keeps working. When the IDE needs a newer MCP server than the one you have, its tools answer with a message that contains the new command: put it in your MCP config in place of the old one and restart your client. `scripts/pack-mcp.sh` builds the package and the server image serves it.
+**AI > MCP Setup** in the IDE has the exact text to copy for Claude Code, Codex and other clients, on Windows, macOS and Linux, with your key already in it. The package's address (for example `https://your-ide-address/mcp/soropg-mcp-HASH.tgz`) is named after the package itself, so it changes only when the MCP server changes, not with every IDE update, and an address you already use keeps working. When the IDE needs a newer MCP server than the one you have, its tools answer with a message that contains the new command: put it in your MCP config in place of the old one and restart your client. `scripts/pack-mcp.sh` builds the package and the server image serves it.
 
 The server does not copy your project to disk and does not need to be run from
 the Soroban Playground repository.
@@ -26,7 +26,7 @@ the Soroban Playground repository.
 Run this once to make sure Node can start the IDE's MCP server:
 
 ```bash
-npx -y --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp --help
+npx -y --allow-remote=root --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp --help
 ```
 
 You do not need to keep this command running. The command speaks MCP over stdio,
@@ -74,7 +74,7 @@ Add this to your Claude Code MCP configuration:
   "mcpServers": {
     "soropg": {
       "command": "npx",
-      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"],
+      "args": ["-y", "--allow-remote=root", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"],
       "env": {
         "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "your-key-from-soropg"
@@ -91,8 +91,23 @@ Add this to `~/.codex/config.toml`:
 ```toml
 [mcp_servers.soropg]
 command = "npx"
-args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]
+args = ["-y", "--allow-remote=root", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]
 env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "your-key-from-soropg" }
+```
+
+## Windows
+
+On Windows, `npx` is a script that most clients can't start themselves. Let `cmd` start it:
+
+```json
+"command": "cmd",
+"args": ["/c", "npx", "-y", "--allow-remote=root", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]
+```
+
+The Claude Code command in PowerShell needs quotes around the `--`:
+
+```powershell
+claude mcp add --env SOROPG_API_URL=https://your-ide-address --env SOROPG_API_KEY=your-key --scope user soropg '--' cmd /c npx -y --allow-remote=root --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
 ```
 
 ## Tools
@@ -118,7 +133,9 @@ browser flow.
 
 ## Troubleshooting
 
-Run `npx -y --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp --help` to confirm Node can start the MCP server.
+Run `npx -y --allow-remote=root --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp --help` to confirm Node can start the MCP server.
+
+If npm says `EALLOWREMOTE`, the command is missing `--allow-remote=root`: npm 12 and newer only install a package from a web address with it.
 
 If your MCP client says the server exited, check that `SOROPG_API_KEY` is set or
 that `~/.config/soropg-mcp/config.json` contains `apiKey`.
@@ -136,4 +153,4 @@ SOROPG_API_URL=http://127.0.0.1:3003
 
 ## Building the package
 
-Nothing is published to the npm registry. The IDE serves its own build: `scripts/pack-mcp.sh <output directory>` installs this directory from its lockfile, bundles the server into one file and packs it, and the server image serves it as `/mcp/soropg-mcp-<hash>.tgz`, named after its content. To test a change, run `npm test` here; to try the package, run the script and point `npx -y --package=<path to the .tgz> soropg-mcp` at the result.
+Nothing is published to the npm registry. The IDE serves its own build: `scripts/pack-mcp.sh <output directory>` installs this directory from its lockfile, bundles the server into one file and packs it, and the server image serves it as `/mcp/soropg-mcp-<hash>.tgz`, named after its content. To test a change, run `npm test` here; to try the package, run the script and point `npx -y --allow-remote=root --package=<path to the .tgz> soropg-mcp` at the result.

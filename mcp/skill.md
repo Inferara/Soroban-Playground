@@ -24,7 +24,7 @@ Runtime requirement:
 The MCP client starts it; nothing needs to be cloned or built:
 
 ```bash
-npx -y --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
+npx -y --allow-remote=root --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
 ```
 
 Replace the address with the one the IDE gives. It changes only when the MCP server changes, and
@@ -71,7 +71,7 @@ Generic MCP JSON:
     "soropg": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"],
+      "args": ["-y", "--allow-remote=root", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"],
       "env": {
         "SOROPG_API_URL": "https://your-ide-address",
         "SOROPG_API_KEY": "the-key-from-the-soropg-ai-tab"
@@ -84,18 +84,19 @@ Generic MCP JSON:
 Claude Code:
 
 ```bash
-claude mcp add --transport stdio --scope user \
-  --env SOROPG_API_URL=https://your-ide-address \
+claude mcp add --env SOROPG_API_URL=https://your-ide-address \
   --env SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
-  soropg -- npx -y --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
+  --scope user soropg -- npx -y --allow-remote=root --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
 ```
+
+On Windows, start it through `cmd`: `"command": "cmd", "args": ["/c", "npx", "-y", "--allow-remote=root", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]`. In PowerShell, quote the `--` of `claude mcp add` as `'--'`.
 
 Codex `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.soropg]
 command = "npx"
-args = ["-y", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]
+args = ["-y", "--allow-remote=root", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]
 env = { SOROPG_API_URL = "https://your-ide-address", SOROPG_API_KEY = "the-key-from-the-soropg-ai-tab" }
 ```
 
@@ -104,7 +105,7 @@ Environment-variable launch:
 ```bash
 SOROPG_API_URL=https://your-ide-address \
 SOROPG_API_KEY=the-key-from-the-soropg-ai-tab \
-npx -y --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
+npx -y --allow-remote=root --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
 ```
 
 File config alternative:

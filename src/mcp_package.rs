@@ -163,10 +163,11 @@ fn check_version(sent: Option<&str>, min: Option<Version>, command: &str) -> Opt
 
 /// The setup command with the package at `path`, at this server's address as the client
 /// reached it: scheme and host from the request, which behind the ingress come from its
-/// forwarded headers (Forwarded, X-Forwarded-Proto, X-Forwarded-Host).
+/// forwarded headers (Forwarded, X-Forwarded-Proto, X-Forwarded-Host). npm 12 only installs a
+/// package from an address with --allow-remote; older ones ignore it.
 fn command_for(req: &HttpRequest, path: &str) -> String {
     let info = req.connection_info();
-    format!("npx -y --package={}://{}{} soropg-mcp", info.scheme(), info.host(), path)
+    format!("npx -y --allow-remote=root --package={}://{}{} soropg-mcp", info.scheme(), info.host(), path)
 }
 
 /// The setup command for this server, as /api/features gives it (`mcpSetupCommand`, so the
@@ -189,7 +190,7 @@ pub fn require_supported_client(req: &HttpRequest) -> Result<(), HttpResponse> {
 mod tests {
     use super::*;
 
-    const CMD: &str = "npx -y --package=https://ide.example/mcp/soropg-mcp-0123456789ab.tgz soropg-mcp";
+    const CMD: &str = "npx -y --allow-remote=root --package=https://ide.example/mcp/soropg-mcp-0123456789ab.tgz soropg-mcp";
 
     /// A directory with `files` in it, removed when dropped.
     struct TempDir(PathBuf);
@@ -284,15 +285,15 @@ mod tests {
             .to_http_request();
         assert_eq!(
             command_for(&behind_ingress, path),
-            "npx -y --package=https://ide.example/mcp/soropg-mcp-0123456789ab.tgz soropg-mcp"
+            "npx -y --allow-remote=root --package=https://ide.example/mcp/soropg-mcp-0123456789ab.tgz soropg-mcp"
         );
         let forwarded = TestRequest::default()
             .insert_header(("Host", "internal:8080"))
             .insert_header(("Forwarded", "proto=https;host=ide.example"))
             .to_http_request();
-        assert!(command_for(&forwarded, path).starts_with("npx -y --package=https://ide.example/mcp/"));
+        assert!(command_for(&forwarded, path).starts_with("npx -y --allow-remote=root --package=https://ide.example/mcp/"));
         let direct = TestRequest::default().insert_header(("Host", "127.0.0.1:3003")).to_http_request();
-        assert!(command_for(&direct, path).starts_with("npx -y --package=http://127.0.0.1:3003/mcp/"));
+        assert!(command_for(&direct, path).starts_with("npx -y --allow-remote=root --package=http://127.0.0.1:3003/mcp/"));
     }
 
     #[test]

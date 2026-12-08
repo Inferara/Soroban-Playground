@@ -205,7 +205,7 @@ function updateMcpConnectionUi(stateOverride = null, detailOverride = '') {
   }
   if (detail) {
     detail.textContent = detailOverride || (key
-      ? 'Add the npx MCP server to your client and keep this tab open.'
+      ? 'Add the MCP server to your client and keep this tab open.'
       : 'Generate a key to start the browser bridge.');
   }
   if (dot) {
@@ -213,22 +213,36 @@ function updateMcpConnectionUi(stateOverride = null, detailOverride = '') {
     dot.classList.toggle('error', resolvedState === 'error');
   }
   if (apiUrl) apiUrl.textContent = window.location.origin;
-  // The MCP server comes from this IDE, built from this repository, and has to talk to this
-  // IDE, so the command names both. The package's address changes when the package does, so it
-  // comes from the server (mcpPackagePath). Without it there's no command to copy.
-  const mcpCommand = document.getElementById('mcp-command');
-  if (mcpCommand) {
-    mcpCommand.textContent = mcpPackagePath
-      ? `SOROPG_API_URL=${window.location.origin} npx -y --package=${window.location.origin}${mcpPackagePath} soropg-mcp`
-      : mcpPackageMissing
-        ? "Couldn't get the MCP package's address from this IDE. Reload the page to try again."
-        : 'Loading the package address...';
-  }
-  const copyCommand = document.querySelector('[data-copy-target="mcp-command"]');
-  if (copyCommand) copyCommand.disabled = !mcpPackagePath;
+  updateMcpCommand(key);
   if (workspaceCount) workspaceCount.textContent = String(workspaces.length);
   if (activeWorkspace) activeWorkspace.textContent = workspace?.name || '-';
   if (lastSync) lastSync.textContent = formatMcpTime(mcpLastSyncAt);
+}
+
+// Shows what to paste into the AI client. The package's address changes when the package does, so it
+// comes from the server (mcpPackagePath). Without it, or a key, there's nothing to copy.
+function updateMcpCommand(apiKey) {
+  const commandEl = document.getElementById('mcp-command');
+  if (!commandEl) return;
+  const client = document.getElementById('mcp-client')?.value;
+  const windows = document.getElementById('mcp-system')?.value === 'windows';
+  const ready = Boolean(apiKey && mcpPackagePath);
+  let text;
+  if (ready) {
+    text = mcpSetupText(client, { windows, origin: window.location.origin, packagePath: mcpPackagePath, apiKey });
+  } else if (!apiKey) {
+    text = 'Generate a key first (step 1).';
+  } else {
+    text = mcpPackageMissing
+      ? "Couldn't get the MCP package's address from this IDE. Reload the page to try again."
+      : 'Loading the package address...';
+  }
+  // Only a change is written: this runs on every sync, and writing would drop the user's selection.
+  if (commandEl.textContent !== text) commandEl.textContent = text;
+  const hint = document.getElementById('mcp-command-hint');
+  if (hint) hint.textContent = mcpSetupHint(client, windows);
+  const copyCommand = document.querySelector('[data-copy-target="mcp-command"]');
+  if (copyCommand) copyCommand.disabled = !ready;
 }
 
 function refreshMcpSettingsUi() {
@@ -247,6 +261,11 @@ let mcpPackagePath = null;
 let mcpPackageMissing = false;
 
 function setupMcpSettings() {
+  const systemSelect = document.getElementById('mcp-system');
+  if (systemSelect) systemSelect.value = /Windows/.test(navigator.userAgent) ? 'windows' : 'unix';
+  [systemSelect, document.getElementById('mcp-client')].forEach((select) => {
+    select?.addEventListener('change', () => updateMcpCommand(getMcpApiKey()));
+  });
   refreshMcpSettingsUi();
   getServerFeatures().then((features) => {
     if (typeof features.mcpPackage === 'string' && /^\/mcp\/soropg-mcp(-[0-9a-f]{12})?\.tgz$/.test(features.mcpPackage)) {
