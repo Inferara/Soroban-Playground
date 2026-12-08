@@ -77,6 +77,7 @@ for (const button of ['.wallet-generate', '.wallet-load-secret']) {
     await refused.click(button);
     assert.equal(refused.asked.length, 1);
     assert.equal(refused.asked[0].details[0][1], 'GOLD', 'the question names the wallet that would be lost');
+    assert.equal(refused.asked[0].reveal.value, 'SOLD', '"Export key first" shows the key that would be lost');
     assert.equal(refused.saved.get('secretKey'), 'SOLD');
     assert.equal(refused.context.publicKey, 'GBROWSER', 'the wallet in use stays');
 
@@ -107,6 +108,8 @@ test('keeping the local wallet when asked about disconnecting it', async () => {
   await click('.wallet-generate');
   await click('.wallet-disconnect');
   assert.equal(asked.length, 1);
+  assert.equal(asked[0].details[0][1], 'GLOCAL');
+  assert.equal(asked[0].reveal.value, 'SLOCAL');
   assert.equal(context.publicKey, 'GLOCAL');
   assert.equal(saved.get('secretKey'), 'SLOCAL');
 });

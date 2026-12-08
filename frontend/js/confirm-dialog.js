@@ -5,7 +5,8 @@
 //   details          [label, value] pairs, shown as a list
 //   warning          a line that stands out
 //   confirmLabel     what the confirm button says
-function askToConfirm({ title, message = '', details = [], warning = '', confirmLabel = 'OK' }) {
+//   reveal           { buttonLabel, label, value }: a button that adds one more detail
+function askToConfirm({ title, message = '', details = [], warning = '', confirmLabel = 'OK', reveal = null }) {
   const dialog = document.createElement('dialog');
   dialog.className = 'confirm-dialog';
 
@@ -26,17 +27,16 @@ function askToConfirm({ title, message = '', details = [], warning = '', confirm
     line.textContent = message;
     dialog.appendChild(line);
   }
-  if (details.length) {
-    const list = document.createElement('dl');
-    details.forEach(([label, value]) => {
-      const term = document.createElement('dt');
-      term.textContent = label;
-      const detail = document.createElement('dd');
-      detail.textContent = value;
-      list.append(term, detail);
-    });
-    dialog.appendChild(list);
-  }
+  const list = document.createElement('dl');
+  const addDetail = ([label, value]) => {
+    const term = document.createElement('dt');
+    term.textContent = label;
+    const detail = document.createElement('dd');
+    detail.textContent = value;
+    list.append(term, detail);
+  };
+  details.forEach(addDetail);
+  if (details.length || reveal) dialog.appendChild(list);
 
   const buttons = document.createElement('div');
   buttons.className = 'confirm-dialog-buttons';
@@ -48,6 +48,18 @@ function askToConfirm({ title, message = '', details = [], warning = '', confirm
   confirm.type = 'button';
   confirm.className = 'confirm-dialog-confirm';
   confirm.textContent = confirmLabel;
+  if (reveal) {
+    const show = document.createElement('button');
+    show.type = 'button';
+    show.className = 'confirm-dialog-reveal';
+    show.textContent = reveal.buttonLabel;
+    show.addEventListener('click', () => {
+      addDetail([reveal.label, reveal.value]);
+      show.remove();
+      cancel.focus();
+    });
+    buttons.append(show);
+  }
   buttons.append(cancel, confirm);
   dialog.appendChild(buttons);
 

@@ -39,11 +39,8 @@ async function switchToLocalWallet(newKeypair) {
   await disconnectBrowserWallet();
 }
 
-// The browser keeps one secret key, so a new one overwrites it. The key can be there while an
-// extension wallet is in use, too. Resolves to false if the user wants to keep it.
-async function mayReplaceLocalWallet(newSecret = null) {
-  const secret = localStorage.getItem('secretKey') || keypair?.secret();
-  if (!secret || secret === newSecret) return true;
+// Resolves to true if the user agrees to lose this secret key.
+function askToDeleteKey(secret, title, confirmLabel) {
   let address = 'Unknown';
   try {
     address = StellarSdk.Keypair.fromSecret(secret).publicKey();
@@ -51,11 +48,20 @@ async function mayReplaceLocalWallet(newSecret = null) {
     console.error(err);
   }
   return askToConfirm({
-    title: 'Replace the wallet in this browser?',
-    message: "Its secret key will be deleted. If you haven't exported it, the wallet and everything in it are lost forever.",
+    title,
+    message: "Its secret key will be deleted. If you haven't saved a copy, the wallet and everything in it are lost forever.",
     details: [['Wallet', address]],
-    confirmLabel: 'Replace wallet',
+    confirmLabel,
+    reveal: { buttonLabel: 'Export key first', label: 'Secret key', value: secret },
   });
+}
+
+// The browser keeps one secret key, so a new one overwrites it. The key can be there while an
+// extension wallet is in use, too. Resolves to false if the user wants to keep it.
+async function mayReplaceLocalWallet(newSecret = null) {
+  const secret = localStorage.getItem('secretKey') || keypair?.secret();
+  if (!secret || secret === newSecret) return true;
+  return askToDeleteKey(secret, 'Replace the wallet in this browser?', 'Replace wallet');
 }
 
 document.querySelectorAll('.wallet-generate').forEach(button => {
@@ -118,12 +124,7 @@ document.querySelectorAll('.wallet-disconnect').forEach(button => {
   button.addEventListener('click', async () => {
     if (!publicKey) return;
     if (keypair) {
-      const ok = await askToConfirm({
-        title: 'Disconnect the wallet in this browser?',
-        message: "Its secret key will be deleted. If you haven't exported it, the wallet and everything in it are lost forever.",
-        details: [['Wallet', publicKey]],
-        confirmLabel: 'Disconnect',
-      });
+      const ok = await askToDeleteKey(keypair.secret(), 'Disconnect the wallet in this browser?', 'Disconnect');
       if (!ok) return;
       localStorage.removeItem('secretKey');
       keypair = null;
