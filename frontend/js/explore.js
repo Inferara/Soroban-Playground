@@ -517,11 +517,8 @@ function normalizeSpecValue(value, typeDef, spec, depth = 0) {
       return StellarSdk.xdr.ScVal.scvDuration(parseIntegerLike(value, 'Duration'));
     }
     case 'scSpecTypeMuxedAddress': {
-      if (typeof value !== 'string') return value;
-      const muxed = StellarSdk.decodeAddressToMuxedAccount(value);
-      return StellarSdk.xdr.ScVal.scvAddress(
-        StellarSdk.xdr.ScAddress.scAddressTypeMuxedAccount(muxed)
-      );
+      // An account (G or M) or a contract (C).
+      return typeof value === 'string' ? new StellarSdk.Address(value).toScVal() : value;
     }
     case 'scSpecTypeVal': {
       if (value && typeof value === 'object' && value.type) {
@@ -675,11 +672,7 @@ function parseInputValue(raw, typeDef, spec) {
     return parseStringValue(trimmed);
   }
   if (name === 'scSpecTypeMuxedAddress') {
-    const addr = parseStringValue(trimmed);
-    const muxed = StellarSdk.decodeAddressToMuxedAccount(addr);
-    return StellarSdk.xdr.ScVal.scvAddress(
-      StellarSdk.xdr.ScAddress.scAddressTypeMuxedAccount(muxed)
-    );
+    return new StellarSdk.Address(parseStringValue(trimmed)).toScVal();
   }
   if (name === 'scSpecTypeBytes' || name === 'scSpecTypeBytesN') {
     const bytes = parseBytesValue(trimmed);

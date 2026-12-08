@@ -215,6 +215,7 @@ function toScVal(val, type) {
       return StellarSdk.nativeToScVal(!!val, { type: "bool" });
     }
     case 'address':
+    case 'muxedaddress':
       return StellarSdk.nativeToScVal(val, { type: "address" });
     default:
       throw new Error(`Unsupported type: ${type}`);
