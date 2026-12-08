@@ -135,6 +135,11 @@ a {
   color: var(--accent-color);
 }
 
+/* Also for elements whose own style sets a display. */
+[hidden] {
+  display: none !important;
+}
+
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
