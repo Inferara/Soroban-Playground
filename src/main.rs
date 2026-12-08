@@ -163,6 +163,7 @@ async fn main() -> std::io::Result<()> {
             .service(routes::friendbot::friendbot)
             .service(routes::mcp::browser_heartbeat)
             .service(routes::mcp::browser_changes)
+            .service(routes::mcp::browser_close)
             .service(routes::mcp::list_projects)
             .service(routes::mcp::get_project)
             .service(routes::mcp::list_files)
