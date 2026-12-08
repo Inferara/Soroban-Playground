@@ -20,6 +20,7 @@ const PANEL_CSS = {
 
 const LEGACY_SCRIPTS = [
   './js/state.js?v=0.8.2',
+  './js/mcp-setup.js?v=0.8.2',
   './js/workspaces.js?v=0.8.2',
   './js/academy.js?v=0.8.2',
   './js/editor-init.js?v=0.8.2',

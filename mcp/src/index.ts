@@ -15,10 +15,13 @@ function printHelp() {
   console.log(`SoroPG MCP Server
 
 Usage:
-  npx -y --package=<IDE address>/mcp/soropg-mcp-<hash>.tgz soropg-mcp
+  npx -y --allow-remote=root --package=<IDE address>/mcp/soropg-mcp-<hash>.tgz soropg-mcp
 
-Copy the exact command from AI > MCP Setup in your IDE. If the IDE needs a newer version
-of this server, its tools answer with the command to use instead.
+AI > MCP Setup in your IDE has the exact text to copy for your MCP client. npm 12 and
+newer need --allow-remote=root to install a package from a web address.
+
+If the IDE needs a newer version of this server, its tools answer with the command to
+use instead.
 
 Environment:
   SOROPG_API_KEY      Required API key from the SoroPG AI / MCP settings panel.

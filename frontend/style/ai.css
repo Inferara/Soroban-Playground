@@ -537,18 +537,38 @@ body[data-theme="light"] .ai-connection-card {
   font-size: 12px;
 }
 
-.ai-command-pill span {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  gap: 9px;
+.ai-mcp-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 14px;
 }
 
-.ai-command-pill i {
-  color: var(--success-color);
+.ai-mcp-choices select {
+  width: 180px;
+  margin: 0;
+}
+
+.ai-mcp-choices label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.ai-mcp-hint {
+  margin: 14px 0 -6px;
+  color: var(--text-dim);
+  font-size: 13px;
 }
 
 .ai-command-pill code {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
   color: var(--text-strong);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }

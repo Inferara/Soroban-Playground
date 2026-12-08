@@ -129,7 +129,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mcp-run"
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
             | (cd "$RUNNER_TEMP/mcp-run" && SOROPG_API_URL=http://127.0.0.1:9 SOROPG_API_KEY=ci-check-key-ci-check-key-ci-check-key \
-                timeout 120 npx -y "--package=http://127.0.0.1:8080$mcp_package" soropg-mcp) \
+                timeout 120 npx -y --allow-remote=root "--package=http://127.0.0.1:8080$mcp_package" soropg-mcp) \
             | grep -q '"serverInfo":{"name":"soropg-mcp"'
           # The docs run under the same no-inline-scripts rule (docs/scripts/external-scripts.mjs).
           docs=$(curl -fsS -D "$RUNNER_TEMP/docs-headers" http://127.0.0.1:8080/docs/)

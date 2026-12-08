@@ -190,7 +190,7 @@ const ACADEMY_LESSONS = Object.freeze({
     videoTitle: 'Connecting SoroPG to agentic coding tools',
     objectives: Object.freeze([
       'Understand the browser tab as the bridge between SoroPG workspaces and an external MCP client.',
-      'Generate a SoroPG browser key and add the npx MCP server to Claude Code, Codex, or another MCP client.',
+      'Generate a SoroPG browser key and add the MCP server to Claude Code, Codex, or another MCP client.',
       'Confirm the agent can list projects before allowing edits.',
       'Use agentic tools for multi-file improvements while keeping SoroPG as the live contract workspace.',
     ]),

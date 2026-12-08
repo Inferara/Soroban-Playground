@@ -1,6 +1,6 @@
 #!/bin/sh
 # Packs this repository's MCP server (mcp/) as the tarball the IDE serves, so users run our
-# build with `npx -y --package=<IDE>/mcp/soropg-mcp-<hash>.tgz soropg-mcp` rather than the
+# build with `npx -y --allow-remote=root --package=<IDE>/mcp/soropg-mcp-<hash>.tgz soropg-mcp` rather than the
 # soropg-mcp package on npm, which is upstream's. The file is named after its own content (the
 # first 12 hex characters of its sha256): the same mcp/ gives the same bytes and so the same
 # name, and src/mcp_package.rs says why that matters.
