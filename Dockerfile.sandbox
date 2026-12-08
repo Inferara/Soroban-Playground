@@ -1,12 +1,12 @@
 # Sandbox image for contract jobs (build, test, Scout, contract interface).
 #
-# Jobs run as the unprivileged user 10001 on a read-only root filesystem (see src/docker.rs).
+# Jobs run as the unprivileged user 10001 (see src/docker.rs).
 # Everything a job needs is baked in here:
 #   /usr/local/bin          stellar, cargo-scout-audit (read-only at run time)
 #   /cargo-registry         crate registry cache, pre-filled with the template dependencies;
 #                           seeds the shared registry volume, read-only while project code runs
-#   /target                 build output with the template dependencies pre-built; seeds each
-#                           job's own target volume
+#   /target                 build output with the template dependencies pre-built; a job builds
+#                           in it, and what it writes goes to its container's own layer
 #   /opt/scout-prebuilt     Scout driver binaries
 #   /opt/dylint-drivers     dylint driver, so Scout needs no network at run time
 # The base, the stable toolchain and the Scout checkout are pinned, so a commit builds the same
@@ -98,14 +98,14 @@ COPY scripts/scout-check.sh /templates/scout-check/scout-check.sh
 # The same CARGO_HOME as the job prologue (JOB_PROLOGUE in src/docker.rs); Scout looks for
 # rustup in $CARGO_HOME/bin. /opt/registry-baseline.txt lists the crates the image comes with,
 # which the fetch step never prunes. STELLAR_CLI_VERSION (the ARG above) is a variable soroban-sdk's
-# build script reads, and a job's `cargo test` doesn't have it.
+# build script reads: a job's `cargo test` doesn't have it, and a Scout job does.
 RUN set -eux; \
     mkdir -p /cargo-registry/registry /cargo-registry/git /tmp/cargo-home/bin; \
     ln -s /usr/local/cargo/bin/rustup /tmp/cargo-home/bin/rustup; \
     ln -s /cargo-registry/registry /tmp/cargo-home/registry; \
     ln -s /cargo-registry/git /tmp/cargo-home/git; \
     export CARGO_HOME=/tmp/cargo-home; \
-    unset STELLAR_CLI_VERSION; \
+    stellar_cli=$STELLAR_CLI_VERSION; unset STELLAR_CLI_VERSION; \
     mkdir -p /target/release; \
     cp -f /opt/scout-prebuilt/scout-driver /opt/scout-prebuilt/detector-helper /target/release/; \
     use_template() { \
@@ -119,7 +119,10 @@ RUN set -eux; \
     use_template default; \
     export RUSTUP_TOOLCHAIN=nightly-${SCOUT_NIGHTLY}; \
     cargo scout-audit --toolchain; \
-    CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly; \
+    export STELLAR_CLI_VERSION=$stellar_cli; \
+    for t in sdk30 default; do \
+        use_template $t; CARGO_BUILD_JOBS=2 cargo scout-audit --debug -v --scout-source /scout-audit --local-detectors /scout-audit/nightly; \
+    done; \
     cp /templates/scout-check/lib.rs src/lib.rs; rm -f src/test.rs; \
     CARGO_BUILD_JOBS=2 cargo scout-audit --debug --scout-source /scout-audit --local-detectors /scout-audit/nightly > /tmp/scout-check.txt 2>&1 || true; \
     cat /tmp/scout-check.txt; \
@@ -127,8 +130,10 @@ RUN set -eux; \
     cd /; rm -rf /workspace/project /tmp/cargo-home /tmp/scout-check.txt; \
     find /cargo-registry/registry/src -mindepth 2 -maxdepth 2 -type d -printf '%f\n' | sort -u > /opt/registry-baseline.txt; \
     test -s /opt/registry-baseline.txt
-# Everything a job may write to starts out owned by the job user; everything else stays root's.
+# Everything a job may write to starts out owned by the job user; everything else stays root's. The
+# base image lets anyone write to its toolchains.
 RUN chown -R 10001:10001 /cargo-registry /target \
+    && find /usr/local/cargo /usr/local/rustup ! -type l -perm /022 -exec chmod go-w {} + \
     && chmod -R a+rX /opt/scout-prebuilt /opt/dylint-drivers /opt/registry-baseline.txt /scout-audit /usr/local/bin
 
 USER 10001:10001

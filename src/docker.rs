@@ -4,16 +4,18 @@
 //! Every container is isolated the same way:
 //! - no host directories are mounted: the project goes in as a tar on stdin and is unpacked
 //!   into a tmpfs `/workspace`; a built WASM comes back base64-encoded on stdout;
-//! - read-only root filesystem, writable tmpfs only for `/tmp` and `/workspace`;
+//! - no container can change the image: one that runs no project code has a read-only root
+//!   filesystem, and a job's own changes go to its container's layer, which is removed with it;
 //! - non-root user, all capabilities dropped, no privilege escalation, a process limit, and
 //!   CPU, memory (swap off) and time limits;
 //! - jobs that run project code (build, test, Scout) have no network. Dependencies are fetched
 //!   first in a separate container that does have network but runs no project code
 //!   (`cargo fetch` does not run build scripts or macros);
 //! - the crate registry cache is shared, but mounted read-only wherever project code runs;
-//! - every job gets a fresh `target` volume that is removed with its container, so no job sees
-//!   the build output of an earlier one. It starts as a copy of the template dependencies
-//!   pre-built in the image;
+//! - every job starts from the image's `/target`, with the template dependencies pre-built, and
+//!   its build output stays in its own container, so no job sees that of another. Only `/target`
+//!   and the usual temporary directories are the job user's to write to; the tools, the toolchains
+//!   and the rest of the image belong to root;
 //! - projects may only use crates.io dependencies, projects are size-limited, and the shared
 //!   registry cache is pruned when it grows past its cap.
 //!
@@ -52,6 +54,12 @@ const SANDBOX_TOOLCHAIN: &str = "nightly-2026-11-25";
 /// Scout runs on the dated nightly its detectors are built for (ARG SCOUT_NIGHTLY in
 /// Dockerfile.sandbox); it picks its detectors by the active toolchain.
 const SCOUT_TOOLCHAIN: &str = "nightly-2025-09-18";
+
+/// soroban-sdk 30's build script stops unless `stellar contract build` runs it, which it knows by
+/// this variable. Scout compiles a contract without stellar-cli, to look at it rather than to
+/// build it, so a Scout job sets the variable itself: to the version in the image (ARG
+/// STELLAR_CLI_VERSION in Dockerfile.sandbox); a test checks that.
+const SCOUT_STELLAR_CLI_VERSION: &str = "STELLAR_CLI_VERSION=30.0.1";
 
 /// The Scout job. Scout hides two failures behind a clean-looking report, so the script turns
 /// them into errors:
@@ -416,7 +424,8 @@ async fn remove_container_until_gone(name: &str) {
 }
 
 /// Removes sandbox containers left over from an earlier run of the server (a crash or a
-/// restart), which would otherwise keep using CPU outside the build queue, and their volumes.
+/// restart), which would otherwise keep using CPU outside the build queue, and the volumes that jobs
+/// had until December 2026.
 pub async fn remove_leftover_sandboxes() {
     remove_leftover_containers().await;
     let _ = docker_command()
@@ -472,6 +481,7 @@ fn self_limited(script: String, timeout: Duration) -> Vec<String> {
 /// Resource and isolation settings for one container.
 struct Limits {
     network: bool,
+    read_only_root: bool,
     cpus: &'static str,
     memory: &'static str,
     pids: &'static str,
@@ -480,8 +490,12 @@ struct Limits {
 /// A job that compiles the templates' dependencies itself needs 2.0 GB for the tests (two rustc,
 /// each on its own stellar-xdr), and more to keep the files it reads in memory: it is killed at
 /// 2 GB.
+///
+/// Its root filesystem isn't read-only: `/target` is the image's own, and copying its 4 GB to a
+/// volume for every job would take longer than the job.
 const JOB_LIMITS: Limits = Limits {
     network: false,
+    read_only_root: false,
     cpus: "2",
     memory: "3g",
     pids: "512",
@@ -489,6 +503,7 @@ const JOB_LIMITS: Limits = Limits {
 
 const FETCH_LIMITS: Limits = Limits {
     network: true,
+    read_only_root: true,
     cpus: "1",
     memory: "1g",
     pids: "256",
@@ -496,6 +511,7 @@ const FETCH_LIMITS: Limits = Limits {
 
 const PRUNE_LIMITS: Limits = Limits {
     network: false,
+    read_only_root: true,
     cpus: "1",
     memory: "256m",
     pids: "64",
@@ -503,6 +519,7 @@ const PRUNE_LIMITS: Limits = Limits {
 
 const INTERFACE_LIMITS: Limits = Limits {
     network: true,
+    read_only_root: true,
     cpus: "1",
     memory: "512m",
     pids: "128",
@@ -525,7 +542,7 @@ fn isolation_args(name: &str, limits: &Limits, toolchain: &str) -> Vec<String> {
         "ALL",
         "--security-opt",
         "no-new-privileges",
-        "--read-only",
+        if limits.read_only_root { "--read-only" } else { "--read-only=false" },
         "--tmpfs",
         "/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777",
         "--tmpfs",
@@ -572,10 +589,7 @@ const JOB_PROLOGUE: &str = concat!(
     "ln -s /cargo-registry/registry /tmp/cargo-home/registry; ",
     "if [ -d /cargo-registry/git ]; then ln -s /cargo-registry/git /tmp/cargo-home/git; fi; ",
     "tar -x -C /workspace/project; ",
-    "cd /workspace/project; ",
-    // Scout looks for its prebuilt driver next to the build output.
-    "if [ -x /opt/scout-prebuilt/scout-driver ]; then mkdir -p /target/release; ",
-    "cp -f /opt/scout-prebuilt/scout-driver /opt/scout-prebuilt/detector-helper /target/release/ 2>/dev/null || true; fi; "
+    "cd /workspace/project; "
 );
 
 fn job_script(job: Job, wasm_name: &str) -> String {
@@ -1244,16 +1258,9 @@ pub async fn run_contract_job_locally(
     run_contract_job_with(&SandboxConfig::from_env(), job, project, tx).await
 }
 
-/// The volumes a job container gets: the shared registry cache, read-only, and a `target`
-/// volume of its own. That one is anonymous: Docker fills it from the image's pre-built
-/// `/target` and removes it with the container.
+/// The only volume a job container gets: the shared registry cache, read-only.
 fn job_volume_args(config: &SandboxConfig) -> Vec<String> {
-    vec![
-        "--volume".to_string(),
-        format!("{}:/cargo-registry:ro", config.registry_volume),
-        "--mount".to_string(),
-        format!("type=volume,dst=/target,volume-label={}", SANDBOX_LABEL),
-    ]
+    vec!["--volume".to_string(), format!("{}:/cargo-registry:ro", config.registry_volume)]
 }
 
 pub async fn run_contract_job_with(
@@ -1271,6 +1278,9 @@ pub async fn run_contract_job_with(
     let name = container_name();
     let mut args = isolation_args(&name, &JOB_LIMITS, job.toolchain());
     args.extend(job_volume_args(config));
+    if job == Job::Scout {
+        args.extend(["--env".to_string(), SCOUT_STELLAR_CLI_VERSION.to_string()]);
+    }
     args.extend(
         [
             "--env".to_string(),
@@ -1669,7 +1679,6 @@ mod tests {
             "--user 10001:10001",
             "--cap-drop ALL",
             "--security-opt no-new-privileges",
-            "--read-only",
             "--pids-limit 512",
             "--cpus 2",
             "--memory 3g",
@@ -1681,6 +1690,12 @@ mod tests {
         assert!(!job.contains("/host-tmp"));
         assert!(!job.contains("--privileged"));
         assert!(isolation_args("x", &FETCH_LIMITS, SANDBOX_TOOLCHAIN).join(" ").contains("--network bridge"));
+        // Only a job, which builds in the image's own /target, has a root filesystem it can write to.
+        assert!(job.contains("--read-only=false "), "{job}");
+        for limits in [&FETCH_LIMITS, &PRUNE_LIMITS, &INTERFACE_LIMITS] {
+            let args = isolation_args("x", limits, SANDBOX_TOOLCHAIN).join(" ");
+            assert!(args.contains("--read-only "), "{args}");
+        }
     }
 
     #[test]
@@ -1716,6 +1731,11 @@ mod tests {
         assert!(
             dockerfile.lines().any(|line| line.trim_end() == scout),
             "Dockerfile.sandbox must build Scout for {SCOUT_TOOLCHAIN}"
+        );
+        let stellar = format!("ARG {SCOUT_STELLAR_CLI_VERSION}");
+        assert!(
+            dockerfile.lines().any(|line| line.trim_end() == stellar),
+            "Dockerfile.sandbox must install the stellar-cli of {SCOUT_STELLAR_CLI_VERSION}"
         );
     }
 
@@ -1954,7 +1974,7 @@ mod tests {
     }
 
     #[test]
-    fn every_job_gets_a_fresh_target_volume() {
+    fn a_job_gets_no_volume_but_the_read_only_registry() {
         let config = SandboxConfig {
             image: "img".into(),
             registry_volume: "reg".into(),
@@ -1963,10 +1983,7 @@ mod tests {
             egress_proxy: None,
         };
         let args = job_volume_args(&config).join(" ");
-        assert_eq!(
-            args,
-            "--volume reg:/cargo-registry:ro --mount type=volume,dst=/target,volume-label=soropg.sandbox=1"
-        );
+        assert_eq!(args, "--volume reg:/cargo-registry:ro");
     }
 
     #[test]

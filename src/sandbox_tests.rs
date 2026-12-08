@@ -142,15 +142,6 @@ async fn in_registry(config: &SandboxConfig, script: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-async fn leftover_volumes() -> String {
-    let output = tokio::process::Command::new("docker")
-        .args(["volume", "ls", "--quiet", "--filter", "label=soropg.sandbox=1"])
-        .output()
-        .await
-        .expect("docker volume ls");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
 async fn cleanup(config: &SandboxConfig) {
     let _ = tokio::process::Command::new("docker")
         .args(["volume", "rm", "-f", &config.registry_volume])
@@ -174,9 +165,12 @@ async fn sandbox_builds_tests_and_audits_both_templates() {
     timed(&config, Job::Build, &template(TEMPLATE_SDK30_CARGO), "sdk30 build")
         .await
         .expect("sdk30 template builds");
-    timed(&config, Job::Scout, &template(TEMPLATE_CARGO), "default scout")
-        .await
-        .expect("scout runs on the template");
+    for (cargo, what) in [(TEMPLATE_CARGO, "default scout"), (TEMPLATE_SDK30_CARGO, "sdk30 scout")] {
+        let scout = timed(&config, Job::Scout, &template(cargo), what).await.expect(what);
+        let mut compiled = compiled_crates(&scout.output);
+        compiled.retain(|c| c != "example_contract");
+        assert!(compiled.is_empty(), "{what} compiled dependencies again: {compiled:?}");
+    }
 
     // Scout must really analyse a contract: on the known-bad one it reports each finding in
     // expected.txt (a run that can't analyse would print "0 findings", which once went unnoticed).
@@ -349,6 +343,13 @@ async fn sandbox_build_scripts_cannot_reach_outside_their_workspace() {
     report("write_tools", can_write("/usr/local/bin/probe"));
     report("write_root", can_write("/probe"));
     report("write_scout", can_write("/scout-audit/probe"));
+    report("write_cargo", can_write("/usr/local/cargo/bin/probe"));
+    report("write_toolchains", can_write("/usr/local/rustup/toolchains/probe"));
+    report("write_templates", can_write("/templates/probe"));
+    report("write_etc", can_write("/etc/probe"));
+    report("overwrite_tools", std::fs::OpenOptions::new().write(true).open("/usr/local/bin/stellar").is_ok());
+    report("overwrite_rustup", std::fs::OpenOptions::new().write(true).open("/usr/local/cargo/bin/rustup").is_ok());
+    report("overwrite_passwd", std::fs::OpenOptions::new().write(true).open("/etc/passwd").is_ok());
     report("host_tmp_visible", std::path::Path::new("/host-tmp").exists());
     report("docker_socket_visible", std::path::Path::new("/var/run/docker.sock").exists());
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -379,6 +380,13 @@ async fn sandbox_build_scripts_cannot_reach_outside_their_workspace() {
         ("write_tools", "blocked"),
         ("write_root", "blocked"),
         ("write_scout", "blocked"),
+        ("write_cargo", "blocked"),
+        ("write_toolchains", "blocked"),
+        ("write_templates", "blocked"),
+        ("write_etc", "blocked"),
+        ("overwrite_tools", "blocked"),
+        ("overwrite_rustup", "blocked"),
+        ("overwrite_passwd", "blocked"),
         ("host_tmp_visible", "blocked"),
         ("docker_socket_visible", "blocked"),
         ("runs_as_root", "blocked"),
@@ -392,35 +400,71 @@ async fn sandbox_build_scripts_cannot_reach_outside_their_workspace() {
     cleanup(&config).await;
 }
 
+/// What a job writes stays in its own container: another job sees neither a file it added nor a
+/// change it made to one of the image's own, whether it runs at the same time or later.
 #[tokio::test]
 #[ignore = "needs Docker and the sandbox image"]
-async fn sandbox_jobs_do_not_see_files_from_earlier_jobs() {
+async fn sandbox_jobs_do_not_see_each_others_files() {
+    const LOOK: &str = r#"
+    let in_target = |name: &str| std::path::Path::new("/target").join(name);
+    let sees_marker = || in_target("marker-from-first-job").exists();
+    // One of the image's own files.
+    let prebuilt = in_target("release/detector-helper");
+    let sees_change = || std::fs::read(&prebuilt).map(|b| b == b"changed by the first job").unwrap_or(true);
+"#;
     let config = config();
-    let leave_marker = probing_project(
-        r#"
+    // It stays around for a while, so the job next to it has something to see.
+    let change = probing_project(&format!(
+        r#"{LOOK}
+    report("sees_change_before", sees_change());
     report("left_marker", can_write("/target/marker-from-first-job"));
-    report("sees_marker", std::path::Path::new("/target/marker-from-first-job").exists());
-"#,
-    );
-    let first = timed(&config, Job::Build, &leave_marker, "marker build")
-        .await
-        .expect("the first job builds");
-    expect_probe(&first, "left_marker", "allowed");
-    // Positive control: the probe does see a file that is there.
-    expect_probe(&first, "sees_marker", "allowed");
+    report("changed_prebuilt", std::fs::write(&prebuilt, "changed by the first job").is_ok());
+    // Positive control: the probe does see what is there.
+    report("sees_marker", sees_marker());
+    report("sees_change", sees_change());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    println!("cargo:warning=PROBE from {{now}}");
+    std::thread::sleep(std::time::Duration::from_secs(40));
+    println!("cargo:warning=PROBE to {{}}", now + 40);
+"#
+    ));
+    let look = probing_project(&format!(
+        r#"{LOOK}
+    let (mut marker, mut change) = (false, false);
+    for _ in 0..20 {{
+        marker |= sees_marker();
+        change |= sees_change();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }}
+    report("sees_marker", marker);
+    report("sees_change", change);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    println!("cargo:warning=PROBE looked_until {{now}}");
+"#
+    ));
+    // Creates and fills the registry volume first, so that the two below start together.
+    timed(&config, Job::Build, &template(TEMPLATE_SDK30_CARGO), "first build").await.expect("the template builds");
 
-    let look = probing_project(
-        r#"
-    report("sees_marker", std::path::Path::new("/target/marker-from-first-job").exists());
-"#,
+    let (first, beside) = tokio::join!(
+        timed(&config, Job::Build, &change, "build that changes files"),
+        timed(&config, Job::Build, &look, "build beside it"),
     );
-    let second = timed(&config, Job::Build, &look, "second build")
-        .await
-        .expect("the second job builds");
-    expect_probe(&second, "sees_marker", "blocked");
-
-    // Each job's target volume went away with its container.
-    assert_eq!(leftover_volumes().await, "", "job volumes left behind");
+    let (first, beside) = (first.expect("the first job builds"), beside.expect("the job beside it builds"));
+    expect_probe(&first, "sees_change_before", "blocked");
+    for name in ["left_marker", "changed_prebuilt", "sees_marker", "sees_change"] {
+        expect_probe(&first, name, "allowed");
+    }
+    let time = |output: &JobOutput, name: &str| probes(&output.output)[name].parse::<u64>().expect(name);
+    let looked_until = time(&beside, "looked_until");
+    assert!(
+        (time(&first, "from") + 2..=time(&first, "to")).contains(&looked_until),
+        "the two jobs did not run at the same time"
+    );
+    let later = timed(&config, Job::Build, &look, "later build").await.expect("the later job builds");
+    for job in [&beside, &later] {
+        expect_probe(job, "sees_marker", "blocked");
+        expect_probe(job, "sees_change", "blocked");
+    }
     cleanup(&config).await;
 }
 
@@ -444,16 +488,6 @@ async fn sandbox_container_is_stopped_when_the_job_is_dropped() {
         "sandbox containers left running: {}",
         String::from_utf8_lossy(&ps.stdout)
     );
-    // The stopped container's target volume goes with it.
-    let mut volumes = leftover_volumes().await;
-    for _ in 0..10 {
-        if volumes.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        volumes = leftover_volumes().await;
-    }
-    assert_eq!(volumes, "", "job volumes left behind");
     cleanup(&config).await;
 }
 
