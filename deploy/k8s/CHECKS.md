@@ -3,13 +3,13 @@
 What `verify.sh` and `load-check.sh` reported on the deployed IDE. Re-run them after any change
 to the manifests or the images, and replace the output below.
 
-Last run on the dev cluster on 2026-12-08 (verify.sh and the last jobs) with main at 8715666 applied by
+Last run on the dev cluster on 2026-12-08 (verify.sh and the last jobs) with main at 1281e22 applied by
 `apply.sh --apply`; the other sections are from earlier runs, as dated. Addresses on the node's LAN are left out below.
 
 ## Deployed images
 
-- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:250002a3c492501fbe811d1f07f638f83e3200a24db3c4628ba98b4a9d3df852`,
-  built from 9fdeba5edb989b5226c9db80eb8e16f0d138ea4d.
+- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c`,
+  built from f02d9856fcde18d1c9330db3e7cf98df6692bb33.
 - Egress proxy: the same server image, run with `--egress-proxy`.
 - dind: `docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac`.
 - Loader: `ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed`
@@ -21,16 +21,16 @@ Last run on the dev cluster on 2026-12-08 (verify.sh and the last jobs) with mai
 ## verify.sh
 
 ```
-pod soropg-dd84bd77d-88bxd
-egress proxy pod egress-proxy-fb77cc44-8hrbh
+pod soropg-5f6954544-bk8ll
+egress proxy pod egress-proxy-758d8d77d5-w9kh5
 ok    pinned: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:250002a3c492501fbe811d1f07f638f83e3200a24db3c4628ba98b4a9d3df852
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c
 ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:250002a3c492501fbe811d1f07f638f83e3200a24db3c4628ba98b4a9d3df852
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:250002a3c492501fbe811d1f07f638f83e3200a24db3c4628ba98b4a9d3df852
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c
 ok    dind has the sandbox image sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
 ok    ghcr.io/inferara/soropg-sandbox@sha256:eaf467307a6d7ae036058cf8c7baf5f873f9756fce060f06da97d066f3942b0c has config sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
-ok    server and gate run commit 9fdeba5edb989b5226c9db80eb8e16f0d138ea4d, on main and no older than c730521bc308
+ok    server and gate run commit f02d9856fcde18d1c9330db3e7cf98df6692bb33, on main and no older than c730521bc308
 ok    dind has no TCP listener
 ok    user namespace remap: container root is host uid 165536
 ok    sandbox containers are within dind's CPU and memory limits
@@ -125,6 +125,10 @@ After the deploy of f8c263d the same day, the build took 19.2 s and the test 14.
 
 After the deploy of 8715666 on 2026-12-08, the increment contract from soroban-examples took 25 s to
 build and 23 s to test, and Scout took 25 s on the template.
+
+After the deploy of 1281e22 the same day, signed in on the page, Scout took 16 s on the template. Two
+builds of the template, sent at once over MCP: the first ran for 15 s, and the second waited 14 s in the
+queue and ran for 14 s.
 
 ## load-check.sh client-address
 
