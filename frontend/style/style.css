@@ -911,8 +911,11 @@ h1 {
   margin-bottom: 4px;
 }
 
+.portal-related-row {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
 .portal-related a {
-  display: inline-block;
-  margin: 2px 12px 2px 0;
   color: var(--accent-color);
 }

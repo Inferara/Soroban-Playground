@@ -11,83 +11,102 @@ function portalDecompilerUrl(contractAddress) {
   return `${PORTAL_URL}/dev-tools?${query}`;
 }
 
-// Which of the portal's vulnerability tags each Scout finding (its lint name) relates to. The
-// portal's vulnerabilities page filters by one tag (?tag=); it has no free-text search. The tags
-// are the portal's curated list, read on 2026-11-30 from GET /api/v1/tags (Access Control,
-// Configuration, Deployment, Documentation, Inflation, Logic Bug, Rounding, Rust, Storage,
-// Testing). A finding that fits none gets no link, and neither does one that would fit only Logic
-// Bug, which covers too much to be of help.
-const SCOUT_LINT_PORTAL_TAGS = {
+// Audit findings on the portal with the problem that a Scout warning (its lint name) is about. They
+// were picked by hand from the portal on 2026-12-08, and only where the problem is the same, so a
+// warning without a close match gets no link. Scout doesn't notice a function that forgets to check
+// who calls it, so 735 goes with the warning about an admin parameter, which such contracts often get.
+const SCOUT_LINT_FINDINGS = {
   // Who may do what.
-  unprotected_update_current_contract_wasm: 'Access Control',
-  missing_new_admin_auth: 'Access Control',
-  unrestricted_transfer_from: 'Access Control',
-  unprotected_mapping_operation: 'Access Control',
-  unnecessary_admin_parameter: 'Access Control',
-  set_contract_storage: 'Access Control',
-  delegated_spending_from_auth: 'Access Control',
-  // Storage use.
-  dynamic_storage: 'Storage',
-  unsafe_map_get: 'Storage',
-  uncached_storage_modification: 'Storage',
-  ineffective_extend_ttl: 'Storage',
-  storage_change_events: 'Storage',
-  dos_unexpected_revert_with_storage: 'Storage',
-  vec_could_be_mapping: 'Storage',
-  infinite_recursion_over_storage: 'Storage',
-  // Arithmetic and precision.
-  divide_before_multiply: 'Rounding',
-  incorrect_exponentiation: 'Rounding',
-  // Rust-level hazards.
-  unsafe_unwrap: 'Rust',
-  unsafe_expect: 'Rust',
-  empty_expect: 'Rust',
-  avoid_panic_error: 'Rust',
-  assert_violation: 'Rust',
-  avoid_unsafe_block: 'Rust',
-  avoid_core_mem_forget: 'Rust',
-  // Dependencies and versions.
-  soroban_version: 'Configuration',
-  known_vulnerabilities: 'Configuration',
-  contract_import_dependency: 'Configuration',
-  // Deployment.
-  init_instead_of_constructor: 'Deployment',
+  unprotected_update_current_contract_wasm: [305],
+  missing_new_admin_auth: [195],
+  unnecessary_admin_parameter: [291, 735],
+  delegated_spending_from_auth: [621],
+  init_instead_of_constructor: [618],
+  // Storage and limits.
+  dynamic_storage: [280],
+  dos_unexpected_revert_with_storage: [57],
+  dos_unbounded_operation: [1029],
+  uncached_storage_modification: [313],
+  ineffective_extend_ttl: [796],
+  storage_change_events: [200],
+  vec_could_be_mapping: [1106],
+  // Arithmetic and prices.
+  divide_before_multiply: [215],
+  integer_overflow_or_underflow: [202],
+  front_running: [463],
+  // Errors, interfaces and versions.
+  avoid_panic_error: [383],
+  token_interface_inference: [1041],
+  soroban_version: [733],
+  known_vulnerabilities: [386],
 };
 
-// The portal tags a Scout report's findings relate to, in the order they first appear. The lints
-// come from the `#[warn(name)]` notes; rustc prints that note once per lint, not per finding,
-// so this says which kinds of finding there are, not how many.
-function portalTagsForScoutReport(report) {
-  const tags = [];
-  for (const match of String(report).matchAll(/#\[warn\(([a-z0-9_]+)\)\]/g)) {
-    const tag = SCOUT_LINT_PORTAL_TAGS[match[1]];
-    if (tag && !tags.includes(tag)) tags.push(tag);
-  }
-  return tags;
+// Each finding's title on the portal, and the project it was found in.
+const PORTAL_FINDINGS = {
+  57: ['Anyone can prevent sources and destinations updates on the xCall Manager contract', 'ICON xCall'],
+  195: ['Missing Admin Verification', 'Reflector Oracle Protocol'],
+  200: ['Missing Events', 'Reflector DAO and Subscription contracts'],
+  202: ['Unchecked arithmetic', 'Reflector DAO and Subscription contracts'],
+  215: ['Precision loss issues: division-before-multiplication', 'Slender'],
+  280: ['The Aggregator Stores Dynamically Sized Data in Instance Storage', 'Soroswap Aggregator'],
+  291: ['Adversaries can modify bridge parameters to steal funds', 'Tricorn Bridge'],
+  305: ['Unauthorized Contract Upgrade Possible Due to Insufficient Access Control', 'Wombat Exchange'],
+  313: ['Changes to reward_info are not saved in the data array', 'Wombat Exchange'],
+  383: ['Inconsistency in Panic Handling', 'OpenZeppelin Stellar Contracts Library'],
+  386: ['Vulnerable Dependencies', 'OpenZeppelin Stellar Contracts Library'],
+  463: ['Sandwich Attack Due to Lack of Slippage Tolerance', 'Soroswap Aggregator'],
+  618: ['It Is Possible To Front-Run The Initialization Of The Orchestrator Contract', 'EquitX'],
+  621: ['Delegated Operations Need Signatures From Both Spender And From Accounts', 'EquitX'],
+  733: ['Outdated soroban-sdk Dependency Contains Three Known CVEs', 'ROZO'],
+  735: ['Missing admin authorization in set_invocation_costs_config() allows anyone to set invocation costs', 'Reflector DAO and Subscription contracts'],
+  796: ['Missing TTL extension for persistent storage DataKey entries can lead to DoS', 'Spectra Finance'],
+  1029: ['Unbounded Entered Markets Enable Compute-Budget DoS on Liquidations', 'Peridot Finance'],
+  1041: ['pToken Is Not SEP-41 Compliant, Breaking Integrations', 'Peridot Finance'],
+  1106: ['Inefficient owner verification using linear search increases gas cost', 'Volta Circuit'],
+};
+
+// The portal findings to show under a Scout report: [{ lint, findings: [{ id, title, project }] }],
+// in the order the warnings first appear. The lints come from the `#[warn(name)]` notes; rustc
+// prints that note once per lint, not per warning.
+function portalFindingsForScoutReport(report) {
+  const lints = new Set([...String(report).matchAll(/#\[warn\(([a-z0-9_]+)\)\]/g)].map((match) => match[1]));
+  return [...lints].filter((lint) => Object.hasOwn(SCOUT_LINT_FINDINGS, lint)).map((lint) => ({
+    lint,
+    findings: SCOUT_LINT_FINDINGS[lint].map((id) => {
+      const [title, project] = PORTAL_FINDINGS[id];
+      return { id, title, project };
+    }),
+  }));
 }
 
-// Adds "related vulnerabilities on the portal" links under a Scout report, if any finding
-// relates to one of the portal's tags.
+// Adds links to similar audit findings on the portal under a Scout report, if there are any.
 function appendPortalVulnerabilityLinks(consoleEl, report) {
-  const tags = portalTagsForScoutReport(report);
-  if (!consoleEl || tags.length === 0) return;
+  const related = portalFindingsForScoutReport(report);
+  if (!consoleEl || related.length === 0) return;
   const box = document.createElement('div');
   box.className = 'portal-related';
   const title = document.createElement('div');
   title.className = 'portal-related-title';
-  title.textContent = 'Related vulnerabilities on the Stellar Security Portal:';
+  title.textContent = 'Similar audit findings on the Stellar Security Portal:';
   box.appendChild(title);
-  for (const tag of tags) {
-    const link = document.createElement('a');
-    link.href = `${PORTAL_URL}/vulnerabilities?${new URLSearchParams({ tag })}`;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.textContent = tag;
-    box.appendChild(link);
+  for (const { lint, findings } of related) {
+    for (const finding of findings) {
+      const row = document.createElement('div');
+      row.className = 'portal-related-row';
+      const name = document.createElement('code');
+      name.textContent = lint;
+      const link = document.createElement('a');
+      link.href = `${PORTAL_URL}/vulnerability/${finding.id}`;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = finding.title;
+      row.append(name, ' ', link, ` (${finding.project})`);
+      box.appendChild(row);
+    }
   }
   consoleEl.appendChild(box);
 }
 
 if (typeof module !== 'undefined') {
-  module.exports = { portalTagsForScoutReport };
+  module.exports = { portalFindingsForScoutReport, SCOUT_LINT_FINDINGS, PORTAL_FINDINGS };
 }
