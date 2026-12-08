@@ -734,7 +734,8 @@ button:disabled {
 }
 
 .confirm-dialog {
-  width: min(520px, calc(100vw - 32px));
+  box-sizing: border-box;
+  width: min(560px, calc(100vw - 32px));
   max-height: calc(100vh - 32px);
   padding: 20px;
   border: 1px solid var(--border-color);
@@ -792,6 +793,12 @@ button:disabled {
   gap: 8px;
 }
 
+.confirm-dialog-reveal {
+  margin-right: auto;
+}
+
+.confirm-dialog-reveal,
+.confirm-dialog-reveal:hover:not(:disabled),
 .confirm-dialog-cancel,
 .confirm-dialog-cancel:hover:not(:disabled) {
   background: transparent;
@@ -800,6 +807,7 @@ button:disabled {
   box-shadow: none;
 }
 
+.confirm-dialog-reveal:hover:not(:disabled),
 .confirm-dialog-cancel:hover:not(:disabled) {
   background: var(--interactive-hover-bg);
 }
