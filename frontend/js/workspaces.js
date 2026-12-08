@@ -1345,20 +1345,35 @@ function setActiveWorkspace(workspaceId, options = {}) {
   refreshWorkspaceEditor({ preferredFile: options.preferredFile });
 }
 
-function createNewFile(fileName, content = '') {
-  let normalizedPath;
+// What is wrong with a new file's path, or ''.
+function newFilePathProblem(path) {
+  if (!path) return 'Enter a file path.';
   try {
-    normalizedPath = normalizeFilePath(fileName);
+    return files.hasOwnProperty(normalizeFilePath(path)) ? 'This workspace already has that file.' : '';
   } catch (error) {
-    alert(error.message || 'Invalid file path.');
+    return error.message || "That isn't a valid file path.";
+  }
+}
+
+async function askForNewFile() {
+  const workspaceId = activeWorkspaceId;
+  const path = await askForText({
+    title: 'New file',
+    label: 'File path',
+    hint: 'For example: src/lib.rs, src/utils.rs or shop/lib.rs',
+    confirmLabel: 'Create',
+    check: newFilePathProblem,
+  });
+  if (path && workspaceId === activeWorkspaceId) createNewFile(path);
+}
+
+function createNewFile(fileName, content = '') {
+  const problem = newFilePathProblem(fileName);
+  if (problem) {
+    setWorkspaceStatus(problem, true);
     return;
   }
-
-  if (files.hasOwnProperty(normalizedPath)) {
-    alert('File already exists in this workspace.');
-    return;
-  }
-
+  const normalizedPath = normalizeFilePath(fileName);
   const workspace = getActiveWorkspace();
   if (!workspace) return;
 
@@ -1402,9 +1417,12 @@ async function deleteWorkspace(workspaceId) {
   const workspace = workspaces.find((item) => item.id === workspaceId);
   if (!workspace) return;
 
-  if (!confirm(`Delete workspace "${workspace.name}"? This cannot be undone.`)) {
-    return;
-  }
+  const confirmed = await askToConfirm({
+    title: `Delete the workspace "${workspace.name}"?`,
+    message: "All its files are deleted. This can't be undone.",
+    confirmLabel: 'Delete workspace',
+  });
+  if (!confirmed) return;
 
   if (workspaces.length === 1) {
     const replacement = await createDefaultWorkspace();
@@ -1533,23 +1551,26 @@ function closeTab(fileName) {
   renderWorkspaceManager();
 }
 
-function deleteFile(fileName) {
+async function deleteFile(fileName) {
   if (fileName === 'Cargo.toml') {
-    alert('Cannot delete Cargo.toml. The project manifest is required.');
+    setWorkspaceStatus("Cargo.toml can't be deleted: every project needs it.", true);
     return;
   }
 
   if (Object.keys(files).length <= 1) {
-    alert('Cannot delete the last file in the workspace.');
+    setWorkspaceStatus("A workspace's last file can't be deleted.", true);
     return;
   }
 
-  if (!confirm(`Delete "${fileName}" from this workspace?`)) {
-    return;
-  }
-
+  const workspaceId = activeWorkspaceId;
+  const confirmed = await askToConfirm({
+    title: `Delete ${fileName}?`,
+    message: "This can't be undone.",
+    confirmLabel: 'Delete file',
+  });
+  // An agent can have changed the workspace in the meantime.
   const workspace = getActiveWorkspace();
-  if (!workspace) return;
+  if (!confirmed || !workspace || workspaceId !== activeWorkspaceId || !files.hasOwnProperty(fileName)) return;
 
   // Close the tab if open
   if (openTabs.has(fileName)) {
@@ -1568,27 +1589,21 @@ function deleteFile(fileName) {
   refreshWorkspaceEditor({ preferredFile: workspace.lastOpenFile });
 }
 
-function renameFile(oldPath) {
-  const newName = prompt('Rename file to:', oldPath);
-  if (!newName || newName.trim() === oldPath) return;
-
-  let normalizedPath;
-  try {
-    normalizedPath = normalizeFilePath(newName.trim());
-  } catch (error) {
-    alert(error.message || 'Invalid file path.');
-    return;
-  }
-
-  if (normalizedPath === oldPath) return;
-
-  if (files.hasOwnProperty(normalizedPath)) {
-    alert('A file with that name already exists.');
-    return;
-  }
-
+async function renameFile(oldPath) {
+  const workspaceId = activeWorkspaceId;
+  const newName = await askForText({
+    title: `Rename ${oldPath}`,
+    label: 'New path',
+    value: oldPath,
+    confirmLabel: 'Rename',
+    check: (path) => (path === oldPath ? '' : newFilePathProblem(path)),
+  });
+  // An agent can have changed the workspace in the meantime.
   const workspace = getActiveWorkspace();
-  if (!workspace) return;
+  if (!newName || !workspace || workspaceId !== activeWorkspaceId || !files.hasOwnProperty(oldPath)) return;
+
+  const normalizedPath = normalizeFilePath(newName);
+  if (normalizedPath === oldPath || files.hasOwnProperty(normalizedPath)) return;
 
   const content = files[oldPath];
   delete files[oldPath];
@@ -1870,12 +1885,7 @@ function initializeTabs(options = {}) {
   if (!tabsInitialized) {
     const addButton = document.getElementById('add-tab');
     if (addButton) {
-      addButton.addEventListener('click', () => {
-        const fileName = prompt('Enter a file path (for example: src/lib.rs, src/utils.rs, shop/lib.rs):');
-        if (fileName && fileName.trim()) {
-          createNewFile(fileName.trim());
-        }
-      });
+      addButton.addEventListener('click', askForNewFile);
     }
     tabsInitialized = true;
   }

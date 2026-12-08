@@ -44,14 +44,19 @@ async function init() {
   const codeUrl = urlParams.get("codeUrl");
   if (codeUrl) {
     if (!isAllowedCodeUrl(codeUrl)) {
-      alert('This link points to code outside GitHub. The IDE opens shared code only from GitHub or a gist (github.com, gist.github.com and their raw files).');
-    } else if (confirm(`Open the shared project from\n${codeUrl}\nas a new workspace?`)) {
+      await showMessage("This link can't be opened", 'It points to code outside GitHub. The IDE opens shared code only from GitHub or a gist (github.com, gist.github.com and their raw files).');
+    } else if (await askToConfirm({
+      title: 'Open the shared project?',
+      message: 'It opens as a new workspace.',
+      details: [['From', codeUrl]],
+      confirmLabel: 'Open',
+    })) {
       // A shared link opens as a new workspace, and only if the user says so: it never
       // replaces the workspace they were working in.
       try {
         await loadWorkspaceFromUrl(codeUrl, { createNew: true });
       } catch (error) {
-        alert(error?.message || 'Failed to fetch shared code.');
+        await showMessage("The shared project couldn't be opened", error?.message || '');
       }
     }
     // Either way the link has been handled: a reload shouldn't ask again.
@@ -63,11 +68,16 @@ async function init() {
   const newWorkspaceButton = document.getElementById('new-workspace');
   if (newWorkspaceButton) {
     newWorkspaceButton.addEventListener('click', async () => {
-      const name = prompt('Name the new workspace:', `Workspace ${workspaces.length + 1}`);
+      const name = await askForText({
+        title: 'New workspace',
+        label: 'Name',
+        value: `Workspace ${workspaces.length + 1}`,
+        confirmLabel: 'Create',
+      });
       if (name === null) return;
       const templateSelect = document.getElementById('new-workspace-template');
       const templateId = templateSelect ? templateSelect.value : 'default';
-      await createWorkspace(name.trim() || null, null, null, templateId);
+      await createWorkspace(name || null, null, null, templateId);
       const templateLabel = (WORKSPACE_TEMPLATES[templateId] || WORKSPACE_TEMPLATES.default).label;
       setWorkspaceStatus(`Created a new workspace (${templateLabel}).`);
     });
@@ -176,12 +186,7 @@ async function init() {
     uploadFolderButton.addEventListener('click', () => folderInput.click());
   }
   if (addWorkspaceFileButton) {
-    addWorkspaceFileButton.addEventListener('click', () => {
-      const fileName = prompt('Enter a file path (for example: src/lib.rs, src/utils.rs, shop/lib.rs):');
-      if (fileName && fileName.trim()) {
-        createNewFile(fileName.trim());
-      }
-    });
+    addWorkspaceFileButton.addEventListener('click', askForNewFile);
   }
   if (fileInput) {
     fileInput.addEventListener('change', async () => {

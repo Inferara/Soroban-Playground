@@ -47,7 +47,7 @@
   - `build-test.js`: compile, test, and Scout audit flows.
   - `explore.js`: contract explorer forms, spec parsing, method invocation.
   - `contract-access.js`: works out from a contract's WASM which functions only read.
-  - `confirm-dialog.js`: `askToConfirm`, a confirmation in the page's own style.
+  - `confirm-dialog.js`: `askToConfirm`, `askForText` and `showMessage`, dialogs in the page's own style. Use them instead of the browser's `confirm`, `prompt` and `alert`.
   - `workspace-import.js`: turns files from somewhere else into a workspace.
   - `network-settings.js`: network selection, local network settings, sharing, workspace import helpers.
   - `wallet-deploy.js`: wallet actions, signing, and deploy transaction flow.

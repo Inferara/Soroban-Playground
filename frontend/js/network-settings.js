@@ -174,10 +174,23 @@ async function fundAddressOnNetwork(pubKey, networkName) {
 }
 
 async function resetCode() {
-  if (confirm(`Are you sure you want reset the editor and lose all code changes and local wallets?`)) {
-    localStorage.clear();
-    window.location = "/";
-  }
+  const secret = localStorage.getItem('secretKey');
+  const confirmed = await askToConfirm({
+    title: 'Reset the editor?',
+    message: "Everything this IDE keeps in this browser is deleted. This can't be undone. You stay signed in.",
+    details: [
+      ['Workspaces', `All ${workspaces.length}, with their code`],
+      ...(secret ? [['Wallet', "The one kept in this browser, with its secret key. If you haven't saved a copy, it's lost forever."]] : []),
+      ['Academy', 'Your progress'],
+      ...(getMcpApiKey() ? [['MCP', 'The key. Your AI clients need the new one.']] : []),
+      ['Settings', 'Network and theme'],
+    ],
+    confirmLabel: 'Delete everything',
+    reveal: secret ? { buttonLabel: 'Export key first', label: 'Secret key', value: secret } : null,
+  });
+  if (!confirmed) return;
+  localStorage.clear();
+  window.location = "/";
 }
 
 function normalizeIntegerInput(value, type) {
