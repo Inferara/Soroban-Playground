@@ -179,7 +179,7 @@ async function resetCode() {
     title: 'Reset the editor?',
     message: "Everything this IDE keeps in this browser is deleted. This can't be undone. You stay signed in.",
     details: [
-      ['Workspaces', `All ${workspaces.length}, with their code`],
+      ['Workspaces', 'All of them, with their code'],
       ...(secret ? [['Wallet', "The one kept in this browser, with its secret key. If you haven't saved a copy, it's lost forever."]] : []),
       ['Academy', 'Your progress'],
       ...(getMcpApiKey() ? [['MCP', 'The key. Your AI clients need the new one.']] : []),
