@@ -36,7 +36,7 @@
 ## Frontend Architecture
 - The app remains a static SPA served by Actix from `./frontend`; do not add React, Vite, Webpack, or another build step unless explicitly requested.
 - `frontend/index.html` should stay small: sidebar, editor shell, resizer, panel container, external script tags, and the `type="module"` bootstrap.
-- `frontend/js/main.js` fetches HTML partials from `frontend/pages/`, inserts panels into `#panel-container`, moves `#academy-main-view` into the editor area, loads ordered legacy-compatible JS modules, and lazy-loads tab CSS.
+- `frontend/js/main.js` fetches HTML partials from `frontend/pages/`, inserts panels into `#panel-container`, moves `#academy-main-view` into the editor area, and loads ordered legacy-compatible JS modules. The CSS of every tab is in `index.html`, so a tab has its style the first time it opens.
 - Tab markup belongs in `frontend/pages/<tab>.html`. Preserve existing element IDs because the JS modules bind to those IDs directly.
 - JavaScript is split by responsibility:
   - `state.js`: shared globals, constants, wallet kit setup, Academy lesson metadata.
@@ -44,11 +44,14 @@
   - `academy.js`: Academy rendering, progress, video, lesson import, deployment verification.
   - `editor-init.js`: Monaco editor creation and editor resize wiring.
   - `console-utils.js`: contract name extraction, ANSI console rendering, analytics helpers.
+  - `cargo-output.js`: finds errors and warnings in job output, for the console's colours and the marks in the editor.
+  - `ai-markdown.js`: shows the Markdown in the AI assistant's answers.
   - `build-test.js`: compile, test, and Scout audit flows.
   - `explore.js`: contract explorer forms, spec parsing, method invocation.
   - `contract-access.js`: works out from a contract's WASM which functions only read.
   - `contract-errors.js`: what a contract error from the network means, in plain words.
-  - `confirm-dialog.js`: `askToConfirm`, a confirmation in the page's own style.
+  - `confirm-dialog.js`: `askToConfirm`, `askForText` and `showMessage`, dialogs in the page's own style. Use them instead of the browser's `confirm`, `prompt` and `alert`.
+  - `workspace-import.js`: turns files from somewhere else into a workspace.
   - `network-settings.js`: network selection, local network settings, sharing, workspace import helpers.
   - `wallet-deploy.js`: wallet actions, signing, and deploy transaction flow.
   - `app-init.js`: final boot wiring once partials and modules are loaded.

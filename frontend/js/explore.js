@@ -1237,9 +1237,12 @@ function activatePanel(panelId, options = {}) {
     setPanelCollapsed(false, { restoreRatio: shouldRestore });
   }
 
+  const wasActive = panelEl.classList.contains('active');
   document.querySelectorAll('.sidebar-icon').forEach(i => i.classList.remove('active'));
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
 
+  // Another section starts at its top.
+  if (!wasActive) document.getElementById('panel-container').scrollTop = 0;
   panelEl.classList.add('active');
   const panelKey = panelId.replace('-panel', '');
   const sidebarIcon = document.querySelector(`.sidebar-icon[data-panel="${panelKey}"]`);

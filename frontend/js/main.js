@@ -9,22 +9,15 @@ const PAGE_ORDER = [
   'academy',
 ];
 
-const PANEL_CSS = {
-  create: './style/workspace.css?v=0.8.2',
-  settings: './style/settings.css?v=0.8.2',
-  ai: './style/ai.css?v=0.8.2',
-  deploy: './style/deploy.css?v=0.8.2',
-  explore: './style/deploy.css?v=0.8.2',
-  academy: './style/academy.css?v=0.8.2',
-};
-
 const LEGACY_SCRIPTS = [
   './js/state.js?v=0.8.2',
   './js/mcp-setup.js?v=0.8.2',
+  './js/ai-markdown.js?v=0.8.2',
   './js/mcp-merge.js?v=0.8.2',
   './js/workspaces.js?v=0.8.2',
   './js/academy.js?v=0.8.2',
   './js/editor-init.js?v=0.8.2',
+  './js/cargo-output.js?v=0.8.2',
   './js/console-utils.js?v=0.8.2',
   './js/copy-button.js?v=0.8.2',
   './js/allowed-hosts.js?v=0.8.2',
@@ -36,23 +29,11 @@ const LEGACY_SCRIPTS = [
   './js/contract-access.js?v=0.8.2',
   './js/contract-errors.js?v=0.8.2',
   './js/explore.js?v=0.8.2',
+  './js/workspace-import.js?v=0.8.2',
   './js/network-settings.js?v=0.8.2',
   './js/wallet-deploy.js?v=0.8.2',
   './js/app-init.js?v=0.8.2',
 ];
-
-const loadedCss = new Set();
-
-function loadCssForPanel(panelName) {
-  const href = PANEL_CSS[panelName];
-  if (!href || loadedCss.has(href)) return;
-  const link = document.createElement('link');
-  link.rel = 'stylesheet';
-  link.href = href;
-  link.dataset.panelCss = panelName;
-  document.head.appendChild(link);
-  loadedCss.add(href);
-}
 
 async function loadPage(name) {
   const response = await fetch(`./pages/${name}.html?v=0.8.2`);
@@ -95,26 +76,9 @@ async function loadLegacyScripts() {
   }
 }
 
-function wirePanelCssLoading() {
-  loadCssForPanel('create');
-  document.querySelectorAll('.sidebar-icon[data-panel]').forEach((icon) => {
-    icon.addEventListener('click', () => loadCssForPanel(icon.dataset.panel));
-  });
-
-  const originalActivatePanel = window.activatePanel;
-  if (typeof originalActivatePanel === 'function') {
-    window.activatePanel = function activatePanelWithCss(panelId, options = {}) {
-      const panelName = String(panelId || '').replace(/-panel$/, '');
-      loadCssForPanel(panelName);
-      return originalActivatePanel.call(this, panelId, options);
-    };
-  }
-}
-
 try {
   await loadPages();
   await loadLegacyScripts();
-  wirePanelCssLoading();
 } catch (error) {
   console.error(error);
   const panelContainer = document.getElementById('panel-container');

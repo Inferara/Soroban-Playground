@@ -210,6 +210,17 @@ function updateMcpConnectionUi(stateOverride = null, detailOverride = '') {
   if (lastSync) lastSync.textContent = formatMcpTime(mcpLastSyncAt);
 }
 
+// The key is hidden until the user asks to see it, so it isn't in a screenshot or a shared screen by
+// accident. Copying always copies the real text.
+let mcpKeyShown = false;
+let mcpCommandText = '';
+
+function mcpTextToCopy(targetId) {
+  if (targetId === 'mcp-api-key') return getMcpApiKey();
+  if (targetId === 'mcp-command') return mcpCommandText;
+  return document.getElementById(targetId)?.textContent ?? '';
+}
+
 // Shows what to paste into the AI client. The package's address changes when the package does, so it
 // comes from the server (mcpPackagePath). Without it, or a key, there's nothing to copy.
 function updateMcpCommand(apiKey) {
@@ -219,8 +230,11 @@ function updateMcpCommand(apiKey) {
   const windows = document.getElementById('mcp-system')?.value === 'windows';
   const ready = Boolean(apiKey && mcpPackagePath);
   let text;
+  mcpCommandText = '';
   if (ready) {
-    text = mcpSetupText(client, { windows, origin: window.location.origin, packagePath: mcpPackagePath, apiKey });
+    const textWithKey = (key) => mcpSetupText(client, { windows, origin: window.location.origin, packagePath: mcpPackagePath, apiKey: key });
+    mcpCommandText = textWithKey(apiKey);
+    text = mcpKeyShown ? mcpCommandText : textWithKey('HIDDENKEY').replace('HIDDENKEY', '•'.repeat(8));
   } else if (!apiKey) {
     text = 'Generate a key first (step 1).';
   } else {
@@ -239,7 +253,17 @@ function updateMcpCommand(apiKey) {
 function refreshMcpSettingsUi() {
   const keyInput = document.getElementById('mcp-api-key');
   const key = getMcpApiKey();
-  if (keyInput) keyInput.value = key;
+  if (keyInput) keyInput.value = mcpKeyShown ? key : '•'.repeat(Math.min(key.length, 32));
+  const showButton = document.getElementById('show-mcp-key');
+  if (showButton) {
+    const label = mcpKeyShown ? 'Hide the key' : 'Show the key';
+    showButton.disabled = !key;
+    showButton.title = label;
+    showButton.setAttribute('aria-label', label);
+    showButton.querySelector('i').className = mcpKeyShown ? 'fas fa-eye-slash' : 'fas fa-eye';
+  }
+  const copyKey = document.querySelector('[data-copy-target="mcp-api-key"]');
+  if (copyKey) copyKey.disabled = !key;
   updateMcpConnectionUi();
   if (!key) {
     setMcpStatus('Generate a key to expose this browser session to MCP clients.');
@@ -267,6 +291,11 @@ function setupMcpSettings() {
     refreshMcpSettingsUi();
   });
 
+  document.getElementById('show-mcp-key')?.addEventListener('click', () => {
+    mcpKeyShown = !mcpKeyShown;
+    refreshMcpSettingsUi();
+  });
+
   const generateButton = document.getElementById('generate-mcp-key');
   if (generateButton) {
     generateButton.addEventListener('click', () => {
@@ -282,8 +311,7 @@ function setupMcpSettings() {
 
   document.querySelectorAll('.ai-copy-button[data-copy-target]').forEach((button) => {
     button.addEventListener('click', async () => {
-      const target = document.getElementById(button.dataset.copyTarget);
-      const value = target?.value ?? target?.textContent ?? '';
+      const value = mcpTextToCopy(button.dataset.copyTarget);
       if (!value.trim()) return;
       try {
         await navigator.clipboard.writeText(value);
@@ -334,6 +362,7 @@ function appendAiTerminalLine(text, className = 'system') {
 // The assistant's answer, or why there is none, with a button to copy it.
 function appendAiTerminalAnswer(text, className) {
   const line = appendAiTerminalLine(text, `${className} copyable`);
+  if (className === 'assistant') line?.replaceChildren(renderMarkdown(text));
   line?.appendChild(createCopyButton(() => text, 'Copy the message'));
 }
 
@@ -1104,6 +1133,7 @@ function switchToFile(fileName) {
 
   const language = getLanguageFromFileName(fileName);
   monaco.editor.setModelLanguage(editor.getModel(), language);
+  markProblemsInOpenFile();
   updateActiveTab();
   persistWorkspaceState();
   setTimeout(() => checkMenuOverflow(), 10);
@@ -1345,20 +1375,35 @@ function setActiveWorkspace(workspaceId, options = {}) {
   refreshWorkspaceEditor({ preferredFile: options.preferredFile });
 }
 
-function createNewFile(fileName, content = '') {
-  let normalizedPath;
+// What is wrong with a new file's path, or ''.
+function newFilePathProblem(path) {
+  if (!path) return 'Enter a file path.';
   try {
-    normalizedPath = normalizeFilePath(fileName);
+    return files.hasOwnProperty(normalizeFilePath(path)) ? 'This workspace already has that file.' : '';
   } catch (error) {
-    alert(error.message || 'Invalid file path.');
+    return error.message || "That isn't a valid file path.";
+  }
+}
+
+async function askForNewFile() {
+  const workspaceId = activeWorkspaceId;
+  const path = await askForText({
+    title: 'New file',
+    label: 'File path',
+    hint: 'For example: src/lib.rs, src/utils.rs or shop/lib.rs',
+    confirmLabel: 'Create',
+    check: newFilePathProblem,
+  });
+  if (path && workspaceId === activeWorkspaceId) createNewFile(path);
+}
+
+function createNewFile(fileName, content = '') {
+  const problem = newFilePathProblem(fileName);
+  if (problem) {
+    setWorkspaceStatus(problem, true);
     return;
   }
-
-  if (files.hasOwnProperty(normalizedPath)) {
-    alert('File already exists in this workspace.');
-    return;
-  }
-
+  const normalizedPath = normalizeFilePath(fileName);
   const workspace = getActiveWorkspace();
   if (!workspace) return;
 
@@ -1402,9 +1447,12 @@ async function deleteWorkspace(workspaceId) {
   const workspace = workspaces.find((item) => item.id === workspaceId);
   if (!workspace) return;
 
-  if (!confirm(`Delete workspace "${workspace.name}"? This cannot be undone.`)) {
-    return;
-  }
+  const confirmed = await askToConfirm({
+    title: `Delete the workspace "${workspace.name}"?`,
+    message: "All its files are deleted. This can't be undone.",
+    confirmLabel: 'Delete workspace',
+  });
+  if (!confirmed) return;
 
   if (workspaces.length === 1) {
     const replacement = await createDefaultWorkspace();
@@ -1533,23 +1581,26 @@ function closeTab(fileName) {
   renderWorkspaceManager();
 }
 
-function deleteFile(fileName) {
+async function deleteFile(fileName) {
   if (fileName === 'Cargo.toml') {
-    alert('Cannot delete Cargo.toml. The project manifest is required.');
+    setWorkspaceStatus("Cargo.toml can't be deleted: every project needs it.", true);
     return;
   }
 
   if (Object.keys(files).length <= 1) {
-    alert('Cannot delete the last file in the workspace.');
+    setWorkspaceStatus("A workspace's last file can't be deleted.", true);
     return;
   }
 
-  if (!confirm(`Delete "${fileName}" from this workspace?`)) {
-    return;
-  }
-
+  const workspaceId = activeWorkspaceId;
+  const confirmed = await askToConfirm({
+    title: `Delete ${fileName}?`,
+    message: "This can't be undone.",
+    confirmLabel: 'Delete file',
+  });
+  // An agent can have changed the workspace in the meantime.
   const workspace = getActiveWorkspace();
-  if (!workspace) return;
+  if (!confirmed || !workspace || workspaceId !== activeWorkspaceId || !files.hasOwnProperty(fileName)) return;
 
   // Close the tab if open
   if (openTabs.has(fileName)) {
@@ -1568,27 +1619,21 @@ function deleteFile(fileName) {
   refreshWorkspaceEditor({ preferredFile: workspace.lastOpenFile });
 }
 
-function renameFile(oldPath) {
-  const newName = prompt('Rename file to:', oldPath);
-  if (!newName || newName.trim() === oldPath) return;
-
-  let normalizedPath;
-  try {
-    normalizedPath = normalizeFilePath(newName.trim());
-  } catch (error) {
-    alert(error.message || 'Invalid file path.');
-    return;
-  }
-
-  if (normalizedPath === oldPath) return;
-
-  if (files.hasOwnProperty(normalizedPath)) {
-    alert('A file with that name already exists.');
-    return;
-  }
-
+async function renameFile(oldPath) {
+  const workspaceId = activeWorkspaceId;
+  const newName = await askForText({
+    title: `Rename ${oldPath}`,
+    label: 'New path',
+    value: oldPath,
+    confirmLabel: 'Rename',
+    check: (path) => (path === oldPath ? '' : newFilePathProblem(path)),
+  });
+  // An agent can have changed the workspace in the meantime.
   const workspace = getActiveWorkspace();
-  if (!workspace) return;
+  if (!newName || !workspace || workspaceId !== activeWorkspaceId || !files.hasOwnProperty(oldPath)) return;
+
+  const normalizedPath = normalizeFilePath(newName);
+  if (normalizedPath === oldPath || files.hasOwnProperty(normalizedPath)) return;
 
   const content = files[oldPath];
   delete files[oldPath];
@@ -1870,12 +1915,7 @@ function initializeTabs(options = {}) {
   if (!tabsInitialized) {
     const addButton = document.getElementById('add-tab');
     if (addButton) {
-      addButton.addEventListener('click', () => {
-        const fileName = prompt('Enter a file path (for example: src/lib.rs, src/utils.rs, shop/lib.rs):');
-        if (fileName && fileName.trim()) {
-          createNewFile(fileName.trim());
-        }
-      });
+      addButton.addEventListener('click', askForNewFile);
     }
     tabsInitialized = true;
   }

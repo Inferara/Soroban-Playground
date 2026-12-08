@@ -4,10 +4,20 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Stellar Security Portal IDE</title>
-    <script src="./vendor/stellar-sdk/stellar-sdk.min.js?v=0.8.2"></script>
-    <script src="./vendor/wallet-kit/wallet-kit-bundle.umd.js?v=0.8.2"></script>
+    <link rel="preload" href="./vendor/fontawesome/webfonts/fa-solid-900.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="./vendor/fontawesome/css/all.min.css?v=0.8.2" />
     <link rel="stylesheet" href="./style/style.css?v=0.8.2" />
+    <link rel="stylesheet" href="./style/workspace.css?v=0.8.2" />
+    <link rel="stylesheet" href="./style/settings.css?v=0.8.2" />
+    <link rel="stylesheet" href="./style/ai.css?v=0.8.2" />
+    <link rel="stylesheet" href="./style/deploy.css?v=0.8.2" />
+    <link rel="stylesheet" href="./style/academy.css?v=0.8.2" />
+    <!-- Deferred, so the page shows before they arrive. In this order: loader.js would keep the
+         others from making their globals. -->
+    <script defer src="./vendor/stellar-sdk/stellar-sdk.min.js?v=0.8.2"></script>
+    <script defer src="./vendor/wallet-kit/wallet-kit-bundle.umd.js?v=0.8.2"></script>
+    <script defer src="./vendor/fflate/index.js?v=0.8.2"></script>
+    <script defer src="./vendor/monaco-editor/vs/loader.js?v=0.8.2"></script>
   </head>
   <body>
     <div class="container">
@@ -69,10 +79,10 @@
               <a href="https://stellarsecurityportal.com/vulnerabilities" target="_blank" rel="noopener">VULNERABILITIES</a>
               <a href="https://stellarsecurityportal.com/reports" target="_blank" rel="noopener">REPORTS</a>
               <a href="https://stellarsecurityportal.com/dev-tools" target="_blank" rel="noopener" title="Decompiler and contract tools on the portal">DEV TOOLS</a>
-              <span class="menu-separator">-</span>
-              <a href="https://lab.stellar.org/" target="_blank" rel="noopener">LAB</a>
-              <a href="https://stellar.expert/" target="_blank" rel="noopener">EXPLORER</a>
-              <a href="https://developers.stellar.org/" target="_blank" rel="noopener">DOCS</a>
+              <span class="menu-separator menu-stellar">-</span>
+              <a class="menu-stellar" href="https://lab.stellar.org/" target="_blank" rel="noopener">LAB</a>
+              <a class="menu-stellar" href="https://stellar.expert/" target="_blank" rel="noopener">EXPLORER</a>
+              <a class="menu-stellar" href="https://developers.stellar.org/" target="_blank" rel="noopener">DOCS</a>
               <span class="menu-separator">-</span>
               <button id="theme-toggle" class="theme-toggle" type="button" title="Switch to light mode" aria-label="Switch to light mode" aria-pressed="false">
                 <i class="fa-solid fa-sun" aria-hidden="true"></i>
@@ -97,8 +107,6 @@
       </div> <!-- end main-content -->
     </div> <!-- end container -->
 
-    <script src="./vendor/fflate/index.js?v=0.8.2"></script>
-    <script src="./vendor/monaco-editor/vs/loader.js?v=0.8.2"></script>
     <script type="module" src="./js/main.js?v=0.8.2"></script>
   </body>
 </html>

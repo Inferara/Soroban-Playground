@@ -42,6 +42,8 @@
   --console-bg: #000000;
   --console-text: #00cc00;
   --console-link: #00ff00;
+  --console-error: #ff7b7b;
+  --console-warning: #ffc857;
   --method-border: rgba(255, 255, 255, 0.08);
   --method-box-bg: linear-gradient(135deg, rgba(var(--accent-rgb), 0.08), rgba(0, 0, 0, 0) 45%);
   --method-box-shadow: 0 10px 24px rgba(0, 0, 0, 0.25);
@@ -97,6 +99,8 @@ body[data-theme="light"] {
   --console-bg: #f7f9fc;
   --console-text: #176b34;
   --console-link: #1b61cf;
+  --console-error: #b3261e;
+  --console-warning: #8a5a00;
   --method-border: rgba(20, 20, 50, 0.10);
   --method-box-bg: linear-gradient(135deg, rgba(var(--accent-rgb), 0.1), rgba(255, 255, 255, 0) 55%);
   --method-box-shadow: 0 10px 24px rgba(148, 163, 184, 0.16);
@@ -133,6 +137,11 @@ body[data-theme="light"] {
 
 a {
   color: var(--accent-color);
+}
+
+/* Also for elements whose own style sets a display. */
+[hidden] {
+  display: none !important;
 }
 
 * {
@@ -787,6 +796,31 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.confirm-dialog label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.confirm-dialog input {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0 0 8px;
+}
+
+.confirm-dialog .confirm-dialog-hint,
+.confirm-dialog .confirm-dialog-problem {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.confirm-dialog .confirm-dialog-problem {
+  min-height: 1.45em;
+  color: var(--danger-color);
+}
+
 .confirm-dialog-buttons {
   display: flex;
   justify-content: flex-end;
@@ -844,6 +878,14 @@ h1 {
   white-space: pre;
 }
 
+.console .console-line.error {
+  color: var(--console-error);
+}
+
+.console .console-line.warning {
+  color: var(--console-warning);
+}
+
 .console a {
   color: var(--console-link);
 }
@@ -890,6 +932,20 @@ h1 {
   display: none;
 }
 /* Mobile */
+/* The editor tabs need the room more than the links do. */
+@media (max-width: 1280px) {
+  #header-menu .menu-stellar {
+    display: none;
+  }
+}
+
+@media (max-width: 1100px) {
+  #header-menu a:not(.header-brand-link),
+  #header-menu .menu-separator {
+    display: none;
+  }
+}
+
 @media (max-width: 768px) {
   #header-menu {
     display: none;
@@ -918,4 +974,19 @@ h1 {
 
 .portal-related a {
   color: var(--accent-color);
+}
+
+/* What just happened, under the thing it happened to: in Create, AI and Settings. */
+.settings-status {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.settings-status.error {
+  color: var(--danger-color);
+}
+
+.settings-status.success {
+  color: var(--success-color);
 }

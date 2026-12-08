@@ -174,10 +174,23 @@ async function fundAddressOnNetwork(pubKey, networkName) {
 }
 
 async function resetCode() {
-  if (confirm(`Are you sure you want reset the editor and lose all code changes and local wallets?`)) {
-    localStorage.clear();
-    window.location = "/";
-  }
+  const secret = localStorage.getItem('secretKey');
+  const confirmed = await askToConfirm({
+    title: 'Reset the editor?',
+    message: "Everything this IDE keeps in this browser is deleted. This can't be undone. You stay signed in.",
+    details: [
+      ['Workspaces', 'All of them, with their code'],
+      ...(secret ? [['Wallet', "The one kept in this browser, with its secret key. If you haven't saved a copy, it's lost forever."]] : []),
+      ['Academy', 'Your progress'],
+      ...(getMcpApiKey() ? [['MCP', 'The key. Your AI clients need the new one.']] : []),
+      ['Settings', 'Network and theme'],
+    ],
+    confirmLabel: 'Delete everything',
+    reveal: secret ? { buttonLabel: 'Export key first', label: 'Secret key', value: secret } : null,
+  });
+  if (!confirmed) return;
+  localStorage.clear();
+  window.location = "/";
 }
 
 function normalizeIntegerInput(value, type) {
@@ -434,14 +447,13 @@ function toRawUrl(url) {
 }
 
 function deriveWorkspaceNameFromPath(path, fallback = 'Workspace') {
-  const parts = String(path || '').split('/').filter(Boolean);
-  return sanitizeWorkspaceName(parts[parts.length - 1] || fallback);
+  return sanitizeWorkspaceName(nameForImportedPath(path) || fallback);
 }
 
 function fileEntriesToWorkspaceFiles(fileEntries) {
   const workspaceFiles = {};
   fileEntries.forEach(({ path, content }) => {
-    if (!shouldImportWorkspaceFile(path)) return;
+    if (content === null || !shouldImportWorkspaceFile(path)) return;
     workspaceFiles[path] = content;
   });
   return workspaceFiles;
@@ -473,6 +485,11 @@ function stripCommonLeadingDirectory(fileEntries) {
   }));
 }
 
+// Null if it isn't a text file.
+async function readTextFile(file) {
+  return textFromBytes(new Uint8Array(await file.arrayBuffer()));
+}
+
 async function readFileSelection(fileList) {
   const entries = [];
   for (const file of Array.from(fileList || [])) {
@@ -480,7 +497,7 @@ async function readFileSelection(fileList) {
     const filePath = normalizeFilePath(file.webkitRelativePath || file.name);
     entries.push({
       path: filePath,
-      content: await file.text(),
+      content: await readTextFile(file),
     });
   }
   return stripCommonLeadingDirectory(entries);
@@ -514,7 +531,7 @@ async function readDroppedEntry(entry, prefix = '') {
     const file = await readEntryFile(entry);
     return [{
       path: normalizeFilePath(`${prefix}${entry.name}`),
-      content: await file.text(),
+      content: await readTextFile(file),
     }];
   }
 
@@ -548,9 +565,14 @@ async function collectDroppedWorkspaceFiles(dataTransfer) {
 }
 
 async function importFileEntriesIntoActiveWorkspace(fileEntries) {
-  const workspaceFiles = fileEntriesToWorkspaceFiles(stripCommonLeadingDirectory(fileEntries));
+  const entries = stripCommonLeadingDirectory(fileEntries);
+  const skipped = skippedFilesMessage(entries.filter((entry) => entry.content === null).map((entry) => entry.path));
+  const workspaceFiles = fileEntriesToWorkspaceFiles(entries);
+  if (skipped && !Object.keys(workspaceFiles).length) {
+    throw new Error(skipped);
+  }
   mergeFilesIntoActiveWorkspace(workspaceFiles);
-  setWorkspaceStatus(`Imported ${Object.keys(workspaceFiles).length} file(s) into the active workspace.`);
+  setWorkspaceStatus(`Imported ${Object.keys(workspaceFiles).length} file(s) into the active workspace. ${skipped}`.trim());
 }
 
 function downloadBlob(blob, fileName) {
@@ -595,6 +617,7 @@ async function uploadWorkspaceZip(file) {
   const unzipped = window.fflate.unzipSync(new Uint8Array(buffer));
 
   const importedFiles = {};
+  const skipped = [];
   Object.entries(unzipped).forEach(([path, data]) => {
     // Skip directories (empty entries ending with /) and hidden/system files
     if (path.endsWith('/') || path.startsWith('__MACOSX') || path.startsWith('.')) return;
@@ -602,7 +625,11 @@ async function uploadWorkspaceZip(file) {
 
     // Strip a single common root directory prefix if every entry shares one
     let cleanPath = path;
-    const content = window.fflate.strFromU8(data);
+    const content = textFromBytes(data);
+    if (content === null) {
+      skipped.push(path);
+      return;
+    }
     importedFiles[cleanPath] = content;
   });
 
@@ -625,7 +652,7 @@ async function uploadWorkspaceZip(file) {
 
   const name = file.name.replace(/\.zip$/i, '') || 'Imported Workspace';
   await createWorkspace(name, finalFiles, { type: 'zip' });
-  setWorkspaceStatus(`Imported "${name}" from ZIP (${Object.keys(finalFiles).length} files).`);
+  setWorkspaceStatus(`Imported "${name}" from ZIP (${Object.keys(finalFiles).length} files). ${skippedFilesMessage(skipped)}`.trim());
 }
 
 function encodeGithubContentPath(path) {
@@ -650,7 +677,7 @@ async function fetchGithubFileText(downloadUrl) {
   if (!response.ok) {
     throw new Error(`Failed to fetch GitHub file (${response.status}).`);
   }
-  return response.text();
+  return textFromBytes(new Uint8Array(await response.arrayBuffer()));
 }
 
 function parseGithubWorkspaceUrl(url) {
@@ -696,7 +723,8 @@ async function fetchGithubWorkspaceFiles(owner, repo, ref, rootPath = '') {
         } else if (item.type === 'file' && item.download_url) {
           const relativePath = rootPath ? item.path.slice(rootPath.length).replace(/^\/+/, '') : item.path;
           if (!shouldImportWorkspaceFile(relativePath || item.name)) continue;
-          workspaceFiles[normalizeFilePath(relativePath || item.name)] = await fetchGithubFileText(item.download_url);
+          const content = await fetchGithubFileText(item.download_url);
+          if (content !== null) workspaceFiles[normalizeFilePath(relativePath || item.name)] = content;
         }
       }
       return;
@@ -707,7 +735,28 @@ async function fetchGithubWorkspaceFiles(owner, repo, ref, rootPath = '') {
         ? currentPath.slice(rootPath.length).replace(/^\/+/, '')
         : currentPath || payload.name;
       if (!shouldImportWorkspaceFile(relativePath || payload.name)) return;
-      workspaceFiles[normalizeFilePath(relativePath || payload.name)] = await fetchGithubFileText(payload.download_url);
+      const content = await fetchGithubFileText(payload.download_url);
+      if (content === null) return;
+      workspaceFiles[normalizeFilePath(relativePath || payload.name)] = content;
+      await addModulesOf(content);
+    }
+  }
+
+  // A single file can be one of several: `mod test;` is in test.rs beside it.
+  async function addModulesOf(code) {
+    const wanted = modulesOfRustFile(code).map((name) => `${name}.rs`);
+    if (!wanted.length) return;
+    const folder = rootPath.split('/').slice(0, -1).join('/');
+    const suffix = folder ? `/${encodeGithubContentPath(folder)}` : '';
+    try {
+      const items = await fetchGithubApiJson(`https://api.github.com/repos/${owner}/${repo}/contents${suffix}?ref=${encodeURIComponent(ref)}`);
+      for (const item of items) {
+        if (item.type !== 'file' || !wanted.includes(item.name)) continue;
+        const content = await fetchGithubFileText(item.download_url);
+        if (content !== null) workspaceFiles[item.name] = content;
+      }
+    } catch (error) {
+      console.warn('The modules of the imported file could not be fetched', error);
     }
   }
 
@@ -739,16 +788,12 @@ async function loadWorkspaceFromGithub(url, options = {}) {
   }
 
   if (!importedFiles['Cargo.toml']) {
-    const fallbackWorkspace = await loadDefaultFiles();
-    const importedMainPath = getMainSourcePath(importedFiles);
-    const fallbackMainPath = getMainSourcePath(fallbackWorkspace) || 'src/lib.rs';
-    if (importedMainPath) {
-      fallbackWorkspace[fallbackMainPath] = importedFiles[importedMainPath];
-    }
-    importedFiles = {
-      ...fallbackWorkspace,
-      ...importedFiles,
-    };
+    // A file called lib.rs is the contract; otherwise the first one is, as the modules it names
+    // come after it.
+    const mainPath = importedFiles['lib.rs'] !== undefined || parsed.type !== 'blob'
+      ? getMainSourcePath(importedFiles)
+      : Object.keys(importedFiles)[0];
+    importedFiles = projectFromImportedFiles(importedFiles, await loadDefaultFiles(), mainPath);
   }
 
   if (options.createNew === false) {
@@ -778,19 +823,19 @@ async function loadWorkspaceFromUrl(url, options = {}) {
   }
 
   const code = await response.text();
-  const importedFiles = await loadDefaultFiles();
-  const mainSourcePath = getMainSourcePath(importedFiles) || 'src/lib.rs';
-  importedFiles[mainSourcePath] = code;
+  const mainSourcePath = 'src/lib.rs';
+  const importedFiles = projectFromImportedFiles({ [mainSourcePath]: code }, await loadDefaultFiles(), mainSourcePath);
+  const workspaceName = sanitizeWorkspaceName(nameForImportedUrl(fixedCodeUrl) || 'Imported Workspace');
 
   if (options.createNew === false) {
     replaceActiveWorkspaceFiles(importedFiles, {
-      name: deriveWorkspaceNameFromPath(fixedCodeUrl, 'Imported Workspace'),
+      name: workspaceName,
       preferredFile: mainSourcePath,
       source: { type: 'url', url },
     });
   } else {
     await createWorkspace(
-      deriveWorkspaceNameFromPath(fixedCodeUrl, 'Imported Workspace'),
+      workspaceName,
       importedFiles,
       { type: 'url', url }
     );

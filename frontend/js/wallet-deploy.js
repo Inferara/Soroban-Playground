@@ -22,7 +22,7 @@ async function disconnectBrowserWallet() {
     await StellarWalletsKit.disconnect();
   } catch (err) {
     console.error(err);
-    alert('Your browser wallet is still connected. Disconnect it in the wallet.');
+    await showMessage('Your browser wallet is still connected', 'Disconnect it in the wallet.');
     return false;
   }
   walletKitAddress = null;
@@ -79,15 +79,16 @@ document.querySelectorAll('.wallet-generate').forEach(button => {
 
 document.querySelectorAll('.wallet-load-secret').forEach(button => {
   button.addEventListener('click', async () => {
-    const secretKey = prompt('Enter a secret key (do not use in production): ');
+    const secretKey = await askForText({
+      title: 'Import a wallet',
+      label: 'Secret key',
+      hint: "It's kept in this browser, so don't use a wallet with real funds.",
+      confirmLabel: 'Import',
+      secret: true,
+      check: (text) => (StellarSdk.StrKey.isValidEd25519SecretSeed(text) ? '' : "That isn't a valid secret key."),
+    });
     if (!secretKey) return;
-    let imported;
-    try {
-      imported = StellarSdk.Keypair.fromSecret(secretKey.trim());
-    } catch (err) {
-      alert("That isn't a valid secret key.");
-      return;
-    }
+    const imported = StellarSdk.Keypair.fromSecret(secretKey);
     if (!await mayReplaceLocalWallet(imported.secret())) return;
     await switchToLocalWallet(imported);
   });
@@ -96,7 +97,7 @@ document.querySelectorAll('.wallet-load-secret').forEach(button => {
 document.querySelectorAll('.wallet-export-keys').forEach(button => {
   button.addEventListener('click', async () => {
     const secretKey = localStorage.getItem('secretKey');
-    if (!secretKey) return alert('No secret key found');
+    if (!secretKey) return showMessage('No secret key found');
     if (walletKitAddress && !keypair) return;
     keypair = StellarSdk.Keypair.fromSecret(secretKey);
     publicKey = keypair.publicKey();
@@ -108,7 +109,7 @@ document.querySelectorAll('.wallet-export-keys').forEach(button => {
 document.querySelectorAll('.wallet-fund').forEach(button => {
   button.addEventListener('click', async () => {
     if (!publicKey) {
-      alert('Connect a wallet first.');
+      await showMessage('Connect a wallet first');
       return;
     }
     showFundingStatus(20000);

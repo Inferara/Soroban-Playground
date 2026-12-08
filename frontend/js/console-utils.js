@@ -203,11 +203,16 @@ function appendAnsiText(state, text) {
   const styleCss = ansiStyleToCss(state.style);
   const last = state.pre.lastChild;
 
+  // Plain text: a line that starts an error or a warning gets its colour.
   if (!styleCss) {
-    if (last && last.nodeType === Node.TEXT_NODE) {
-      last.nodeValue += text;
-    } else {
-      state.pre.appendChild(document.createTextNode(text));
+    for (const piece of text.split(/(?<=\n)/)) {
+      let line = state.pre.lastChild;
+      if (!line || line.dataset.ansiCss || line.textContent.endsWith('\n')) {
+        line = document.createElement('span');
+        state.pre.appendChild(line);
+      }
+      line.textContent += piece;
+      line.className = `console-line ${outputLineKind(line.textContent)}`.trim();
     }
     return;
   }
