@@ -11,9 +11,9 @@ function mcpSetupText(client, { windows, origin, packagePath, apiKey }) {
 
   if (client === 'claude-code') {
     // --env takes every word up to the next option, so the name can't follow it directly. Windows
-    // PowerShell drops a bare --.
+    // PowerShell drops a bare --, and Command Prompt only knows double quotes.
     const vars = Object.entries(env).map(([name, value]) => `--env ${shellWord(`${name}=${value}`, windows)}`).join(' ');
-    return `claude mcp add ${vars} --scope user soropg ${windows ? "'--'" : '--'} ${[command, ...args].join(' ')}`;
+    return `claude mcp add ${vars} --scope user soropg ${windows ? '"--"' : '--'} ${[command, ...args].join(' ')}`;
   }
   if (client === 'codex') {
     const vars = Object.entries(env).map(([name, value]) => `${name} = ${JSON.stringify(value)}`).join(', ');
@@ -36,7 +36,7 @@ function shellWord(word, windows) {
 
 // Where that text goes.
 function mcpSetupHint(client, windows) {
-  if (client === 'claude-code') return windows ? 'Run this in PowerShell:' : 'Run this in a terminal:';
+  if (client === 'claude-code') return windows ? 'Run this in PowerShell or Command Prompt:' : 'Run this in a terminal:';
   if (client === 'codex') return windows ? 'Add this to %USERPROFILE%\\.codex\\config.toml:' : 'Add this to ~/.codex/config.toml:';
   return "Add this to your client's MCP config:";
 }

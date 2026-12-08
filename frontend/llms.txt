@@ -78,7 +78,7 @@ claude mcp add --env SOROPG_API_URL=https://your-ide-address \
   --scope user soropg -- npx -y --allow-remote=root --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
 ```
 
-On Windows, start it through `cmd`: `"command": "cmd", "args": ["/c", "npx", "-y", "--allow-remote=root", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]`. In PowerShell, quote the `--` of `claude mcp add` as `'--'`.
+On Windows, start it through `cmd`: `"command": "cmd", "args": ["/c", "npx", "-y", "--allow-remote=root", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]`. Quote the `--` of `claude mcp add` as `"--"`: PowerShell drops a bare one.
 
 Codex `~/.codex/config.toml` example:
 
