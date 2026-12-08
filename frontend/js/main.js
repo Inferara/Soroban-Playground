@@ -35,6 +35,7 @@ const LEGACY_SCRIPTS = [
   './js/build-test.js?v=0.8.2',
   './js/contract-access.js?v=0.8.2',
   './js/explore.js?v=0.8.2',
+  './js/workspace-import.js?v=0.8.2',
   './js/network-settings.js?v=0.8.2',
   './js/wallet-deploy.js?v=0.8.2',
   './js/app-init.js?v=0.8.2',
