@@ -372,7 +372,7 @@
 
 .academy-course-actions {
   display: grid;
-  grid-template-columns: repeat(5, minmax(135px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
   gap: 8px;
   margin: 16px 0;
 }
@@ -418,9 +418,7 @@
 .academy-tool-link small {
   display: block;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 .academy-tool-button small,
@@ -652,10 +650,6 @@
   .academy-course-grid,
   .academy-course-body {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .academy-course-actions {
-    grid-template-columns: repeat(2, minmax(150px, 1fr));
   }
 }
 

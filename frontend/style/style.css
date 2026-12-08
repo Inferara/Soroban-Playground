@@ -895,6 +895,20 @@ h1 {
   display: none;
 }
 /* Mobile */
+/* The editor tabs need the room more than the links do. */
+@media (max-width: 1280px) {
+  #header-menu .menu-stellar {
+    display: none;
+  }
+}
+
+@media (max-width: 1100px) {
+  #header-menu a:not(.header-brand-link),
+  #header-menu .menu-separator {
+    display: none;
+  }
+}
+
 @media (max-width: 768px) {
   #header-menu {
     display: none;

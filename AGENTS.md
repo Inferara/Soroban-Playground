@@ -36,7 +36,7 @@
 ## Frontend Architecture
 - The app remains a static SPA served by Actix from `./frontend`; do not add React, Vite, Webpack, or another build step unless explicitly requested.
 - `frontend/index.html` should stay small: sidebar, editor shell, resizer, panel container, external script tags, and the `type="module"` bootstrap.
-- `frontend/js/main.js` fetches HTML partials from `frontend/pages/`, inserts panels into `#panel-container`, moves `#academy-main-view` into the editor area, loads ordered legacy-compatible JS modules, and lazy-loads tab CSS.
+- `frontend/js/main.js` fetches HTML partials from `frontend/pages/`, inserts panels into `#panel-container`, moves `#academy-main-view` into the editor area, and loads ordered legacy-compatible JS modules. The CSS of every tab is in `index.html`, so a tab has its style the first time it opens.
 - Tab markup belongs in `frontend/pages/<tab>.html`. Preserve existing element IDs because the JS modules bind to those IDs directly.
 - JavaScript is split by responsibility:
   - `state.js`: shared globals, constants, wallet kit setup, Academy lesson metadata.
