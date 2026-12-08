@@ -22,6 +22,8 @@ For each method, SoroPG renders input fields based on the contract spec. Enter a
 
 Read-only simulations can return without submitting a transaction. State-changing calls require a connected or generated wallet and a signed transaction.
 
+Each function is labelled **Read** (only reads, nothing is signed), **Write** (can send a transaction) or **May write** (runs other contracts, so it may send one). Before a generated or imported wallet signs a call, the IDE shows the network, function, arguments and highest fee and asks you to confirm. An extension wallet asks in its own window.
+
 ## Input formats
 
 Use plain values for simple types such as strings, symbols, booleans, and integers. For complex values such as vectors, maps, tuples, options, results, bytes, and addresses, follow the field hint shown in the method form.

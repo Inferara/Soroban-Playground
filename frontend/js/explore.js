@@ -1,4 +1,4 @@
-function renderContractForm(contractId, interfaceString, divId = 'explore-form') {
+function renderContractForm(contractId, interfaceString, access, divId = 'explore-form') {
   const container = document.getElementById(divId);
   container.innerHTML = '';
   const methodRegex = /fn\s+(\w+)\s*\(\s*env:[^)]*?\)\s*(->\s*[^;{]+)?;?/g;
@@ -33,6 +33,7 @@ function renderContractForm(contractId, interfaceString, divId = 'explore-form')
     left.classList.add('method-left');
     const title = document.createElement('h3');
     title.textContent = methodName;
+    addAccessLabel(title, access?.(methodName));
     const button = document.createElement('button');
     button.classList.add('method-call-button');
     button.innerHTML = '<i class="fas fa-paper-plane"></i>';
@@ -87,59 +88,18 @@ function renderContractForm(contractId, interfaceString, divId = 'explore-form')
     const consoleDiv = document.createElement('div');
     consoleDiv.classList.add('console');
     right.appendChild(consoleDiv);
-    button.addEventListener('click', async () => {
-      try {
-        const contract = new StellarSdk.Contract(contractId);
-        const convertedArgs = [];
-        args.forEach(arg => {
-          const value = document.getElementById(`${methodName}-${arg.name}`).value.trim();
-          convertedArgs.push(toScVal(value, arg.type.toLowerCase()));
-        });
-        const sourceAccount = await loadSourceAccount(publicKey);
-        const op = contract.call(methodName, ...convertedArgs);
-        const tx = new StellarSdk.TransactionBuilder(sourceAccount, {
-          fee: StellarSdk.BASE_FEE,
-          networkPassphrase,
-        })
-          .addOperation(op)
-          .setTimeout(30)
-          .build();
-        const simulationResult = await rpc.simulateTransaction(tx);
-        if (simulationResult.error) {
-          throw new Error(simulationResult.error);
-        }
-        if (isReadOnlySimulation(simulationResult)) {
-          const decoded = StellarSdk.scValToNative(simulationResult.result?.retval);
-          const safeDecoded = JSON.parse(JSON.stringify(decoded, (key, value) =>
-            typeof value === "bigint" ? value.toString() : value
-          ));
-          const output = typeof safeDecoded === 'string'
-            ? safeDecoded
-            : JSON.stringify(safeDecoded, null, 2);
-          const pre = document.createElement('pre');
-          pre.textContent = output;
-          consoleDiv.innerHTML = '';
-          consoleDiv.appendChild(pre);
-        } else {
-          const preparedTx = StellarSdk.rpc.assembleTransaction(tx, simulationResult).build();
-          const signedTx = await signTransaction(preparedTx);
-          if (!signedTx) {
-            throw new Error('Transaction was not signed.');
-          }
-          const response = await rpc.sendTransaction(signedTx);
-          const hash = response.hash;
-          if (response.status === 'ERROR') {
-            console.error('Transaction rejected', response);
-            renderMethodConsoleError(consoleDiv, 'Transaction rejected by RPC. Check console for details.');
-            return;
-          }
-          await pollTransactionResult(hash, methodName, consoleDiv, null);
-        }
-      } catch (err) {
-        renderMethodConsoleError(consoleDiv, err?.message || err);
-        console.error(err);
-      }
-    });
+    button.addEventListener('click', () => callContractMethod({
+      contractId,
+      methodName,
+      button,
+      consoleDiv,
+      spec: null,
+      readArgs: () => args.map((arg) => ({
+        name: arg.name,
+        typed: document.getElementById(`${methodName}-${arg.name}`).value.trim(),
+      })),
+      toScVals: (typedArgs) => typedArgs.map((arg, index) => toScVal(arg.typed, args[index].type.toLowerCase())),
+    }));
     wrapper.appendChild(left);
     wrapper.appendChild(right);
     container.appendChild(wrapper);
@@ -855,6 +815,120 @@ function isReadOnlySimulation(simulationResult) {
   return authCount === 0 && writeCount === 0;
 }
 
+const ACCESS_LABELS = {
+  read: ['Read', 'Only reads. Nothing is signed or sent.'],
+  write: ['Write', 'Can change data or ask for your signature, by sending a transaction.'],
+  maybe: ['May write', 'Runs other contracts, so it may send a transaction.'],
+};
+
+// `access` is 'read', 'write' or 'maybe' (contract-access.js), or undefined if that isn't known.
+function addAccessLabel(title, access) {
+  const label = ACCESS_LABELS[access];
+  if (!label) return;
+  const badge = document.createElement('span');
+  badge.className = `method-access method-access-${access}`;
+  [badge.textContent, badge.title] = label;
+  title.append(' ', badge);
+}
+
+// How long a call stays valid: long enough to read the confirmation.
+const CALL_VALID_SECONDS = 300;
+
+const NETWORK_NAMES = { TESTNET: 'Testnet', FUTURENET: 'Futurenet', LOCAL: 'Local', PUBLIC: 'Mainnet' };
+
+function stroopsToXlm(stroops) {
+  const digits = String(stroops).padStart(8, '0');
+  const fraction = digits.slice(-7).replace(/0+$/, '');
+  return digits.slice(0, -7) + (fraction ? `.${fraction}` : '');
+}
+
+// The wallet kept in this browser signs by itself, so the user is asked here. Other wallets ask in
+// their own window.
+function confirmContractCall({ networkName, passphrase, contractId, methodName, typedArgs, tx }) {
+  const onMainnet = passphrase === StellarSdk.Networks.PUBLIC;
+  return askToConfirm({
+    title: `Send a transaction on ${networkName}?`,
+    warning: onMainnet ? 'This is Mainnet: it spends real funds and can\'t be undone.' : '',
+    details: [
+      ['Network', onMainnet && networkName !== NETWORK_NAMES.PUBLIC ? `${networkName} (Mainnet)` : networkName],
+      ['Contract', contractId],
+      ['Function', methodName],
+      ['Arguments', typedArgs.length
+        ? typedArgs.map((arg) => `${arg.name}: ${arg.typed || '(empty)'}`).join('\n')
+        : 'None'],
+      ['Wallet', tx.source],
+      ['Fee', `Up to ${stroopsToXlm(tx.fee)} XLM`],
+    ],
+    confirmLabel: 'Sign and send',
+  });
+}
+
+async function callContractMethod({ contractId, methodName, button, consoleDiv, spec, readArgs, toScVals }) {
+  // The network can be switched while the call runs. What is confirmed is what is sent.
+  const server = rpc;
+  const passphrase = networkPassphrase;
+  const networkName = NETWORK_NAMES[network];
+  button.disabled = true;
+  try {
+    const typedArgs = readArgs();
+    const op = new StellarSdk.Contract(contractId).call(methodName, ...toScVals(typedArgs));
+    const sourceAccount = await loadSourceAccount(publicKey);
+    const tx = new StellarSdk.TransactionBuilder(sourceAccount, {
+      fee: StellarSdk.BASE_FEE,
+      networkPassphrase: passphrase,
+    })
+      .addOperation(op)
+      .setTimeout(CALL_VALID_SECONDS)
+      .build();
+    const simulationResult = await server.simulateTransaction(tx);
+    if (simulationResult.error) {
+      throw new Error(simulationResult.error);
+    }
+    if (isReadOnlySimulation(simulationResult)) {
+      const decoded = spec
+        ? safeSerialize(spec.funcResToNative(methodName, simulationResult.result?.retval))
+        : JSON.parse(JSON.stringify(
+          StellarSdk.scValToNative(simulationResult.result?.retval),
+          (key, value) => (typeof value === 'bigint' ? value.toString() : value)
+        ));
+      const pre = document.createElement('pre');
+      pre.textContent = typeof decoded === 'string' ? decoded : JSON.stringify(decoded, null, 2);
+      consoleDiv.replaceChildren(pre);
+      return;
+    }
+    const preparedTx = StellarSdk.rpc.assembleTransaction(tx, simulationResult).build();
+    if (keypair) {
+      const confirmed = await confirmContractCall({
+        networkName, passphrase, contractId, methodName, typedArgs, tx: preparedTx,
+      });
+      if (!confirmed) {
+        consoleDiv.textContent = 'Not sent.';
+        return;
+      }
+      if (Number(preparedTx.timeBounds.maxTime) * 1000 <= Date.now()) {
+        throw new Error('This call has expired. Nothing was sent. Call the function again.');
+      }
+    }
+    const signedTx = await signTransaction(preparedTx);
+    if (!signedTx) {
+      throw new Error('Transaction was not signed.');
+    }
+    const response = await server.sendTransaction(signedTx);
+    if (response.status === 'ERROR') {
+      console.error('Transaction rejected', response);
+      renderMethodConsoleError(consoleDiv, 'Transaction rejected by RPC. Check console for details.');
+      return;
+    }
+    button.disabled = false;
+    await pollTransactionResult(response.hash, methodName, consoleDiv, spec, server);
+  } catch (err) {
+    renderMethodConsoleError(consoleDiv, err?.message || err);
+    console.error(err);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function formatReturnValues(methodName, returnValue, spec) {
   if (!returnValue) return null;
   const decoded = spec
@@ -924,12 +998,12 @@ function contractExplorerMarkup(contractAddress) {
   return `Block Explorer: <a href="${explorerBase}/contract/${contractAddress}" target="_blank">Stellar.Expert</a><br />${portalLine}`;
 }
 
-async function pollTransactionResult(hash, methodName, consoleDiv, spec) {
+async function pollTransactionResult(hash, methodName, consoleDiv, spec, server) {
   const pending = document.createElement('div');
   pending.textContent = 'Transaction Submitted (PENDING). Waiting for confirmation...';
   consoleDiv.replaceChildren(pending, createTxExplorerNode(hash));
   while (true) {
-    const tx = await rpc.getTransaction(hash);
+    const tx = await server.getTransaction(hash);
     if (tx.status === 'NOT_FOUND') {
       await sleep(2000);
       continue;
@@ -965,23 +1039,41 @@ async function pollTransactionResult(hash, methodName, consoleDiv, spec) {
   }
 }
 
-async function getContractSpec(contractId) {
+// The contract's functions: its spec, and what each function does (contract-access.js).
+async function getContractInterface(contractId) {
   const cacheKey = `${network}:${contractId}`;
   if (contractSpecCache.has(cacheKey)) {
     return contractSpecCache.get(cacheKey);
   }
-  const client = await StellarSdk.contract.Client.from({
+  const options = {
     contractId,
     rpcUrl,
     networkPassphrase,
     allowHttp: shouldAllowHttp(rpcUrl),
-  });
-  const spec = client.spec;
-  contractSpecCache.set(cacheKey, spec);
-  return spec;
+  };
+  const wasm = await rpc.getContractWasmByContractId(contractId);
+  const client = await StellarSdk.contract.Client.fromWasm(wasm, options);
+  const accessByName = contractFunctionAccess(wasm);
+  const contractInterface = {
+    spec: client.spec,
+    access: (name) => (accessByName ? accessByName.get(name) : 'maybe'),
+  };
+  contractSpecCache.set(cacheKey, contractInterface);
+  return contractInterface;
 }
 
-function renderContractFormFromSpec(contractId, spec, divId = 'explore-form') {
+// A Stellar asset's own contract has no WASM to read; its functions are always the same.
+async function isAssetContract(contractId) {
+  try {
+    const { entries } = await rpc.getLedgerEntries(new StellarSdk.Contract(contractId).getFootprint());
+    const executable = entries[0].val.contractData().val().instance().executable();
+    return executable.switch().name === 'contractExecutableStellarAsset';
+  } catch {
+    return false;
+  }
+}
+
+function renderContractFormFromSpec(contractId, spec, access, divId = 'explore-form') {
   const container = document.getElementById(divId);
   container.innerHTML = '';
   const funcs = spec.funcs();
@@ -1011,6 +1103,7 @@ function renderContractFormFromSpec(contractId, spec, divId = 'explore-form') {
     left.classList.add('method-left');
     const title = document.createElement('h3');
     title.textContent = methodName;
+    addAccessLabel(title, access?.(methodName));
     const button = document.createElement('button');
     button.classList.add('method-call-button');
     button.innerHTML = '<i class="fas fa-paper-plane"></i>';
@@ -1074,59 +1167,24 @@ function renderContractFormFromSpec(contractId, spec, divId = 'explore-form') {
     const consoleDiv = document.createElement('div');
     consoleDiv.classList.add('console');
     right.appendChild(consoleDiv);
-    button.addEventListener('click', async () => {
-      try {
-        const contract = new StellarSdk.Contract(contractId);
+    button.addEventListener('click', () => callContractMethod({
+      contractId,
+      methodName,
+      button,
+      consoleDiv,
+      spec,
+      readArgs: () => args.map((arg) => ({
+        name: arg.name,
+        typed: document.getElementById(`${methodName}-${arg.name}`).value.trim(),
+      })),
+      toScVals: (typedArgs) => {
         const argsObj = {};
-        args.forEach(arg => {
-          const inputEl = document.getElementById(`${methodName}-${arg.name}`);
-          const value = parseInputValue(inputEl.value, arg.typeDef, spec);
-          argsObj[arg.name] = value;
+        typedArgs.forEach((arg, index) => {
+          argsObj[arg.name] = parseInputValue(arg.typed, args[index].typeDef, spec);
         });
-        const convertedArgs = spec.funcArgsToScVals(methodName, argsObj);
-        const sourceAccount = await loadSourceAccount(publicKey);
-        const op = contract.call(methodName, ...convertedArgs);
-        const tx = new StellarSdk.TransactionBuilder(sourceAccount, {
-          fee: StellarSdk.BASE_FEE,
-          networkPassphrase,
-        })
-          .addOperation(op)
-          .setTimeout(30)
-          .build();
-        const simulationResult = await rpc.simulateTransaction(tx);
-        if (simulationResult.error) {
-          throw new Error(simulationResult.error);
-        }
-        if (isReadOnlySimulation(simulationResult)) {
-          const decoded = spec.funcResToNative(methodName, simulationResult.result?.retval);
-          const safeDecoded = safeSerialize(decoded);
-          const output = typeof safeDecoded === 'string'
-            ? safeDecoded
-            : JSON.stringify(safeDecoded, null, 2);
-          const pre = document.createElement('pre');
-          pre.textContent = output;
-          consoleDiv.innerHTML = '';
-          consoleDiv.appendChild(pre);
-        } else {
-          const preparedTx = StellarSdk.rpc.assembleTransaction(tx, simulationResult).build();
-          const signedTx = await signTransaction(preparedTx);
-          if (!signedTx) {
-            throw new Error('Transaction was not signed.');
-          }
-          const response = await rpc.sendTransaction(signedTx);
-          const hash = response.hash;
-          if (response.status === 'ERROR') {
-            console.error('Transaction rejected', response);
-            renderMethodConsoleError(consoleDiv, 'Transaction rejected by RPC. Check console for details.');
-            return;
-          }
-          await pollTransactionResult(hash, methodName, consoleDiv, spec);
-        }
-      } catch (err) {
-        renderMethodConsoleError(consoleDiv, err?.message || err);
-        console.error(err);
-      }
-    });
+        return spec.funcArgsToScVals(methodName, argsObj);
+      },
+    }));
     wrapper.appendChild(left);
     wrapper.appendChild(right);
     container.appendChild(wrapper);
@@ -1167,8 +1225,8 @@ async function loadContract(contractId) {
   try {
     exploreForm.innerText = 'Loading contract interface...';
     if (network === 'LOCAL') {
-      const spec = await getContractSpec(contractId);
-      renderContractFormFromSpec(contractId, spec);
+      const { spec, access } = await getContractInterface(contractId);
+      renderContractFormFromSpec(contractId, spec, access);
       return;
     }
     const interfacePromise = fetch('/interface', {
@@ -1181,14 +1239,15 @@ async function loadContract(contractId) {
       if (!response.ok) throw new Error(text.trim() || `Interface request failed (${response.status})`);
       return text;
     });
-    const specPromise = getContractSpec(contractId);
+    const specPromise = getContractInterface(contractId);
     const [specResult, interfaceResult] = await Promise.allSettled([specPromise, interfacePromise]);
     if (specResult.status === 'fulfilled') {
-      renderContractFormFromSpec(contractId, specResult.value);
+      renderContractFormFromSpec(contractId, specResult.value.spec, specResult.value.access);
       return;
     }
     if (interfaceResult.status === 'fulfilled') {
-      renderContractForm(contractId, interfaceResult.value);
+      const access = await isAssetContract(contractId) ? assetContractAccess : undefined;
+      renderContractForm(contractId, interfaceResult.value, access);
       return;
     }
     throw specResult.reason || interfaceResult.reason;

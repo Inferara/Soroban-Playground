@@ -234,6 +234,25 @@
   letter-spacing: 0.2px;
 }
 
+.method-access {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.method-access-write,
+.method-access-maybe {
+  color: var(--brand-gold);
+}
+
 .method-box .arg-label {
   display: none;
 }

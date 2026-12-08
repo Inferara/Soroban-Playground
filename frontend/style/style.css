@@ -733,6 +733,77 @@ button:disabled {
   cursor: not-allowed;
 }
 
+.confirm-dialog {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  padding: 20px;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: var(--card-bg);
+  color: var(--text-light);
+  box-shadow: var(--panel-control-shadow);
+  overflow-y: auto;
+}
+
+.confirm-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.confirm-dialog h2 {
+  margin: 0 0 12px;
+  font-size: 18px;
+}
+
+.confirm-dialog p {
+  margin: 0 0 12px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.confirm-dialog-warning {
+  padding: 8px 12px;
+  border: 1px solid var(--danger-color);
+  border-radius: 8px;
+  font-weight: 600;
+}
+
+.confirm-dialog dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+
+.confirm-dialog dt {
+  color: var(--text-dim);
+}
+
+.confirm-dialog dd {
+  margin: 0;
+  font-family: Consolas, "Fira Code", "Source Code Pro", monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.confirm-dialog-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.confirm-dialog-cancel,
+.confirm-dialog-cancel:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text-light);
+  border-color: var(--border-color);
+  box-shadow: none;
+}
+
+.confirm-dialog-cancel:hover:not(:disabled) {
+  background: var(--interactive-hover-bg);
+}
+
 .status {
   margin-left: 10px;
   color: var(--text-light);
