@@ -104,7 +104,13 @@ function appendPortalVulnerabilityLinks(consoleEl, report) {
       box.appendChild(row);
     }
   }
+  // Shows the links, unless the user has scrolled up to read the report.
+  const atBottom = consoleEl.scrollTop + consoleEl.clientHeight >= consoleEl.scrollHeight - 4;
   consoleEl.appendChild(box);
+  if (atBottom) {
+    consoleEl.scrollTop += box.getBoundingClientRect().top - consoleEl.getBoundingClientRect().top;
+    consoleEl.scrollLeft = 0;
+  }
 }
 
 if (typeof module !== 'undefined') {
