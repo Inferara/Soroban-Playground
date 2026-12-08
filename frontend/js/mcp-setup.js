@@ -28,7 +28,7 @@ function mcpSetupText(client, { windows, origin, packagePath, apiKey }) {
 }
 
 // One word of a command, in quotes if it has anything the shell (PowerShell on Windows) could read
-// as more than text. A key that the user typed can have anything in it.
+// as more than text. The keys that the page makes never need it.
 function shellWord(word, windows) {
   if (/^[\w./:=+-]*$/.test(word)) return word;
   return `'${word.replaceAll("'", windows ? "''" : "'\\''")}'`;
