@@ -47,6 +47,7 @@
   - `build-test.js`: compile, test, and Scout audit flows.
   - `explore.js`: contract explorer forms, spec parsing, method invocation.
   - `contract-access.js`: works out from a contract's WASM which functions only read.
+  - `contract-errors.js`: what a contract error from the network means, in plain words.
   - `confirm-dialog.js`: `askToConfirm`, a confirmation in the page's own style.
   - `network-settings.js`: network selection, local network settings, sharing, workspace import helpers.
   - `wallet-deploy.js`: wallet actions, signing, and deploy transaction flow.
