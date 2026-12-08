@@ -1,7 +1,7 @@
 // node --test tests/frontend/*.test.cjs
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { lineChanges, mergeText, mergeWorkspaceFiles, editorEdits } = require('../../frontend/js/mcp-merge.js');
+const { lineChanges, mergeText, mergeWorkspaceFiles, notAppliedSummary, editorEdits } = require('../../frontend/js/mcp-merge.js');
 
 const merge = (base, mine, theirs) => mergeText(base, mine, theirs);
 
@@ -22,24 +22,51 @@ test('changes turn one text into the other', () => {
 test('typing at the top while an agent adds a line at the bottom keeps both', () => {
   assert.deepEqual(
     merge('#![no_std]\n\nfn a() {}\n', '#![no_std] // one two three\n\nfn a() {}\n', '#![no_std]\n\nfn a() {}\n// agent\n'),
-    { text: '#![no_std] // one two three\n\nfn a() {}\n// agent\n', conflict: false },
+    { text: '#![no_std] // one two three\n\nfn a() {}\n// agent\n', notApplied: [] },
   );
 });
 
 test('changes on neighbouring lines keep both', () => {
-  assert.deepEqual(merge('a\nb\nc', 'a1\nb\nc', 'a\nb2\nc'), { text: 'a1\nb2\nc', conflict: false });
-  assert.deepEqual(merge('a\nb\nc', 'a1\nb\nc', 'new\na\nb\nc'), { text: 'new\na1\nb\nc', conflict: false });
+  assert.deepEqual(merge('a\nb\nc', 'a1\nb\nc', 'a\nb2\nc'), { text: 'a1\nb2\nc', notApplied: [] });
+  assert.deepEqual(merge('a\nb\nc', 'a1\nb\nc', 'new\na\nb\nc'), { text: 'new\na1\nb\nc', notApplied: [] });
 });
 
 test('lines added in the same place are all kept', () => {
-  assert.deepEqual(merge('a\nb', 'a\nmine\nb', 'a\ntheirs\nb'), { text: 'a\nmine\ntheirs\nb', conflict: false });
-  assert.deepEqual(merge('a\nb', 'a\nsame\nb', 'a\nsame\nb'), { text: 'a\nsame\nb', conflict: false });
+  assert.deepEqual(merge('a\nb', 'a\nmine\nb', 'a\ntheirs\nb'), { text: 'a\nmine\ntheirs\nb', notApplied: [] });
+  assert.deepEqual(merge('a\nb', 'a\nsame\nb', 'a\nsame\nb'), { text: 'a\nsame\nb', notApplied: [] });
 });
 
-test('a line both changed stays as the user has it', () => {
-  assert.deepEqual(merge('a\nb\nc\nd', 'a\nmine\nc\nd', 'a\ntheirs\nc\nd2'), { text: 'a\nmine\nc\nd2', conflict: true });
-  assert.deepEqual(merge('a\nb\nc\nd\ne', 'a\nm\nm\nm\ne', 'a\nb\nt\nd\nt2'), { text: 'a\nm\nm\nm\nt2', conflict: true });
-  assert.deepEqual(merge('a\nb\nc', 'a\nboth\nc', 'a\nboth\nc3'), { text: 'a\nboth\nc3', conflict: false });
+test('a line both changed stays as the user has it, and the agent can be told', () => {
+  assert.deepEqual(merge('a\nb\nc\nd', 'a\nmine\nc\nd', 'a\ntheirs\nc\nd2'), {
+    text: 'a\nmine\nc\nd2',
+    notApplied: [{ line: 2, yours: ['theirs'], kept: ['mine'] }],
+  });
+  assert.deepEqual(merge('a\nb\nc\nd\ne', 'a\nm\nm\nm\ne', 'a\nb\nt\nd\nt2'), {
+    text: 'a\nm\nm\nm\nt2',
+    notApplied: [{ line: 3, yours: ['t'], kept: ['m'] }],
+  });
+  // Lines in a row are one entry, at the place they have now.
+  assert.deepEqual(merge('a\nb\nc\nd', 'new\na\nm1\nm2\nd', 'a\nt1\nt2\nd'), {
+    text: 'new\na\nm1\nm2\nd',
+    notApplied: [{ line: 3, yours: ['t1', 't2'], kept: ['m1', 'm2'] }],
+  });
+  // More or fewer lines than there were.
+  assert.deepEqual(merge('a\nb\nc', 'a\nm1\nm2\nc', 'a\ntheirs\nc'), {
+    text: 'a\nm1\nm2\nc',
+    notApplied: [{ line: 2, yours: ['theirs'], kept: ['m1', 'm2'] }],
+  });
+  assert.deepEqual(merge('a\nb\nc', 'a\nc', 'a\ntheirs\nc'), {
+    text: 'a\nc',
+    notApplied: [{ line: 2, yours: ['theirs'], kept: [] }],
+  });
+  assert.deepEqual(merge('a\nb\nc', 'a\nboth\nc', 'a\nboth\nc3'), { text: 'a\nboth\nc3', notApplied: [] });
+});
+
+test('an agent that writes LF does not change every line of a file with CRLF', () => {
+  assert.deepEqual(merge('a\r\nb\r\nc\r\n', 'a1\r\nb\r\nc\r\n', 'a\nb\nc\nd\n'), { text: 'a1\r\nb\r\nc\r\nd\r\n', notApplied: [] });
+  const model = { getValue: () => 'a\r\nb\r\nc', getLineMaxColumn: () => 2 };
+  assert.deepEqual(editorEdits(model, 'a\nb\nc'), []);
+  assert.equal(editorEdits(model, 'a\nb2\nc').length, 1);
 });
 
 test('whole files', () => {
@@ -49,9 +76,21 @@ test('whole files', () => {
   delete theirs.gone;
   assert.deepEqual(mergeWorkspaceFiles(base, mine, theirs), {
     files: { kept: '1', theirs: '2', mine: '2', editedThenDeleted: '2', deletedThenEdited: '2', added: 'a', agent: 'b' },
-    conflict: false,
+    notApplied: [{ path: 'editedThenDeleted' }],
   });
-  assert.deepEqual(mergeWorkspaceFiles(undefined, { a: '1' }, { b: '2' }), { files: { b: '2' }, conflict: false });
+  assert.deepEqual(mergeWorkspaceFiles({ a: '1', b: '1' }, { a: '1', b: 'm' }, { a: '1', b: 't' }), {
+    files: { a: '1', b: 'm' },
+    notApplied: [{ path: 'b', line: 1, yours: ['t'], kept: ['m'] }],
+  });
+  assert.deepEqual(mergeWorkspaceFiles(undefined, { a: '1' }, { b: '2' }), { files: { b: '2' }, notApplied: [] });
+});
+
+test('an agent is told no more than it needs', () => {
+  assert.deepEqual(notAppliedSummary([{ path: 'a' }, { path: 'b', line: 1, yours: ['x'.repeat(400)], kept: Array(30).fill('y') }]), [
+    { path: 'a' },
+    { path: 'b', line: 1, yours: ['x'.repeat(300)], kept: [...Array(20).fill('y'), '(10 more lines)'] },
+  ]);
+  assert.equal(notAppliedSummary(Array(50).fill({ path: 'a' })).length, 20);
 });
 
 test('the editor edits turn its text into the new one', () => {
