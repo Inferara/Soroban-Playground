@@ -5,15 +5,18 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+const { explainContractError } = require('../../frontend/js/contract-errors.js');
+
 const SCRIPT = fs.readFileSync(path.join(__dirname, '../../frontend/js/explore.js'), 'utf8');
 
 // Explore, about to call `set(value: 5)`. `writes` is what the simulation says; `answer` is what the
 // user does when asked.
-function page({ writes = true, answer = async () => true, keypair = { local: true }, network = 'TESTNET',
+function page({ writes = true, fails = null, loadSourceAccount = async () => ({}), publicKey = 'GLOCAL', answer = async () => true, keypair = { local: true }, network = 'TESTNET',
   networkPassphrase = network === 'PUBLIC' ? 'public passphrase' : 'another passphrase' } = {}) {
   const asked = [];
   const sent = [];
   const signed = [];
+  const sources = [];
   const now = { ms: Date.now() };
   const consoleDiv = {
     text: '',
@@ -21,7 +24,7 @@ function page({ writes = true, answer = async () => true, keypair = { local: tru
     replaceChildren(...nodes) { this.text = nodes.map((node) => node.textContent).join(' '); },
   };
   const server = (name) => ({
-    simulateTransaction: async () => ({
+    simulateTransaction: async () => (fails ? { error: fails } : {
       result: { auth: [], retval: 'done' },
       transactionData: { getReadWrite: () => (writes ? ['entry'] : []) },
     }),
@@ -29,6 +32,7 @@ function page({ writes = true, answer = async () => true, keypair = { local: tru
     getTransaction: async () => ({ status: 'SUCCESS' }),
   });
   class TransactionBuilder {
+    constructor(source) { sources.push(source.id); }
     addOperation() { return this; }
     setTimeout(seconds) { this.seconds = seconds; return this; }
     build() {
@@ -43,19 +47,21 @@ function page({ writes = true, answer = async () => true, keypair = { local: tru
     console: { error() {} },
     Date: { now: () => now.ms },
     Number,
-    document: { createElement: () => ({ style: {}, appendChild() {}, textContent: '' }) },
+    document: { createElement: () => ({ style: {}, appendChild() {}, append(...nodes) { this.textContent = nodes.map((node) => node.textContent).join(' '); }, textContent: '' }) },
+    explainContractError,
     StellarSdk: {
       Networks: { PUBLIC: 'public passphrase' },
       BASE_FEE: '100',
       Contract: class { call() {} },
       TransactionBuilder,
+      Account: class { constructor(id) { this.id = id; } },
       scValToNative: (value) => value,
       rpc: { assembleTransaction: (tx) => ({ build: () => tx }) },
     },
     askToConfirm: async (question) => { asked.push(question); return answer(context, now); },
-    loadSourceAccount: async () => ({}),
+    loadSourceAccount,
     signTransaction: async (tx) => { signed.push(tx); return tx; },
-    publicKey: 'GLOCAL',
+    publicKey,
     keypair,
     network,
     networkPassphrase,
@@ -72,7 +78,7 @@ function page({ writes = true, answer = async () => true, keypair = { local: tru
     readArgs: () => [{ name: 'value', typed: '5' }],
     toScVals: () => [],
   });
-  return { asked, sent, signed, consoleDiv, button, call, server };
+  return { asked, sent, signed, sources, consoleDiv, button, call, server };
 }
 
 test('a call that writes asks first, and says what it will do', async () => {
@@ -118,6 +124,39 @@ test('a call that only reads does not ask', async () => {
   await call();
   assert.deepEqual([asked, sent], [[], []]);
   assert.equal(consoleDiv.text, 'done');
+});
+
+const missing = async () => { throw new Error('Failed to load account GLOCAL. RPC: Account not found: GLOCAL. Horizon: Not Found'); };
+
+test('reading needs no account', async () => {
+  const unfunded = page({ writes: false, loadSourceAccount: missing });
+  await unfunded.call();
+  assert.equal(unfunded.consoleDiv.text, 'done');
+  assert.deepEqual(unfunded.sources, ['GLOCAL']);
+
+  const noWallet = page({ writes: false, publicKey: null, keypair: null });
+  await noWallet.call();
+  assert.equal(noWallet.consoleDiv.text, 'done');
+  assert.match(noWallet.sources[0], /^G[A-Z2-7]{55}$/);
+});
+
+test('writing without an account says what to do, and sends nothing', async () => {
+  for (const [options, expected] of [
+    [{ loadSourceAccount: missing, network: 'PUBLIC' }, /has no account on Mainnet yet\. Fund it first/],
+    [{ publicKey: null, keypair: null }, /Connect a wallet first/],
+    [{ loadSourceAccount: async () => { throw new Error('Failed to fetch'); } }, /^Failed to fetch$/],
+  ]) {
+    const { asked, sent, consoleDiv, call } = page(options);
+    await call();
+    assert.match(consoleDiv.text, expected);
+    assert.deepEqual([asked, sent], [[], []]);
+  }
+});
+
+test('a contract error is explained, with the original under it', async () => {
+  const { consoleDiv, call } = page({ fails: 'HostError: Error(WasmVm, InvalidAction)' });
+  await call();
+  assert.match(consoleDiv.text, /^The contract panicked\..* Details HostError: Error\(WasmVm, InvalidAction\)$/);
 });
 
 test('a wallet that asks in its own window is not asked for twice', async () => {

@@ -71,7 +71,9 @@ const SCOUT_SCRIPT: &str = concat!(
     "echo \"$status\" > \"${TMPDIR:-/tmp}/scout-status\"; } 2>&1 | ",
     // Scout asks crates.io for a newer Scout first, and a job has no network: its error (and
     // the cause on the next line) would look like a failed audit.
-    "sed -u -e '/Failed to check for scout updates/d' -e '/Caused by: Failed to connect to crates.io API/d' | tee \"${TMPDIR:-/tmp}/scout-output\"; ",
+    "sed -u -e '/Failed to check for scout updates/d' -e '/Caused by: Failed to connect to crates.io API/d' ",
+    // Its cargo is older than [lints.cargo], which the template's Cargo.toml uses.
+    "-e '/unused manifest key `lints.cargo`/d' -e '/consider passing `-Zcargo-lints`/d' | tee \"${TMPDIR:-/tmp}/scout-output\"; ",
     // Only Scout's own words count: its summary row for a crate ("| name | Compilation errors |")
     // and its whole "Nothing was analyzed" line, colours removed. The same phrase quoted from
     // the contract's source by the compiler doesn't.
@@ -2233,6 +2235,25 @@ echo base-1 > "$1/baseline.txt""#;
         let _ = std::fs::remove_dir_all(&dir);
         let printed = String::from_utf8_lossy(&run.stdout).to_string() + &String::from_utf8_lossy(&run.stderr);
         (run.status.success(), printed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scout_leaves_out_what_the_contract_did_not_cause() {
+        let (ok, said) = run_scout_script(
+            true,
+            "[ERROR] Failed to check for scout updates
+Caused by: Failed to connect to crates.io API
+             warning: unused manifest key `lints.cargo` (may be supported in a future version)
+
+             consider passing `-Zcargo-lints` to enable this feature.
+             warning: a finding
+| project | Analyzed | 1 | 0 | 0 | 0 |",
+            0,
+        );
+        assert!(ok, "{said}");
+        assert_eq!(said.trim(), "warning: a finding
+| project | Analyzed | 1 | 0 | 0 | 0 |");
     }
 
     #[cfg(unix)]

@@ -517,11 +517,8 @@ function normalizeSpecValue(value, typeDef, spec, depth = 0) {
       return StellarSdk.xdr.ScVal.scvDuration(parseIntegerLike(value, 'Duration'));
     }
     case 'scSpecTypeMuxedAddress': {
-      if (typeof value !== 'string') return value;
-      const muxed = StellarSdk.decodeAddressToMuxedAccount(value);
-      return StellarSdk.xdr.ScVal.scvAddress(
-        StellarSdk.xdr.ScAddress.scAddressTypeMuxedAccount(muxed)
-      );
+      // An account (G or M) or a contract (C).
+      return typeof value === 'string' ? new StellarSdk.Address(value).toScVal() : value;
     }
     case 'scSpecTypeVal': {
       if (value && typeof value === 'object' && value.type) {
@@ -675,11 +672,7 @@ function parseInputValue(raw, typeDef, spec) {
     return parseStringValue(trimmed);
   }
   if (name === 'scSpecTypeMuxedAddress') {
-    const addr = parseStringValue(trimmed);
-    const muxed = StellarSdk.decodeAddressToMuxedAccount(addr);
-    return StellarSdk.xdr.ScVal.scvAddress(
-      StellarSdk.xdr.ScAddress.scAddressTypeMuxedAccount(muxed)
-    );
+    return new StellarSdk.Address(parseStringValue(trimmed)).toScVal();
   }
   if (name === 'scSpecTypeBytes' || name === 'scSpecTypeBytesN') {
     const bytes = parseBytesValue(trimmed);
@@ -863,6 +856,32 @@ function confirmContractCall({ networkName, passphrase, contractId, methodName, 
   });
 }
 
+// The address with no key.
+const NOBODY = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+
+// The account to call a function from, and why it can't send a transaction, if it can't.
+async function loadCaller(networkName) {
+  const standIn = (problem) => ({ source: new StellarSdk.Account(publicKey || NOBODY, '0'), problem });
+  if (!publicKey) return standIn('This function sends a transaction. Connect a wallet first.');
+  try {
+    return { source: await loadSourceAccount(publicKey), problem: null };
+  } catch (error) {
+    const missing = /not found/i.test(error?.message);
+    return standIn(missing
+      ? `This function sends a transaction, and your wallet ${publicKey} has no account on ${networkName} yet. Fund it first.`
+      : error?.message || String(error));
+  }
+}
+
+// The name a contract has for one of its errors, if its interface lists them.
+function contractErrorName(spec, code) {
+  try {
+    return spec?.errorCases?.().find((error) => error.value() === code)?.name().toString() || null;
+  } catch {
+    return null;
+  }
+}
+
 async function callContractMethod({ contractId, methodName, button, consoleDiv, spec, readArgs, toScVals }) {
   // The network can be switched while the call runs. What is confirmed is what is sent.
   const server = rpc;
@@ -872,8 +891,10 @@ async function callContractMethod({ contractId, methodName, button, consoleDiv, 
   try {
     const typedArgs = readArgs();
     const op = new StellarSdk.Contract(contractId).call(methodName, ...toScVals(typedArgs));
-    const sourceAccount = await loadSourceAccount(publicKey);
-    const tx = new StellarSdk.TransactionBuilder(sourceAccount, {
+    // A function that only reads needs no account, so it runs without a wallet, and on a network
+    // where the wallet has no account yet.
+    const account = await loadCaller(networkName);
+    const tx = new StellarSdk.TransactionBuilder(account.source, {
       fee: StellarSdk.BASE_FEE,
       networkPassphrase: passphrase,
     })
@@ -896,6 +917,7 @@ async function callContractMethod({ contractId, methodName, button, consoleDiv, 
       consoleDiv.replaceChildren(pre);
       return;
     }
+    if (account.problem) throw new Error(account.problem);
     const preparedTx = StellarSdk.rpc.assembleTransaction(tx, simulationResult).build();
     if (keypair) {
       const confirmed = await confirmContractCall({
@@ -922,7 +944,8 @@ async function callContractMethod({ contractId, methodName, button, consoleDiv, 
     button.disabled = false;
     await pollTransactionResult(response.hash, methodName, consoleDiv, spec, server);
   } catch (err) {
-    renderMethodConsoleError(consoleDiv, err?.message || err);
+    const message = err?.message || err;
+    renderMethodConsoleError(consoleDiv, message, explainContractError(message, (code) => contractErrorName(spec, code)));
     console.error(err);
   } finally {
     button.disabled = false;
@@ -970,11 +993,23 @@ function createTxExplorerNode(hash, className = '') {
   return link;
 }
 
-function renderMethodConsoleError(consoleDiv, error) {
+// `explanation` says in plain words what the error means, if there is one.
+function renderMethodConsoleError(consoleDiv, error, explanation = null) {
   const pre = document.createElement('pre');
   pre.style.color = 'var(--danger-color)';
   pre.textContent = String(error || 'Unknown error');
-  consoleDiv.replaceChildren(pre);
+  if (!explanation) {
+    consoleDiv.replaceChildren(pre);
+    return;
+  }
+  const sentence = document.createElement('div');
+  sentence.className = 'method-error';
+  sentence.textContent = explanation;
+  const details = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'Details';
+  details.append(summary, pre);
+  consoleDiv.replaceChildren(sentence, details);
 }
 
 // portalDecompilerUrl is in portal-links.js.

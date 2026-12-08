@@ -12,6 +12,8 @@ use actix_web::{
     web::{self, Data},
     HttpRequest, HttpResponse, Responder,
 };
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -67,6 +69,8 @@ struct ProjectRecord {
     /// The files agents have read or written, as they last knew them.
     known_to_agents: HashMap<String, [u8; 32]>,
     session_id: String,
+    /// Whether it is the workspace open on that page.
+    active: bool,
     last_seen: Instant,
 }
 
@@ -105,6 +109,10 @@ impl ProjectRecord {
         Ok(())
     }
 }
+
+/// For a project, or a key, that no open page shares. A mistyped key looks the same as a closed
+/// page: any key is only known by the pages that use it.
+const NOT_CONNECTED: &str = "No open IDE tab shares this with your API key. Open the IDE, sign in, and check that the key is the one under AI > MCP Setup.";
 
 const CHANGED_IN_BROWSER: &str =
     "The user has changed this file in the browser since you last read it. Read it again, then make your edit.";
@@ -231,6 +239,9 @@ pub struct CommandResponse {
     pub command: String,
     pub output: String,
     pub revision: u64,
+    /// How long it waited in the build queue, and how long it then ran.
+    pub queue_seconds: u64,
+    pub run_seconds: u64,
 }
 
 #[derive(Serialize)]
@@ -361,7 +372,7 @@ impl UserProjects {
     }
 }
 
-fn project_summary(project: &ProjectRecord, active_workspace_id: Option<&str>) -> ProjectSummary {
+fn project_summary(project: &ProjectRecord) -> ProjectSummary {
     ProjectSummary {
         id: project.id.clone(),
         name: project.name.clone(),
@@ -369,7 +380,7 @@ fn project_summary(project: &ProjectRecord, active_workspace_id: Option<&str>) -
         revision: project.revision,
         updated_at: project.updated_at,
         last_open_file: project.last_open_file.clone(),
-        active: active_workspace_id == Some(project.id.as_str()),
+        active: project.active,
     }
 }
 
@@ -410,14 +421,14 @@ where
     let user = store.users.get_mut(user_key).ok_or_else(|| {
         error_response(
             actix_web::http::StatusCode::NOT_FOUND,
-            "Project is not connected",
+            NOT_CONNECTED,
         )
     })?;
     {
         let project = user.projects.get_mut(project_id).ok_or_else(|| {
             error_response(
                 actix_web::http::StatusCode::NOT_FOUND,
-                "Project is not connected",
+                NOT_CONNECTED,
             )
         })?;
         change(project)?;
@@ -426,7 +437,7 @@ where
     let project = user.projects.get_mut(project_id).ok_or_else(|| {
         error_response(
             actix_web::http::StatusCode::NOT_FOUND,
-            "Project is not connected",
+            NOT_CONNECTED,
         )
     })?;
     touch_project(project, user.next_seq);
@@ -452,7 +463,7 @@ pub(crate) fn project_summaries_for_user(
         .map(|user| {
             user.projects
                 .values()
-                .map(|project| project_summary(project, None))
+                .map(project_summary)
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default())
@@ -473,7 +484,7 @@ pub(crate) fn project_snapshot_for_user(
         .get(user_key)
         .and_then(|user| user.projects.get(project_id))
         .map(project_snapshot)
-        .ok_or_else(|| "Project is not connected".to_string())
+        .ok_or_else(|| NOT_CONNECTED.to_string())
 }
 
 pub(crate) fn list_project_files_for_user(
@@ -510,7 +521,7 @@ pub(crate) fn read_project_file_for_user(
         .users
         .get_mut(user_key)
         .and_then(|user| user.projects.get_mut(project_id))
-        .ok_or_else(|| "Project is not connected".to_string())?;
+        .ok_or_else(|| NOT_CONNECTED.to_string())?;
     project
         .read_by_agent(&file_path)
         .map(|content| FileContent {
@@ -545,19 +556,19 @@ pub(crate) fn upsert_project_file_for_user(
     let user = store
         .users
         .get_mut(user_key)
-        .ok_or_else(|| "Project is not connected".to_string())?;
+        .ok_or_else(|| NOT_CONNECTED.to_string())?;
     {
         let project = user
             .projects
             .get_mut(project_id)
-            .ok_or_else(|| "Project is not connected".to_string())?;
+            .ok_or_else(|| NOT_CONNECTED.to_string())?;
         project.write_by_agent(&file_path, content, mode).map_err(|(_, error)| error)?;
     }
     user.next_seq = user.next_seq.saturating_add(1);
     let project = user
         .projects
         .get_mut(project_id)
-        .ok_or_else(|| "Project is not connected".to_string())?;
+        .ok_or_else(|| NOT_CONNECTED.to_string())?;
     touch_project(project, user.next_seq);
     Ok(MutationResponse {
         ok: true,
@@ -581,12 +592,12 @@ pub(crate) fn delete_project_file_for_user(
     let user = store
         .users
         .get_mut(user_key)
-        .ok_or_else(|| "Project is not connected".to_string())?;
+        .ok_or_else(|| NOT_CONNECTED.to_string())?;
     {
         let project = user
             .projects
             .get_mut(project_id)
-            .ok_or_else(|| "Project is not connected".to_string())?;
+            .ok_or_else(|| NOT_CONNECTED.to_string())?;
         if file_path == "Cargo.toml" {
             return Err("Cargo.toml cannot be deleted".to_string());
         }
@@ -604,7 +615,7 @@ pub(crate) fn delete_project_file_for_user(
     let project = user
         .projects
         .get_mut(project_id)
-        .ok_or_else(|| "Project is not connected".to_string())?;
+        .ok_or_else(|| NOT_CONNECTED.to_string())?;
     touch_project(project, user.next_seq);
     Ok(MutationResponse {
         ok: true,
@@ -630,12 +641,12 @@ pub(crate) fn move_project_file_for_user(
     let user = store
         .users
         .get_mut(user_key)
-        .ok_or_else(|| "Project is not connected".to_string())?;
+        .ok_or_else(|| NOT_CONNECTED.to_string())?;
     {
         let project = user
             .projects
             .get_mut(project_id)
-            .ok_or_else(|| "Project is not connected".to_string())?;
+            .ok_or_else(|| NOT_CONNECTED.to_string())?;
         if from_path == "Cargo.toml" {
             return Err("Cargo.toml cannot be moved".to_string());
         }
@@ -654,7 +665,7 @@ pub(crate) fn move_project_file_for_user(
     let project = user
         .projects
         .get_mut(project_id)
-        .ok_or_else(|| "Project is not connected".to_string())?;
+        .ok_or_else(|| NOT_CONNECTED.to_string())?;
     touch_project(project, user.next_seq);
     Ok(MutationResponse {
         ok: true,
@@ -702,7 +713,7 @@ pub(crate) async fn run_project_command_for_user(
             .and_then(|user| user.projects.get(project_id))
         else {
             pending.finish(Outcome::Invalid);
-            return Err("Project is not connected".to_string());
+            return Err(NOT_CONNECTED.to_string());
         };
         (project.files.clone(), project.revision)
     };
@@ -713,6 +724,7 @@ pub(crate) async fn run_project_command_for_user(
     };
 
     // Jobs count against the connection address, like jobs started from the page.
+    let asked = Instant::now();
     let mut ticket = match BUILD_QUEUE.enqueue(client) {
         Ok(ticket) => ticket,
         Err(e) => {
@@ -725,23 +737,7 @@ pub(crate) async fn run_project_command_for_user(
         return Err("Server shutting down".to_string());
     };
 
-    match run_mcp_job(job, &code, files, pending).await {
-        Ok(output) => {
-            let output = describe_job_output(&output);
-            Ok(CommandResponse {
-                ok: true,
-                command: command_name,
-                output,
-                revision,
-            })
-        }
-        Err(error) => Ok(CommandResponse {
-            ok: false,
-            command: command_name,
-            output: error,
-            revision,
-        }),
-    }
+    Ok(run_mcp_job(job, command_name, &code, files, revision, asked, pending).await)
 }
 
 #[post("/api/mcp/v1/browser/heartbeat")]
@@ -844,6 +840,7 @@ pub async fn browser_heartbeat(
                 delivered_seq: 0,
                 known_to_agents: HashMap::new(),
                 session_id: session_id.clone(),
+                active: false,
                 last_seen: Instant::now(),
             });
 
@@ -865,11 +862,9 @@ pub async fn browser_heartbeat(
             accepted.push(workspace.id.clone());
         }
         project.session_id = session_id.clone();
+        project.active = body.active_workspace_id.as_deref() == Some(project.id.as_str());
         project.last_seen = Instant::now();
-        summaries.push(project_summary(
-            project,
-            body.active_workspace_id.as_deref(),
-        ));
+        summaries.push(project_summary(project));
     }
 
     HttpResponse::Ok().json(BrowserHeartbeatResponse {
@@ -969,11 +964,14 @@ pub async fn list_projects(req: HttpRequest, state: Data<McpState>) -> impl Resp
         .map(|user| {
             user.projects
                 .values()
-                .map(|project| project_summary(project, None))
+                .map(project_summary)
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
 
+    if projects.is_empty() {
+        return error_response(StatusCode::NOT_FOUND, NOT_CONNECTED);
+    }
     HttpResponse::Ok().json(projects)
 }
 
@@ -1015,7 +1013,7 @@ pub async fn get_project(
         }
         None => error_response(
             actix_web::http::StatusCode::NOT_FOUND,
-            "Project is not connected",
+            NOT_CONNECTED,
         ),
     }
 }
@@ -1052,7 +1050,7 @@ pub async fn list_files(
     else {
         return error_response(
             actix_web::http::StatusCode::NOT_FOUND,
-            "Project is not connected",
+            NOT_CONNECTED,
         );
     };
 
@@ -1106,7 +1104,7 @@ pub async fn read_file(
     else {
         return error_response(
             actix_web::http::StatusCode::NOT_FOUND,
-            "Project is not connected",
+            NOT_CONNECTED,
         );
     };
 
@@ -1330,7 +1328,7 @@ pub async fn run_command(
             pending.finish(Outcome::Invalid);
             return error_response(
                 actix_web::http::StatusCode::NOT_FOUND,
-                "Project is not connected",
+                NOT_CONNECTED,
             );
         };
         (project.files.clone(), project.revision, user.client.clone())
@@ -1357,6 +1355,7 @@ pub async fn run_command(
     } else {
         crate::client_address::client_key(&req)
     };
+    let asked = Instant::now();
     let mut ticket = match BUILD_QUEUE.enqueue(&client) {
         Ok(ticket) => ticket,
         Err(error) => {
@@ -1375,23 +1374,7 @@ pub async fn run_command(
         );
     };
 
-    match run_mcp_job(job, &code, files, pending).await {
-        Ok(output) => {
-            let output = describe_job_output(&output);
-            HttpResponse::Ok().json(CommandResponse {
-                ok: true,
-                command: command_name,
-                output,
-                revision,
-            })
-        }
-        Err(error) => HttpResponse::Ok().json(CommandResponse {
-            ok: false,
-            command: command_name,
-            output: error,
-            revision,
-        }),
-    }
+    HttpResponse::Ok().json(run_mcp_job(job, command_name, &code, files, revision, asked, pending).await)
 }
 
 /// Runs a command's job and counts it in `pending`: invalid when the sandbox won't take the
@@ -1401,20 +1384,37 @@ pub async fn run_command(
 /// assistant's page closes while one of its tools runs.
 async fn run_mcp_job(
     job: Job,
+    command: String,
     code: &str,
     files: HashMap<String, String>,
+    revision: u64,
+    asked: Instant,
     pending: Pending,
-) -> Result<JobOutput, String> {
-    let project = match Project::prepare(code, Some(files)) {
-        Ok(project) => project,
+) -> CommandResponse {
+    let started = Instant::now();
+    let result = match Project::prepare(code, Some(files)) {
+        Ok(project) => {
+            let result = run_contract_job(job, &project, None).await;
+            pending.finish(if result.is_ok() { Outcome::Ok } else { Outcome::Failed });
+            result
+        }
         Err(error) => {
             pending.finish(Outcome::Invalid);
-            return Err(error);
+            Err(error)
         }
     };
-    let result = run_contract_job(job, &project, None).await;
-    pending.finish(if result.is_ok() { Outcome::Ok } else { Outcome::Failed });
-    result
+    let (ok, output) = match result {
+        Ok(output) => (true, describe_job_output(&output)),
+        Err(error) => (false, error),
+    };
+    CommandResponse {
+        ok,
+        command,
+        output: plain_text(&output),
+        revision,
+        queue_seconds: started.duration_since(asked).as_secs(),
+        run_seconds: started.elapsed().as_secs(),
+    }
 }
 
 fn describe_job_output(output: &JobOutput) -> String {
@@ -1423,6 +1423,17 @@ fn describe_job_output(output: &JobOutput) -> String {
         text.push_str(&format!("\nBuild artifact: {} bytes of WASM\n", wasm.len()));
     }
     text
+}
+
+/// A terminal's output as text: without its colours and other control sequences, and with what a
+/// line last showed where a progress display wrote over it (`\r`).
+fn plain_text(output: &str) -> String {
+    static CONTROL: Lazy<Regex> = Lazy::new(|| Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])").unwrap());
+    let text = CONTROL.replace_all(output, "");
+    text.split('\n')
+        .map(|line| line.trim_end_matches('\r').rsplit('\r').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn normalize_mcp_path(path: &str) -> Result<String, String> {
@@ -1866,5 +1877,37 @@ mod tests {
         let changes: serde_json::Value =
             actix_test::read_body_json(call("GET", "browser/changes?session_id=session-1&since=7", None).send_request(&app).await).await;
         assert_eq!(changes["projects"][0]["files"]["src/lib.rs"], "by the agent");
+    }
+
+    #[actix_web::test]
+    async fn an_agent_sees_which_workspace_is_open() {
+        let app = relay!();
+        for (open, expected) in [("w", true), ("another", false)] {
+            let heartbeat = json!({
+                "session_id": "session-1",
+                "active_workspace_id": open,
+                "lastSeq": 0,
+                "workspaces": [{ "id": "w", "name": "Demo", "files": { "src/lib.rs": "a", "Cargo.toml": "x" } }]
+            });
+            assert_eq!(call("POST", "browser/heartbeat", Some(heartbeat)).send_request(&app).await.status(), StatusCode::OK);
+            let projects: serde_json::Value = actix_test::read_body_json(call("GET", "projects", None).send_request(&app).await).await;
+            assert_eq!(projects[0]["active"], expected);
+        }
+    }
+
+    #[actix_web::test]
+    async fn a_key_that_no_page_uses_gets_a_hint() {
+        let app = relay!();
+        let response = call("GET", "projects", None).send_request(&app).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(body["error"], NOT_CONNECTED);
+    }
+
+    #[test]
+    fn terminal_output_becomes_plain_text() {
+        assert_eq!(plain_text("\x1b[0m\x1b[1m\x1b[33mwarning\x1b[0m: unused\r\nnext\n"), "warning: unused\nnext\n");
+        assert_eq!(plain_text("Building 1/3\rBuilding 2/3\rBuilding 3/3\ndone"), "Building 3/3\ndone");
+        assert_eq!(plain_text("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ [1m] 5% é\n"), "link [1m] 5% é\n");
     }
 }
