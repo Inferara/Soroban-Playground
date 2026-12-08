@@ -127,6 +127,10 @@ Browser relay endpoints:
 
 The heartbeat's `accepted` lists the workspaces whose files the server took. It doesn't take a workspace that an agent has changed since the page last fetched changes: the page merges the two, and sends the result.
 
+`GET /api/mcp/v1/projects` answers `404` when no page shares anything with this key. In its answer, `active` is true for the workspace that is open in the page.
+
+A command's answer has its `output` as plain text, and how long it waited in the build queue (`queue_seconds`) and ran (`run_seconds`).
+
 Replacing a file answers `409` if the user has changed it in the browser since an agent last read or wrote it. Read it again first.
 
 Builds, tests and audits started here count against the user signed in on the page that shares the project.

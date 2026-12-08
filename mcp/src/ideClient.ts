@@ -42,6 +42,9 @@ export interface CommandResponse {
   command: string;
   output: string;
   revision: number;
+  /** How long it waited in the build queue, and how long it then ran. */
+  queue_seconds?: number;
+  run_seconds?: number;
 }
 
 type FetchLike = typeof fetch;
