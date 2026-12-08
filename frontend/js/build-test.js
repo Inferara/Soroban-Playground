@@ -30,9 +30,9 @@ async function compileCode() {
       body: JSON.stringify({ files: allFiles }),
     });
     if (!response.ok) {
-      const resultText = await failedResponseText(response);
-      appendConsoleText(consoleEl, resultText);
-      statusEl.innerText = `Compilation failed: ${elapsedSeconds(startTime)}s`;
+      const failure = await describeFailedResponse(response, `Compilation failed: ${elapsedSeconds(startTime)}s`);
+      appendConsoleText(consoleEl, failure.text);
+      statusEl.innerText = failure.status;
       buildFailureReason = 'http_error';
       return;
     }
@@ -207,9 +207,9 @@ async function runTestPanelCommand({
     });
 
     if (!response.ok) {
-      const resultText = await failedResponseText(response);
-      appendConsoleText(consoleEl, resultText);
-      statusEl.innerText = errorStatus;
+      const failure = await describeFailedResponse(response, errorStatus);
+      appendConsoleText(consoleEl, failure.text);
+      statusEl.innerText = failure.status;
       failureReason = 'http_error';
       return;
     }

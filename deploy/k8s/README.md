@@ -239,8 +239,10 @@ and apply (`verify.sh` then fails its sign-in checks). `src/auth.rs` describes h
 - Every 15 minutes of use the server asks the portal again. A login the portal disabled, or one
   whose refresh it refuses, is signed out. If the portal doesn't answer, sessions go on for at
   most an hour after its last answer.
-- Sessions live in memory, so a pod restart signs everyone out. They also end after 7 days
-  without use, or 30 days.
+- The portal refuses a refresh after an hour, so an hour without use ends a session. A page
+  that's open and visible asks every 5 minutes, which counts as use.
+- Sessions live in memory, so a pod restart signs everyone out. They end after 30 days in any
+  case.
 - Only the login id and the display name are kept, not the email address.
 
 | Variable | Default | What |
