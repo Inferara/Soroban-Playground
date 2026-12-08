@@ -74,11 +74,13 @@ On Windows, `npx` is a script that most clients can't start themselves. Let `cmd
 "args": ["/c", "npx", "-y", "--allow-remote=root", "--package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz", "soropg-mcp"]
 ```
 
-The Claude Code command in PowerShell needs quotes around the `--`:
+The Claude Code command needs quotes around the `--`, because PowerShell drops a bare one:
 
 ```powershell
-claude mcp add --env SOROPG_API_URL=https://your-ide-address --env SOROPG_API_KEY=your-key --scope user soropg '--' cmd /c npx -y --allow-remote=root --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
+claude mcp add --env SOROPG_API_URL=https://your-ide-address --env SOROPG_API_KEY=your-key --scope user soropg "--" cmd /c npx -y --allow-remote=root --package=https://your-ide-address/mcp/soropg-mcp-HASH.tgz soropg-mcp
 ```
+
+If PowerShell says that running scripts is disabled, run the command in Command Prompt.
 
 ## Optional settings
 

@@ -13,7 +13,7 @@ test('the Claude Code command', () => {
   );
   assert.match(
     mcpSetupText('claude-code', { ...ide, windows: true }),
-    / --scope user soropg '--' cmd \/c npx -y --allow-remote=root /,
+    / --scope user soropg "--" cmd \/c npx -y --allow-remote=root /,
   );
 });
 
@@ -44,7 +44,7 @@ test('the JSON config', () => {
 });
 
 test('the hint says where it goes', () => {
-  assert.match(mcpSetupHint('claude-code', true), /PowerShell/);
+  assert.match(mcpSetupHint('claude-code', true), /PowerShell or Command Prompt/);
   assert.match(mcpSetupHint('codex', false), /config\.toml/);
   assert.match(mcpSetupHint('json', false), /MCP config/);
 });
