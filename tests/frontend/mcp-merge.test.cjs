@@ -90,7 +90,8 @@ test('an agent is told no more than it needs', () => {
     { path: 'a' },
     { path: 'b', line: 1, yours: ['x'.repeat(300)], kept: [...Array(20).fill('y'), '(10 more lines)'] },
   ]);
-  assert.equal(notAppliedSummary(Array(50).fill({ path: 'a' })).length, 20);
+  const many = [...Array(50).fill({ path: 'a' }), { path: 'b' }];
+  assert.deepEqual(notAppliedSummary(many), [...Array(20).fill({ path: 'a' }), { path: 'b' }]);
 });
 
 test('the editor edits turn its text into the new one', () => {

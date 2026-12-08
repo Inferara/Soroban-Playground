@@ -31,8 +31,12 @@ const CLOSED_TTL: Duration = Duration::from_secs(10 * 60);
 /// for changes. It asks every 2 seconds, less often in the background.
 const CONFIRM_WAIT: Duration = Duration::from_secs(8);
 const PAGE_SILENT: Duration = Duration::from_secs(10);
-/// How much of what agents' edits lost is kept per project, until an agent is told.
-const MAX_NOT_APPLIED: usize = 20;
+/// What agents' edits lost is kept for the answers that still wait: this many entries per project,
+/// for this long, and this much of each.
+const MAX_NOT_APPLIED: usize = 100;
+const NOT_APPLIED_TTL: Duration = Duration::from_secs(60);
+const MAX_NOT_APPLIED_LINES: usize = 21;
+const MAX_NOT_APPLIED_CHARS: usize = 300;
 const MAX_FILES: usize = 200;
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
@@ -76,8 +80,8 @@ struct ProjectRecord {
     confirmed_seq: u64,
     /// When the page last asked for changes.
     last_polled: Option<Instant>,
-    /// What agents' edits lost to the user's, until an agent is told or reads the file.
-    not_applied: Vec<NotApplied>,
+    /// What agents' edits lost to the user's lately.
+    not_applied: Vec<Lost>,
     /// The files agents have read or written, as they last knew them.
     known_to_agents: HashMap<String, [u8; 32]>,
     session_id: String,
@@ -91,10 +95,28 @@ impl ProjectRecord {
         self.change_seq > self.delivered_seq
     }
 
+    /// The page has merged agents' changes up to `seq` with the user's, and these were `lost`.
+    fn page_merged(&mut self, seq: u64, lost: &[NotApplied], page_files: &HashMap<String, String>) {
+        self.not_applied.retain(|lost| lost.at.elapsed() < NOT_APPLIED_TTL);
+        if seq <= self.confirmed_seq {
+            return;
+        }
+        let edits = self.confirmed_seq + 1..=seq;
+        self.confirmed_seq = seq;
+        let short = |lines: &[String]| lines.iter().take(MAX_NOT_APPLIED_LINES).map(|line| line.chars().take(MAX_NOT_APPLIED_CHARS).collect()).collect();
+        // The user's lines stayed, so their file is there.
+        self.not_applied.extend(lost.iter().filter(|lost| page_files.contains_key(&lost.path)).map(|lost| Lost {
+            edits: edits.clone(),
+            at: Instant::now(),
+            what: NotApplied { path: lost.path.clone(), line: lost.line, yours: short(&lost.yours), kept: short(&lost.kept) },
+        }));
+        let extra = self.not_applied.len().saturating_sub(MAX_NOT_APPLIED);
+        self.not_applied.drain(..extra);
+    }
+
     /// An agent reads a file.
     fn read_by_agent(&mut self, path: &str) -> Option<String> {
         let content = self.files.get(path)?.clone();
-        self.not_applied.retain(|lost| lost.path != path);
         self.known_to_agents.insert(path.to_string(), Sha256::digest(content.as_bytes()).into());
         Some(content)
     }
@@ -145,6 +167,15 @@ pub struct NotApplied {
     pub yours: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
+}
+
+/// Lost in a merge of these edits (their seqs). The page only gets the text they led to, so it can't
+/// tell which of them lost it.
+#[derive(Clone)]
+struct Lost {
+    edits: std::ops::RangeInclusive<u64>,
+    at: Instant,
+    what: NotApplied,
 }
 
 #[derive(Deserialize)]
@@ -448,7 +479,8 @@ fn touch_project(project: &mut ProjectRecord, seq: u64) {
 }
 
 /// Finishes the answer to an agent's edit of `paths`: waits until the page has merged the edit with
-/// what the user was typing, and says what was lost.
+/// what the user was typing, and says what was lost. When several edits of a file were merged at once,
+/// each one's answer has all that was lost in the file.
 pub(crate) async fn confirm_edit(
     state: &Data<McpState>,
     user_key: &str,
@@ -460,13 +492,16 @@ pub(crate) async fn confirm_edit(
     let asked = Instant::now();
     loop {
         {
-            let Ok(mut store) = state.store.lock() else { break };
+            let Ok(store) = state.store.lock() else { break };
             // The page may be closed by now.
-            let Some(project) = store.users.get_mut(user_key).and_then(|user| user.projects.get_mut(project_id)) else { break };
+            let Some(project) = store.users.get(user_key).and_then(|user| user.projects.get(project_id)) else { break };
             if project.confirmed_seq >= response.seq {
-                let (lost, others) = std::mem::take(&mut project.not_applied).into_iter().partition(|lost: &NotApplied| paths.contains(&lost.path));
-                project.not_applied = others;
-                response.not_applied = lost;
+                response.not_applied = project
+                    .not_applied
+                    .iter()
+                    .filter(|lost| lost.edits.contains(&response.seq) && paths.contains(&lost.what.path))
+                    .map(|lost| lost.what.clone())
+                    .collect();
                 if !response.not_applied.is_empty() {
                     response.ok = false;
                     response.message = Some(describe_not_applied(&response.not_applied));
@@ -928,10 +963,7 @@ pub async fn browser_heartbeat(
             if body.last_seq.unwrap_or(0) >= project.change_seq {
                 project.delivered_seq = project.change_seq;
             }
-            project.confirmed_seq = project.confirmed_seq.max(body.last_seq.unwrap_or(0));
-            project.not_applied.extend(workspace.not_applied.iter().cloned());
-            let extra = project.not_applied.len().saturating_sub(MAX_NOT_APPLIED);
-            project.not_applied.drain(..extra);
+            project.page_merged(body.last_seq.unwrap_or(0), &workspace.not_applied, &workspace.files);
         } else if project.has_undelivered_changes() {
             // Another page shares the project now, which hasn't seen these changes either.
             user.next_seq = user.next_seq.saturating_add(1);
@@ -1094,7 +1126,6 @@ pub async fn get_project(
             for path in project.files.keys().cloned().collect::<Vec<_>>() {
                 project.read_by_agent(&path);
             }
-            project.not_applied.clear();
             HttpResponse::Ok().json(project_snapshot(project))
         }
         None => error_response(
@@ -1977,7 +2008,7 @@ mod tests {
 
         let lost = json!([
             { "path": "src/lib.rs", "line": 1, "yours": ["agent"], "kept": ["user"] },
-            { "path": "src/other.rs" }
+            { "path": "Cargo.toml" }
         ]);
         let asked = Instant::now();
         let (response, _) = tokio::join!(replace("agent\nb2").send_request(&app), async {
@@ -2004,6 +2035,61 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn edits_merged_at_once_are_all_told_what_was_lost() {
+        let app = relay!();
+        share("session-1", 0, "a\nb").send_request(&app).await;
+        call("GET", "browser/changes?session_id=session-1&since=0", None).send_request(&app).await;
+
+        let lost = json!([{ "path": "src/lib.rs", "line": 2, "yours": ["b2"], "kept": ["user"] }]);
+        let cargo = call("POST", "projects/w/file", Some(json!({ "path": "Cargo.toml", "content": "y", "mode": "replace" })));
+        let (first, second, other, _) = tokio::join!(
+            replace("a1\nb").send_request(&app),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                replace("a1\nb2").send_request(&app).await
+            },
+            cargo.send_request(&app),
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                page_merges!(&app, 0, "a1\nuser", lost);
+            }
+        );
+        for response in [first, second] {
+            let edit: serde_json::Value = actix_test::read_body_json(response).await;
+            assert_eq!((&edit["ok"], &edit["notApplied"]), (&json!(false), &lost), "{edit}");
+        }
+        let edit: serde_json::Value = actix_test::read_body_json(other).await;
+        assert_eq!(edit["ok"], true, "another file: {edit}");
+
+        // The next edit of the file isn't told about it again.
+        call("GET", READ, None).send_request(&app).await;
+        let (response, _) = tokio::join!(replace("a3\nuser").send_request(&app), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            page_merges!(&app, 3, "a3\nuser", json!([]));
+        });
+        let edit: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(edit, json!({ "ok": true, "revision": 4, "seq": 4 }));
+    }
+
+    #[actix_web::test]
+    async fn a_page_cannot_fill_the_memory_with_what_was_lost() {
+        let app = relay!();
+        share("session-1", 0, "a").send_request(&app).await;
+        call("GET", "browser/changes?session_id=session-1&since=0", None).send_request(&app).await;
+        let entry = json!({ "path": "src/lib.rs", "line": 1, "yours": vec!["é".repeat(310); 22], "kept": [] });
+        let mut lost = vec![entry; 110];
+        lost.push(json!({ "path": "src/not-there.rs" }));
+        let (response, _) = tokio::join!(replace("b").send_request(&app), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            page_merges!(&app, 0, "user", json!(lost));
+        });
+        let edit: serde_json::Value = actix_test::read_body_json(response).await;
+        let told = edit["notApplied"].as_array().unwrap();
+        assert_eq!(told.len(), MAX_NOT_APPLIED);
+        assert_eq!(told[0]["yours"], json!(vec!["é".repeat(MAX_NOT_APPLIED_CHARS); MAX_NOT_APPLIED_LINES]));
+    }
+
+    #[actix_web::test]
     async fn an_edit_the_page_has_not_taken_says_so() {
         let app = relay!();
         share("session-1", 0, "v1").send_request(&app).await;
@@ -2013,7 +2099,7 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(1));
         assert_eq!(edit, json!({ "ok": true, "revision": 1, "seq": 1, "message": NOT_CONFIRMED }));
 
-        // Its merge comes later. An agent that has read the file since isn't told about it any more.
+        // Its merge comes later. The next edit isn't told about it: that one lost nothing.
         page_merges!(&app, 0, "user", json!([{ "path": "src/lib.rs", "line": 1, "yours": ["v2"], "kept": ["user"] }]));
         call("GET", READ, None).send_request(&app).await;
         let (response, _) = tokio::join!(replace("v3").send_request(&app), async {

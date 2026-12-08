@@ -166,15 +166,16 @@ function mergeWorkspaceFiles(base, mine, theirs) {
   return { files, notApplied };
 }
 
-// As much of `notApplied` as the agent needs.
+// As much of `notApplied` as agents need: something for each file, so that each edit's agent is told.
 function notAppliedSummary(notApplied) {
   const short = (lines) => [
     ...lines.slice(0, 20).map((line) => line.slice(0, 300)),
     ...(lines.length > 20 ? [`(${lines.length - 20} more lines)`] : []),
   ];
-  return notApplied.slice(0, 20).map(({ yours, kept, ...where }) => (
-    yours ? { ...where, yours: short(yours), kept: short(kept) } : where
-  ));
+  const counts = {};
+  return notApplied
+    .filter(({ path }) => (counts[path] = (counts[path] || 0) + 1) <= 20)
+    .map(({ yours, kept, ...where }) => (yours ? { ...where, yours: short(yours), kept: short(kept) } : where));
 }
 
 // The edits that turn the editor's text into `text`, as Monaco takes them. Editing only the lines that
