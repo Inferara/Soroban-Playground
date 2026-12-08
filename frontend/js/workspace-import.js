@@ -31,13 +31,13 @@ function nameForImportedPath(path) {
 
 // The same for the address of a file.
 function nameForImportedUrl(url) {
-  let parsed;
+  let parsed, path;
   try {
     parsed = new URL(url);
+    path = decodeURIComponent(parsed.pathname);
   } catch {
     return '';
   }
-  const path = decodeURIComponent(parsed.pathname);
   if (parsed.hostname === 'gist.githubusercontent.com') {
     const [, , , , file] = path.split('/').filter(Boolean);
     return nameForImportedPath(file);
