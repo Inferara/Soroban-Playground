@@ -89,6 +89,8 @@
                     <label for="mcp-api-key">User API Key</label>
                     <div class="ai-key-row">
                       <input type="text" id="mcp-api-key" readonly placeholder="Generate a key to enable MCP access" />
+                      <button id="show-mcp-key" class="ai-copy-button" type="button" title="Show the key" aria-label="Show the key"><i class="fas fa-eye"></i></button>
+                      <button class="ai-copy-button" type="button" data-copy-target="mcp-api-key" title="Copy the key" aria-label="Copy the key"><i class="fas fa-copy"></i></button>
                       <button id="generate-mcp-key" class="primary-button" type="button" title="Generate or reset MCP key">
                         <i class="fas fa-key"></i> Generate
                       </button>

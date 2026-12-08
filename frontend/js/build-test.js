@@ -49,6 +49,11 @@ async function compileCode() {
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let pending = '';
+    let output = '';
+    const show = (text) => {
+      output += text;
+      appendConsoleText(consoleEl, text);
+    };
     let wasmBase64 = '';
     let inWasm = false;
 
@@ -65,12 +70,12 @@ async function compileCode() {
           const idx = pending.indexOf(WASM_BASE64_START);
           if (idx === -1) {
             if (pending.length > startHold) {
-              appendConsoleText(consoleEl, pending.slice(0, -startHold));
+              show(pending.slice(0, -startHold));
               pending = pending.slice(-startHold);
             }
             break;
           }
-          appendConsoleText(consoleEl, pending.slice(0, idx));
+          show(pending.slice(0, idx));
           pending = pending.slice(idx + WASM_BASE64_START.length);
           inWasm = true;
         } else {
@@ -94,9 +99,10 @@ async function compileCode() {
       if (inWasm) {
         wasmBase64 += pending;
       } else {
-        appendConsoleText(consoleEl, pending);
+        show(pending);
       }
     }
+    showProblemsInEditor(output, allFiles);
 
     if (wasmBase64.trim()) {
       const cleaned = wasmBase64.replace(/\s+/g, '');
@@ -242,6 +248,7 @@ async function runTestPanelCommand({
       output += tail;
       appendConsoleText(consoleEl, tail);
     }
+    showProblemsInEditor(output, allFiles);
     if (!hasErrors && onFinished) onFinished(consoleEl, output);
 
     commandStatus = hasErrors ? 'failed' : 'success';

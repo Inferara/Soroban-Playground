@@ -196,6 +196,38 @@ body[data-theme="light"] .ai-terminal-form {
   color: #f4f7ff;
 }
 
+.ai-terminal-line .markdown-heading {
+  font-weight: 700;
+}
+
+.ai-terminal-line .markdown-text:empty {
+  height: 0.7em;
+}
+
+.ai-terminal-line .markdown-item {
+  display: flex;
+  gap: 1ch;
+}
+
+.ai-terminal-line .markdown-code,
+.ai-terminal-line code {
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.1);
+  font: inherit;
+}
+
+.ai-terminal-line .markdown-code {
+  margin: 4px 0;
+  padding: 6px 8px;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  white-space: pre;
+}
+
+.ai-terminal-line code {
+  padding: 0 4px;
+}
+
 .ai-terminal-line.error {
   color: #ff8b8b;
 }

@@ -42,6 +42,8 @@
   --console-bg: #000000;
   --console-text: #00cc00;
   --console-link: #00ff00;
+  --console-error: #ff7b7b;
+  --console-warning: #ffc857;
   --method-border: rgba(255, 255, 255, 0.08);
   --method-box-bg: linear-gradient(135deg, rgba(var(--accent-rgb), 0.08), rgba(0, 0, 0, 0) 45%);
   --method-box-shadow: 0 10px 24px rgba(0, 0, 0, 0.25);
@@ -97,6 +99,8 @@ body[data-theme="light"] {
   --console-bg: #f7f9fc;
   --console-text: #176b34;
   --console-link: #1b61cf;
+  --console-error: #b3261e;
+  --console-warning: #8a5a00;
   --method-border: rgba(20, 20, 50, 0.10);
   --method-box-bg: linear-gradient(135deg, rgba(var(--accent-rgb), 0.1), rgba(255, 255, 255, 0) 55%);
   --method-box-shadow: 0 10px 24px rgba(148, 163, 184, 0.16);
@@ -872,6 +876,14 @@ h1 {
   color: inherit;
   background: transparent;
   white-space: pre;
+}
+
+.console .console-line.error {
+  color: var(--console-error);
+}
+
+.console .console-line.warning {
+  color: var(--console-warning);
 }
 
 .console a {
