@@ -303,6 +303,7 @@ function setupMcpSettings() {
       localStorage.setItem(MCP_API_KEY_STORAGE_KEY, key);
       mcpLastSeq = 0;
       mcpServerFiles.clear();
+      mcpNotApplied.clear();
       refreshMcpSettingsUi();
       publishMcpWorkspaces();
       setMcpStatus('MCP key generated. Keep this browser tab open while agents work.');
@@ -572,6 +573,7 @@ function getMcpWorkspacePayload() {
     files: { ...workspace.files },
     lastOpenFile: workspace.lastOpenFile,
     updatedAt: workspace.updatedAt,
+    notApplied: mcpNotApplied.get(workspace.id),
   }));
 }
 
@@ -598,7 +600,7 @@ const pollMcpChanges = oneAtATime(fetchMcpChanges);
 
 async function sendMcpWorkspaces() {
   const apiKey = getMcpApiKey();
-  if (!apiKey || isApplyingMcpUpdate) return;
+  if (!apiKey || isApplyingMcpUpdate) return false;
 
   try {
     isPublishingMcpSnapshot = true;
@@ -628,12 +630,15 @@ async function sendMcpWorkspaces() {
     workspacePayload.forEach(({ id, files: sent }) => {
       if (accepted.includes(id)) mcpServerFiles.set(id, sent);
     });
+    mcpNotApplied.clear();
     mcpLastSyncAt = Date.now();
     refreshMcpSettingsUi();
     setMcpStatus('MCP bridge connected. Keep this browser tab open while agents work.');
+    return true;
   } catch (error) {
     isPublishingMcpSnapshot = false;
     setMcpStatus(error?.message || 'MCP bridge publish failed.', true);
+    return false;
   }
 }
 
@@ -653,32 +658,35 @@ async function fetchMcpChanges() {
     if (!response.ok) return;
     const payload = await response.json();
     const nextSeq = typeof payload.seq === 'number' ? payload.seq : mcpLastSeq;
-    if (Array.isArray(payload.projects) && payload.projects.length) {
-      applyMcpProjectUpdates(payload.projects);
-      mcpLastSeq = nextSeq;
-      // The server needs what the user typed meanwhile, too.
-      scheduleMcpPublish();
-    }
+    const status = payload.projects?.length ? applyMcpProjectUpdates(payload.projects) : '';
     mcpLastSeq = nextSeq;
+    if (status) {
+      // The agent waits for this: what its edit became, with what the user typed meanwhile.
+      if (await sendMcpWorkspaces()) setMcpStatus(status);
+    }
   } catch (error) {
     console.warn('MCP change polling failed:', error);
   }
 }
 
+// Makes the changes in this page, and returns what to say about them.
 function applyMcpProjectUpdates(projects) {
   saveCurrentFile();
   isApplyingMcpUpdate = true;
   try {
     let activeChanged = false;
-    let anyConflict = false;
+    let status = 'Applied remote MCP workspace edits.';
     projects.forEach((project) => {
       const index = workspaces.findIndex((workspace) => workspace.id === project.id);
       if (index === -1) return;
       const workspace = workspaces[index];
       const serverFiles = normalizeWorkspaceFiles(project.files || {});
-      const { files: nextFiles, conflict } = mergeWorkspaceFiles(mcpServerFiles.get(project.id), workspace.files, serverFiles);
+      const { files: nextFiles, notApplied } = mergeWorkspaceFiles(mcpServerFiles.get(project.id), workspace.files, serverFiles);
       mcpServerFiles.set(project.id, serverFiles);
-      anyConflict = anyConflict || conflict;
+      if (notApplied.length) {
+        status = 'An agent changed lines you were changing too. Yours were kept.';
+        mcpNotApplied.set(project.id, notAppliedSummary([...(mcpNotApplied.get(project.id) || []), ...notApplied]));
+      }
       const stillThere = Object.hasOwn(nextFiles, workspace.lastOpenFile);
       workspaces[index] = {
         ...workspace,
@@ -699,9 +707,7 @@ function applyMcpProjectUpdates(projects) {
 
     if (activeChanged) showMcpEdits();
     renderWorkspaceManager();
-    setMcpStatus(anyConflict
-      ? 'An agent changed lines you were changing too. Yours were kept.'
-      : 'Applied remote MCP workspace edits.');
+    return status;
   } finally {
     isApplyingMcpUpdate = false;
   }

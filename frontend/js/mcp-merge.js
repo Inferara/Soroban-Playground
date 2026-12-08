@@ -1,6 +1,9 @@
 // Merges what an agent changed over MCP with what the user changed in the browser meanwhile, so
 // neither loses the other's edits. `base` is what both started from.
 
+// Agents write files with LF, whatever line ends they had.
+const withLf = (text) => text.replaceAll('\r\n', '\n');
+
 // The changes that turn one list of lines into another: [{ start, end, lines }], where `lines`
 // replace the old lines from `start` up to `end`.
 function lineChanges(oldLines, newLines) {
@@ -54,10 +57,15 @@ function lineChanges(oldLines, newLines) {
 }
 
 // Merges two versions of a text. Where both changed the same lines, the user's (`mine`) stay, and
-// `conflict` is true.
+// `notApplied` has the agent's: [{ line, yours, kept }], where `yours` are the agent's lines, and
+// `kept` the user's, which start at `line` of the merged text. The user's line ends stay, too.
 function mergeText(base, mine, theirs) {
-  if (mine === base || mine === theirs) return { text: theirs, conflict: false };
-  if (theirs === base) return { text: mine, conflict: false };
+  if (mine.includes('\r\n')) {
+    const { text, notApplied } = mergeText(withLf(base), withLf(mine), withLf(theirs));
+    return { text: text.replaceAll('\n', '\r\n'), notApplied };
+  }
+  if (mine === base || mine === theirs) return { text: theirs, notApplied: [] };
+  if (theirs === base) return { text: mine, notApplied: [] };
 
   const lines = base.split('\n');
   const myChanges = lineChanges(lines, mine.split('\n'));
@@ -74,7 +82,7 @@ function mergeText(base, mine, theirs) {
   const isBefore = (a, b) => a.end <= b.start && (a.start < b.start || b.end > b.start);
 
   const merged = [];
-  let conflict = false;
+  const notApplied = [];
   let at = 0;
   const take = (change) => {
     merged.push(...lines.slice(at, change.start), ...change.lines);
@@ -108,51 +116,73 @@ function mergeText(base, mine, theirs) {
         // Line by line.
         baseLines.forEach((line, n) => {
           merged.push(myLines[n] === line ? theirLines[n] : myLines[n]);
-          if (myLines[n] !== line && theirLines[n] !== line && myLines[n] !== theirLines[n]) conflict = true;
+          if (myLines[n] !== line && theirLines[n] !== line && myLines[n] !== theirLines[n]) {
+            const last = notApplied.at(-1);
+            if (last && last.line + last.kept.length === merged.length) {
+              last.yours.push(theirLines[n]);
+              last.kept.push(myLines[n]);
+            } else {
+              notApplied.push({ line: merged.length, yours: [theirLines[n]], kept: [myLines[n]] });
+            }
+          }
         });
       } else {
         merged.push(...myLines);
         if (myLines.join('\n') !== theirLines.join('\n')) {
           // Where both only added lines, both stay.
           if (start === end) merged.push(...theirLines);
-          else conflict = true;
+          else notApplied.push({ line: merged.length - myLines.length + 1, yours: theirLines, kept: myLines });
         }
       }
     }
   }
   merged.push(...lines.slice(at));
-  return { text: merged.join('\n'), conflict };
+  return { text: merged.join('\n'), notApplied };
 }
 
 // Merges two versions of a workspace's files ({ path: text }). Without a `base`, theirs is taken. A
-// file that one side deleted and the other changed is kept.
+// file that one side deleted and the other changed is kept. `notApplied` has what the agent's side
+// lost: mergeText's, with the file's `path`, or only the `path` of a file that it couldn't delete.
 function mergeWorkspaceFiles(base, mine, theirs) {
-  if (!base) return { files: { ...theirs }, conflict: false };
+  if (!base) return { files: { ...theirs }, notApplied: [] };
   const files = {};
-  let conflict = false;
+  const notApplied = [];
   new Set([...Object.keys(theirs), ...Object.keys(mine)]).forEach((path) => {
     let text;
     if (mine[path] === base[path]) {
       text = theirs[path];
     } else if (theirs[path] === base[path] || theirs[path] === undefined) {
       text = mine[path];
+      if (theirs[path] === undefined && base[path] !== undefined) notApplied.push({ path });
     } else if (mine[path] === undefined) {
       text = theirs[path];
     } else {
       const merged = mergeText(base[path] ?? '', mine[path], theirs[path]);
       text = merged.text;
-      conflict = conflict || merged.conflict;
+      notApplied.push(...merged.notApplied.map((lines) => ({ path, ...lines })));
     }
     if (text !== undefined) files[path] = text;
   });
-  return { files, conflict };
+  return { files, notApplied };
+}
+
+// As much of `notApplied` as agents need: something for each file, so that each edit's agent is told.
+function notAppliedSummary(notApplied) {
+  const short = (lines) => [
+    ...lines.slice(0, 20).map((line) => line.slice(0, 300)),
+    ...(lines.length > 20 ? [`(${lines.length - 20} more lines)`] : []),
+  ];
+  const counts = {};
+  return notApplied
+    .filter(({ path }) => (counts[path] = (counts[path] || 0) + 1) <= 20)
+    .map(({ yours, kept, ...where }) => (yours ? { ...where, yours: short(yours), kept: short(kept) } : where));
 }
 
 // The edits that turn the editor's text into `text`, as Monaco takes them. Editing only the lines that
 // differ keeps the cursor in its place, and undo.
 function editorEdits(model, text) {
-  const oldLines = model.getValue().split('\n');
-  return lineChanges(oldLines, text.split('\n')).map(({ start, end, lines }) => {
+  const oldLines = withLf(model.getValue()).split('\n');
+  return lineChanges(oldLines, withLf(text).split('\n')).map(({ start, end, lines }) => {
     if (end < oldLines.length) {
       return {
         range: { startLineNumber: start + 1, startColumn: 1, endLineNumber: end + 1, endColumn: 1 },
@@ -169,4 +199,4 @@ function editorEdits(model, text) {
   });
 }
 
-if (typeof module !== 'undefined') module.exports = { lineChanges, mergeText, mergeWorkspaceFiles, editorEdits };
+if (typeof module !== 'undefined') module.exports = { lineChanges, mergeText, mergeWorkspaceFiles, notAppliedSummary, editorEdits };

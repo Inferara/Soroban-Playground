@@ -27,6 +27,16 @@ use crate::{
 const SESSION_TTL: Duration = Duration::from_secs(90);
 /// How long agents' edits that no page has fetched are kept after their page went away.
 const CLOSED_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long an agent's edit waits for the page to say what became of it, while the page is asking
+/// for changes. It asks every 2 seconds, less often in the background.
+const CONFIRM_WAIT: Duration = Duration::from_secs(8);
+const PAGE_SILENT: Duration = Duration::from_secs(10);
+/// What agents' edits lost is kept for the answers that still wait: this many entries per project,
+/// for this long, and this much of each.
+const MAX_NOT_APPLIED: usize = 100;
+const NOT_APPLIED_TTL: Duration = Duration::from_secs(60);
+const MAX_NOT_APPLIED_LINES: usize = 21;
+const MAX_NOT_APPLIED_CHARS: usize = 300;
 const MAX_FILES: usize = 200;
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
@@ -66,6 +76,12 @@ struct ProjectRecord {
     change_seq: u64,
     /// The last change the page that shares the project has fetched.
     delivered_seq: u64,
+    /// The last change the page has told what became of it, in a heartbeat.
+    confirmed_seq: u64,
+    /// When the page last asked for changes.
+    last_polled: Option<Instant>,
+    /// What agents' edits lost to the user's lately.
+    not_applied: Vec<Lost>,
     /// The files agents have read or written, as they last knew them.
     known_to_agents: HashMap<String, [u8; 32]>,
     session_id: String,
@@ -77,6 +93,25 @@ struct ProjectRecord {
 impl ProjectRecord {
     fn has_undelivered_changes(&self) -> bool {
         self.change_seq > self.delivered_seq
+    }
+
+    /// The page has merged agents' changes up to `seq` with the user's, and these were `lost`.
+    fn page_merged(&mut self, seq: u64, lost: &[NotApplied], page_files: &HashMap<String, String>) {
+        self.not_applied.retain(|lost| lost.at.elapsed() < NOT_APPLIED_TTL);
+        if seq <= self.confirmed_seq {
+            return;
+        }
+        let edits = self.confirmed_seq + 1..=seq;
+        self.confirmed_seq = seq;
+        let short = |lines: &[String]| lines.iter().take(MAX_NOT_APPLIED_LINES).map(|line| line.chars().take(MAX_NOT_APPLIED_CHARS).collect()).collect();
+        // The user's lines stayed, so their file is there.
+        self.not_applied.extend(lost.iter().filter(|lost| page_files.contains_key(&lost.path)).map(|lost| Lost {
+            edits: edits.clone(),
+            at: Instant::now(),
+            what: NotApplied { path: lost.path.clone(), line: lost.line, yours: short(&lost.yours), kept: short(&lost.kept) },
+        }));
+        let extra = self.not_applied.len().saturating_sub(MAX_NOT_APPLIED);
+        self.not_applied.drain(..extra);
     }
 
     /// An agent reads a file.
@@ -117,6 +152,32 @@ const NOT_CONNECTED: &str = "No open IDE tab shares this with your API key. Open
 const CHANGED_IN_BROWSER: &str =
     "The user has changed this file in the browser since you last read it. Read it again, then make your edit.";
 
+const NOT_CONFIRMED: &str =
+    "The IDE tab hasn't picked up this edit yet. If the user is changing the same lines, theirs will stay.";
+
+/// What an agent's edit lost, because the user was changing the same lines. Without `line`, the
+/// edit deleted or moved the file, which is still there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NotApplied {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    /// The agent's lines, and the user's that are there instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yours: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
+}
+
+/// Lost in a merge of these edits (their seqs). The page only gets the text they led to, so it can't
+/// tell which of them lost it.
+#[derive(Clone)]
+struct Lost {
+    edits: std::ops::RangeInclusive<u64>,
+    at: Instant,
+    what: NotApplied,
+}
+
 #[derive(Deserialize)]
 pub struct BrowserHeartbeatRequest {
     pub session_id: String,
@@ -135,6 +196,9 @@ pub struct BrowserWorkspace {
     pub last_open_file: Option<String>,
     #[serde(rename = "updatedAt")]
     pub updated_at: Option<u64>,
+    /// What agents' edits lost when the page merged them with the user's.
+    #[serde(rename = "notApplied", default)]
+    pub not_applied: Vec<NotApplied>,
 }
 
 #[derive(Serialize)]
@@ -228,9 +292,21 @@ pub struct RunCommandRequest {
 
 #[derive(Serialize)]
 pub struct MutationResponse {
+    /// Whether all of the edit was applied, as far as is known.
     pub ok: bool,
     pub revision: u64,
     pub seq: u64,
+    #[serde(rename = "notApplied", skip_serializing_if = "Vec::is_empty")]
+    pub not_applied: Vec<NotApplied>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl MutationResponse {
+    /// The answer to the edit that `project` has just taken.
+    fn taken(project: &ProjectRecord) -> Self {
+        Self { ok: true, revision: project.revision, seq: project.change_seq, not_applied: Vec::new(), message: None }
+    }
 }
 
 #[derive(Serialize)]
@@ -402,6 +478,58 @@ fn touch_project(project: &mut ProjectRecord, seq: u64) {
     project.last_seen = Instant::now();
 }
 
+/// Finishes the answer to an agent's edit of `paths`: waits until the page has merged the edit with
+/// what the user was typing, and says what was lost. When several edits of a file were merged at once,
+/// each one's answer has all that was lost in the file.
+pub(crate) async fn confirm_edit(
+    state: &Data<McpState>,
+    user_key: &str,
+    project_id: &str,
+    paths: &[&str],
+    mut response: MutationResponse,
+) -> MutationResponse {
+    let paths = paths.iter().filter_map(|path| normalize_mcp_path(path).ok()).collect::<Vec<_>>();
+    let asked = Instant::now();
+    loop {
+        {
+            let Ok(store) = state.store.lock() else { break };
+            // The page may be closed by now.
+            let Some(project) = store.users.get(user_key).and_then(|user| user.projects.get(project_id)) else { break };
+            if project.confirmed_seq >= response.seq {
+                response.not_applied = project
+                    .not_applied
+                    .iter()
+                    .filter(|lost| lost.edits.contains(&response.seq) && paths.contains(&lost.what.path))
+                    .map(|lost| lost.what.clone())
+                    .collect();
+                if !response.not_applied.is_empty() {
+                    response.ok = false;
+                    response.message = Some(describe_not_applied(&response.not_applied));
+                }
+                return response;
+            }
+            if asked.elapsed() >= CONFIRM_WAIT || !project.last_polled.is_some_and(|polled| polled.elapsed() < PAGE_SILENT) {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    response.message = Some(NOT_CONFIRMED.to_string());
+    response
+}
+
+fn describe_not_applied(lost: &[NotApplied]) -> String {
+    let mut sentences = Vec::new();
+    if lost.iter().any(|lost| lost.line.is_some()) {
+        sentences.push(
+            "The user was changing the lines in notApplied, so theirs (kept) stayed and yours were not applied. Any other changes in your edit were. Read the file again before you change it."
+                .to_string(),
+        );
+    }
+    sentences.extend(lost.iter().filter(|lost| lost.line.is_none()).map(|lost| format!("{} is still there, because the user was changing it.", lost.path)));
+    sentences.join(" ")
+}
+
 fn mutate_project<F>(
     state: &Data<McpState>,
     user_key: &str,
@@ -441,11 +569,7 @@ where
         )
     })?;
     touch_project(project, user.next_seq);
-    Ok(MutationResponse {
-        ok: true,
-        revision: project.revision,
-        seq: project.change_seq,
-    })
+    Ok(MutationResponse::taken(project))
 }
 
 pub(crate) fn project_summaries_for_user(
@@ -570,11 +694,7 @@ pub(crate) fn upsert_project_file_for_user(
         .get_mut(project_id)
         .ok_or_else(|| NOT_CONNECTED.to_string())?;
     touch_project(project, user.next_seq);
-    Ok(MutationResponse {
-        ok: true,
-        revision: project.revision,
-        seq: project.change_seq,
-    })
+    Ok(MutationResponse::taken(project))
 }
 
 pub(crate) fn delete_project_file_for_user(
@@ -617,11 +737,7 @@ pub(crate) fn delete_project_file_for_user(
         .get_mut(project_id)
         .ok_or_else(|| NOT_CONNECTED.to_string())?;
     touch_project(project, user.next_seq);
-    Ok(MutationResponse {
-        ok: true,
-        revision: project.revision,
-        seq: project.change_seq,
-    })
+    Ok(MutationResponse::taken(project))
 }
 
 pub(crate) fn move_project_file_for_user(
@@ -667,11 +783,7 @@ pub(crate) fn move_project_file_for_user(
         .get_mut(project_id)
         .ok_or_else(|| NOT_CONNECTED.to_string())?;
     touch_project(project, user.next_seq);
-    Ok(MutationResponse {
-        ok: true,
-        revision: project.revision,
-        seq: project.change_seq,
-    })
+    Ok(MutationResponse::taken(project))
 }
 
 pub(crate) async fn run_project_command_for_user(
@@ -838,6 +950,9 @@ pub async fn browser_heartbeat(
                 revision: 0,
                 change_seq: 0,
                 delivered_seq: 0,
+                confirmed_seq: 0,
+                last_polled: None,
+                not_applied: Vec::new(),
                 known_to_agents: HashMap::new(),
                 session_id: session_id.clone(),
                 active: false,
@@ -848,6 +963,7 @@ pub async fn browser_heartbeat(
             if body.last_seq.unwrap_or(0) >= project.change_seq {
                 project.delivered_seq = project.change_seq;
             }
+            project.page_merged(body.last_seq.unwrap_or(0), &workspace.not_applied, &workspace.files);
         } else if project.has_undelivered_changes() {
             // Another page shares the project now, which hasn't seen these changes either.
             user.next_seq = user.next_seq.saturating_add(1);
@@ -925,6 +1041,7 @@ pub async fn browser_changes(
             if project.session_id != query.session_id {
                 continue;
             }
+            project.last_polled = Some(Instant::now());
             if project.change_seq > since {
                 project.last_seen = Instant::now();
                 seq = seq.max(project.change_seq);
@@ -1156,7 +1273,7 @@ pub async fn upsert_file(
             .write_by_agent(&file_path, &body.content, mode)
             .map_err(|(status, error)| error_response(status, error))
     }) {
-        Ok(response) => HttpResponse::Ok().json(response),
+        Ok(response) => HttpResponse::Ok().json(confirm_edit(&state, &user_key, &project_id, &[&file_path], response).await),
         Err(response) => response,
     }
 }
@@ -1205,7 +1322,7 @@ pub async fn delete_file(
         }
         Ok(())
     }) {
-        Ok(response) => HttpResponse::Ok().json(response),
+        Ok(response) => HttpResponse::Ok().json(confirm_edit(&state, &user_key, &project_id, &[&file_path], response).await),
         Err(response) => response,
     }
 }
@@ -1259,7 +1376,7 @@ pub async fn move_file(
         }
         Ok(())
     }) {
-        Ok(response) => HttpResponse::Ok().json(response),
+        Ok(response) => HttpResponse::Ok().json(confirm_edit(&state, &user_key, &project_id, &[&from_path, &to_path], response).await),
         Err(response) => response,
     }
 }
@@ -1866,6 +1983,182 @@ mod tests {
             assert_eq!(replace("v2").send_request(&app).await.status(), StatusCode::OK);
             assert_eq!(replace("v3").send_request(&app).await.status(), StatusCode::OK);
         }
+    }
+
+    /// The page fetches the agents' changes after `since` and, like the real one, at once shares what
+    /// it made of them: `lib`, and what of the agents' it left out.
+    macro_rules! page_merges {
+        ($app:expr, $since:expr, $lib:expr, $not_applied:expr) => {{
+            let uri = format!("browser/changes?session_id=session-1&since={}", $since);
+            let changes: serde_json::Value = actix_test::read_body_json(call("GET", &uri, None).send_request($app).await).await;
+            let heartbeat = json!({
+                "session_id": "session-1",
+                "lastSeq": changes["seq"],
+                "workspaces": [{ "id": "w", "name": "Demo", "files": { "src/lib.rs": $lib, "Cargo.toml": "x" }, "notApplied": $not_applied }]
+            });
+            assert_eq!(call("POST", "browser/heartbeat", Some(heartbeat)).send_request($app).await.status(), StatusCode::OK);
+        }};
+    }
+
+    #[actix_web::test]
+    async fn an_agent_is_told_which_lines_were_not_applied() {
+        let app = relay!();
+        share("session-1", 0, "a\nb").send_request(&app).await;
+        call("GET", "browser/changes?session_id=session-1&since=0", None).send_request(&app).await;
+
+        let lost = json!([
+            { "path": "src/lib.rs", "line": 1, "yours": ["agent"], "kept": ["user"] },
+            { "path": "Cargo.toml" }
+        ]);
+        let asked = Instant::now();
+        let (response, _) = tokio::join!(replace("agent\nb2").send_request(&app), async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            page_merges!(&app, 0, "user\nb2", lost);
+        });
+        assert!(asked.elapsed() >= Duration::from_millis(400), "the answer waits for the page");
+        assert_eq!(response.status(), StatusCode::OK);
+        let edit: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(edit["ok"], false);
+        assert_eq!(edit["notApplied"], json!([lost[0]]), "only what this edit lost");
+        assert!(edit["message"].as_str().unwrap().contains("yours were not applied"), "{edit}");
+        // And the agent can see what is there now.
+        let read: serde_json::Value = actix_test::read_body_json(call("GET", READ, None).send_request(&app).await).await;
+        assert_eq!(read["content"], "user\nb2");
+
+        // An edit that went in whole.
+        let (response, _) = tokio::join!(replace("user\nb3").send_request(&app), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            page_merges!(&app, 1, "user\nb3", json!([]));
+        });
+        let edit: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(edit, json!({ "ok": true, "revision": 2, "seq": 2 }));
+    }
+
+    #[actix_web::test]
+    async fn edits_merged_at_once_are_all_told_what_was_lost() {
+        let app = relay!();
+        share("session-1", 0, "a\nb").send_request(&app).await;
+        call("GET", "browser/changes?session_id=session-1&since=0", None).send_request(&app).await;
+
+        let lost = json!([{ "path": "src/lib.rs", "line": 2, "yours": ["b2"], "kept": ["user"] }]);
+        let cargo = call("POST", "projects/w/file", Some(json!({ "path": "Cargo.toml", "content": "y", "mode": "replace" })));
+        let (first, second, other, _) = tokio::join!(
+            replace("a1\nb").send_request(&app),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                replace("a1\nb2").send_request(&app).await
+            },
+            cargo.send_request(&app),
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                page_merges!(&app, 0, "a1\nuser", lost);
+            }
+        );
+        for response in [first, second] {
+            let edit: serde_json::Value = actix_test::read_body_json(response).await;
+            assert_eq!((&edit["ok"], &edit["notApplied"]), (&json!(false), &lost), "{edit}");
+        }
+        let edit: serde_json::Value = actix_test::read_body_json(other).await;
+        assert_eq!(edit["ok"], true, "another file: {edit}");
+
+        // The next edit of the file isn't told about it again.
+        call("GET", READ, None).send_request(&app).await;
+        let (response, _) = tokio::join!(replace("a3\nuser").send_request(&app), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            page_merges!(&app, 3, "a3\nuser", json!([]));
+        });
+        let edit: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(edit, json!({ "ok": true, "revision": 4, "seq": 4 }));
+    }
+
+    #[actix_web::test]
+    async fn a_page_cannot_fill_the_memory_with_what_was_lost() {
+        let app = relay!();
+        share("session-1", 0, "a").send_request(&app).await;
+        call("GET", "browser/changes?session_id=session-1&since=0", None).send_request(&app).await;
+        let entry = json!({ "path": "src/lib.rs", "line": 1, "yours": vec!["é".repeat(310); 22], "kept": [] });
+        let mut lost = vec![entry; 110];
+        lost.push(json!({ "path": "src/not-there.rs" }));
+        let (response, _) = tokio::join!(replace("b").send_request(&app), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            page_merges!(&app, 0, "user", json!(lost));
+        });
+        let edit: serde_json::Value = actix_test::read_body_json(response).await;
+        let told = edit["notApplied"].as_array().unwrap();
+        assert_eq!(told.len(), MAX_NOT_APPLIED);
+        assert_eq!(told[0]["yours"], json!(vec!["é".repeat(MAX_NOT_APPLIED_CHARS); MAX_NOT_APPLIED_LINES]));
+    }
+
+    #[actix_web::test]
+    async fn an_edit_the_page_has_not_taken_says_so() {
+        let app = relay!();
+        share("session-1", 0, "v1").send_request(&app).await;
+        // A page that doesn't ask for changes (one in the background) isn't waited for.
+        let asked = Instant::now();
+        let edit: serde_json::Value = actix_test::read_body_json(replace("v2").send_request(&app).await).await;
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        assert_eq!(edit, json!({ "ok": true, "revision": 1, "seq": 1, "message": NOT_CONFIRMED }));
+
+        // Its merge comes later. The next edit isn't told about it: that one lost nothing.
+        page_merges!(&app, 0, "user", json!([{ "path": "src/lib.rs", "line": 1, "yours": ["v2"], "kept": ["user"] }]));
+        call("GET", READ, None).send_request(&app).await;
+        let (response, _) = tokio::join!(replace("v3").send_request(&app), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            page_merges!(&app, 1, "v3", json!([]));
+        });
+        let edit: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(edit, json!({ "ok": true, "revision": 2, "seq": 2 }));
+
+        // A page that goes away isn't waited for either.
+        let (response, _) = tokio::join!(replace("v4").send_request(&app), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            call("POST", "browser/close", Some(json!({ "session_id": "session-1" }))).send_request(&app).await;
+        });
+        let edit: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(edit["message"], NOT_CONFIRMED);
+    }
+
+    #[test]
+    fn what_was_not_applied_in_words() {
+        let lines = NotApplied { path: "src/lib.rs".into(), line: Some(1), yours: vec!["a".into()], kept: vec![] };
+        let file = NotApplied { path: "src/a.rs".into(), line: None, yours: vec![], kept: vec![] };
+        assert_eq!(describe_not_applied(&[file.clone()]), "src/a.rs is still there, because the user was changing it.");
+        let both = describe_not_applied(&[lines, file]);
+        assert!(both.starts_with("The user was changing the lines") && both.ends_with("src/a.rs is still there, because the user was changing it."), "{both}");
+    }
+
+    /// Each user has one job running at a time, so the second of two waits for the first.
+    #[actix_web::test]
+    async fn a_command_says_how_long_it_waited_for_the_job_before_it() {
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(McpState::default()))
+                .app_data(web::Data::new(crate::auth::AuthState::new(None)))
+                .service(browser_heartbeat)
+                .service(run_command),
+        )
+        .await;
+        let heartbeat = json!({
+            "session_id": "session-1",
+            // No Cargo.toml, so the job ends before it needs a container.
+            "workspaces": [{ "id": "w", "name": "Demo", "files": { "src/lib.rs": "fn a() {}" } }]
+        });
+        assert_eq!(call("POST", "browser/heartbeat", Some(heartbeat)).send_request(&app).await.status(), StatusCode::OK);
+
+        let command = || call("POST", "projects/w/commands", Some(json!({ "command": "build" }))).peer_addr("192.0.2.77:1".parse().unwrap());
+        let client = crate::client_address::client_key(&command().to_http_request());
+        let first = BUILD_QUEUE.enqueue(&client).unwrap().turn().await.unwrap();
+        let (response, _) = tokio::join!(command().send_request(&app), async {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            drop(first);
+        });
+        let result: serde_json::Value = actix_test::read_body_json(response).await;
+        assert!(result["queue_seconds"].as_u64().unwrap() >= 1, "{result}");
+        assert_eq!(result["run_seconds"], 0, "{result}");
+
+        // With nothing before it, it doesn't wait.
+        let result: serde_json::Value = actix_test::read_body_json(command().send_request(&app).await).await;
+        assert_eq!(result["queue_seconds"], 0, "{result}");
     }
 
     #[actix_web::test]

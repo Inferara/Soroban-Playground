@@ -62,7 +62,7 @@ function getServerFeatures() {
   return serverFeaturesPromise;
 }
 const MCP_HEARTBEAT_MS = 25_000;
-const MCP_POLL_MS = 4_000;
+const MCP_POLL_MS = 2_000;
 const MCP_PUBLISH_DEBOUNCE_MS = 1_000;
 const MAIN_SOURCE_CANDIDATES = ['src/lib.rs', 'lib.rs'];
 const ACADEMY_TESTNET_RPC_URL = 'https://soroban-testnet.stellar.org';
@@ -455,6 +455,8 @@ let mcpLastSeq = 0;
 // The files of each shared workspace as the server has them, as far as this page knows: what an
 // agent's edits and the user's both start from.
 const mcpServerFiles = new Map();
+// What agents' edits lost to the user's, by workspace, until the server has been told.
+const mcpNotApplied = new Map();
 // Names this page to the server. A reloaded page is a new one.
 const mcpSessionId = `mcp-session-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 let mcpLastSyncAt = null;

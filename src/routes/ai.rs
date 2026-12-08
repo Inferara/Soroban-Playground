@@ -15,7 +15,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::ai_limits::{month_key, now_unix, AiLimitConfig, AiLimits, AiPermit, Refusal};
 use crate::stats::{Event, Outcome, Pending};
 use crate::routes::mcp::{
-    bearer_hash, delete_project_file_for_user, list_project_files_for_user,
+    bearer_hash, confirm_edit, delete_project_file_for_user, list_project_files_for_user,
     move_project_file_for_user, project_snapshot_for_user, project_summaries_for_user,
     read_project_file_for_user, run_project_command_for_user, upsert_project_file_for_user,
     McpState,
@@ -784,32 +784,28 @@ async fn execute_tool_call(
         "soropg_create_file" => {
             let path = required_str(&args, "path")?;
             let content = required_str(&args, "content")?;
-            serde_json::to_value(upsert_project_file_for_user(
-                state, user_key, project_id, path, content, "create",
-            )?)
+            let edit = upsert_project_file_for_user(state, user_key, project_id, path, content, "create")?;
+            serde_json::to_value(confirm_edit(state, user_key, project_id, &[path], edit).await)
             .map_err(|error| error.to_string())
         }
         "soropg_replace_file" => {
             let path = required_str(&args, "path")?;
             let content = required_str(&args, "content")?;
-            serde_json::to_value(upsert_project_file_for_user(
-                state, user_key, project_id, path, content, "replace",
-            )?)
+            let edit = upsert_project_file_for_user(state, user_key, project_id, path, content, "replace")?;
+            serde_json::to_value(confirm_edit(state, user_key, project_id, &[path], edit).await)
             .map_err(|error| error.to_string())
         }
         "soropg_delete_file" => {
             let path = required_str(&args, "path")?;
-            serde_json::to_value(delete_project_file_for_user(
-                state, user_key, project_id, path,
-            )?)
+            let edit = delete_project_file_for_user(state, user_key, project_id, path)?;
+            serde_json::to_value(confirm_edit(state, user_key, project_id, &[path], edit).await)
             .map_err(|error| error.to_string())
         }
         "soropg_move_file" => {
             let from_path = required_str(&args, "fromPath")?;
             let to_path = required_str(&args, "toPath")?;
-            serde_json::to_value(move_project_file_for_user(
-                state, user_key, project_id, from_path, to_path,
-            )?)
+            let edit = move_project_file_for_user(state, user_key, project_id, from_path, to_path)?;
+            serde_json::to_value(confirm_edit(state, user_key, project_id, &[from_path, to_path], edit).await)
             .map_err(|error| error.to_string())
         }
         "soropg_run_command" => {
