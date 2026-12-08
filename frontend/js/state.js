@@ -49,7 +49,6 @@ const WORKSPACE_STORAGE_KEY = 'soropg-workspaces';
 const LEGACY_FILES_STORAGE_KEY = 'soroban-files';
 const WORKSPACE_SCHEMA_VERSION = 1;
 const MCP_API_KEY_STORAGE_KEY = 'soropg-mcp-api-key';
-const MCP_SESSION_STORAGE_KEY = 'soropg-mcp-session-id';
 
 // What the server offers (GET /api/features, src/routes/features.rs), fetched once per page
 // load: optional features, and where this build serves its MCP package.
@@ -453,4 +452,9 @@ let mcpPublishTimer = null;
 let mcpHeartbeatTimer = null;
 let mcpPollTimer = null;
 let mcpLastSeq = 0;
+// The files of each shared workspace as the server has them, as far as this page knows: what an
+// agent's edits and the user's both start from.
+const mcpServerFiles = new Map();
+// Names this page to the server. A reloaded page is a new one.
+const mcpSessionId = `mcp-session-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 let mcpLastSyncAt = null;

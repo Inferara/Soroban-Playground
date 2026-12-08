@@ -123,6 +123,11 @@ Browser relay endpoints:
 
 - `POST /api/mcp/v1/browser/heartbeat`
 - `GET /api/mcp/v1/browser/changes?session_id=...&since=0`
+- `POST /api/mcp/v1/browser/close`: the page is going away, so its projects can't be read or changed any more. Edits it hadn't fetched are kept for 10 minutes, for the next page that shares the project.
+
+The heartbeat's `accepted` lists the workspaces whose files the server took. It doesn't take a workspace that an agent has changed since the page last fetched changes: the page merges the two, and sends the result.
+
+Replacing a file answers `409` if the user has changed it in the browser since an agent last read or wrote it. Read it again first.
 
 Builds, tests and audits started here count against the user signed in on the page that shares the project.
 

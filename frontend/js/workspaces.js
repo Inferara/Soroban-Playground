@@ -146,15 +146,6 @@ function persistWorkspaceState() {
   scheduleMcpPublish();
 }
 
-function getMcpSessionId() {
-  let sessionId = sessionStorage.getItem(MCP_SESSION_STORAGE_KEY);
-  if (!sessionId) {
-    sessionId = `mcp-session-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    sessionStorage.setItem(MCP_SESSION_STORAGE_KEY, sessionId);
-  }
-  return sessionId;
-}
-
 function getMcpApiKey() {
   return localStorage.getItem(MCP_API_KEY_STORAGE_KEY) || '';
 }
@@ -282,6 +273,7 @@ function setupMcpSettings() {
       const key = generateMcpApiKey();
       localStorage.setItem(MCP_API_KEY_STORAGE_KEY, key);
       mcpLastSeq = 0;
+      mcpServerFiles.clear();
       refreshMcpSettingsUi();
       publishMcpWorkspaces();
       setMcpStatus('MCP key generated. Keep this browser tab open while agents work.');
@@ -453,7 +445,7 @@ async function submitAiAssistantPrompt(message) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      session_id: getMcpSessionId(),
+      session_id: mcpSessionId,
       active_workspace_id: activeWorkspaceId,
       message,
     }),
@@ -548,13 +540,34 @@ function getMcpWorkspacePayload() {
   return workspaces.map((workspace) => ({
     id: workspace.id,
     name: workspace.name,
-    files: workspace.files,
+    files: { ...workspace.files },
     lastOpenFile: workspace.lastOpenFile,
     updatedAt: workspace.updatedAt,
   }));
 }
 
-async function publishMcpWorkspaces() {
+// Requests to the MCP bridge go one after another: what the server has (mcpServerFiles) is then
+// always known when the next one starts. One that is still waiting for its turn isn't asked for twice.
+let mcpQueue = Promise.resolve();
+function oneAtATime(work) {
+  let waiting = null;
+  return () => {
+    if (!waiting) {
+      waiting = mcpQueue.then(() => {
+        waiting = null;
+        return work();
+      });
+      mcpQueue = waiting;
+    }
+    return waiting;
+  };
+}
+
+const MCP_TIMEOUT_MS = 30_000;
+const publishMcpWorkspaces = oneAtATime(sendMcpWorkspaces);
+const pollMcpChanges = oneAtATime(fetchMcpChanges);
+
+async function sendMcpWorkspaces() {
   const apiKey = getMcpApiKey();
   if (!apiKey || isApplyingMcpUpdate) return;
 
@@ -565,12 +578,13 @@ async function publishMcpWorkspaces() {
 
     const response = await fetch('/api/mcp/v1/browser/heartbeat', {
       method: 'POST',
+      signal: AbortSignal.timeout(MCP_TIMEOUT_MS),
       headers: {
         'Authorization': `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        session_id: getMcpSessionId(),
+        session_id: mcpSessionId,
         active_workspace_id: activeWorkspaceId,
         lastSeq: mcpLastSeq,
         workspaces: workspacePayload,
@@ -580,6 +594,11 @@ async function publishMcpWorkspaces() {
       const { text: errorText } = await describeFailedResponse(response);
       throw new Error(errorText || `MCP publish failed (${response.status})`);
     }
+    // The server doesn't take a workspace that an agent has changed since this page last looked.
+    const { accepted = [] } = await response.json();
+    workspacePayload.forEach(({ id, files: sent }) => {
+      if (accepted.includes(id)) mcpServerFiles.set(id, sent);
+    });
     mcpLastSyncAt = Date.now();
     refreshMcpSettingsUi();
     setMcpStatus('MCP bridge connected. Keep this browser tab open while agents work.');
@@ -589,23 +608,27 @@ async function publishMcpWorkspaces() {
   }
 }
 
-async function pollMcpChanges() {
+async function fetchMcpChanges() {
   const apiKey = getMcpApiKey();
   if (!apiKey || isApplyingMcpUpdate) return;
 
   try {
     const params = new URLSearchParams({
-      session_id: getMcpSessionId(),
+      session_id: mcpSessionId,
       since: String(mcpLastSeq),
     });
     const response = await fetch(`/api/mcp/v1/browser/changes?${params.toString()}`, {
       headers: { 'Authorization': `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(MCP_TIMEOUT_MS),
     });
     if (!response.ok) return;
     const payload = await response.json();
     const nextSeq = typeof payload.seq === 'number' ? payload.seq : mcpLastSeq;
     if (Array.isArray(payload.projects) && payload.projects.length) {
       applyMcpProjectUpdates(payload.projects);
+      mcpLastSeq = nextSeq;
+      // The server needs what the user typed meanwhile, too.
+      scheduleMcpPublish();
     }
     mcpLastSeq = nextSeq;
   } catch (error) {
@@ -614,21 +637,26 @@ async function pollMcpChanges() {
 }
 
 function applyMcpProjectUpdates(projects) {
+  saveCurrentFile();
   isApplyingMcpUpdate = true;
   try {
     let activeChanged = false;
+    let anyConflict = false;
     projects.forEach((project) => {
       const index = workspaces.findIndex((workspace) => workspace.id === project.id);
       if (index === -1) return;
-      const nextFiles = normalizeWorkspaceFiles(project.files || {});
-      const nextWorkspace = {
-        ...workspaces[index],
-        name: sanitizeWorkspaceName(project.name || workspaces[index].name),
+      const workspace = workspaces[index];
+      const serverFiles = normalizeWorkspaceFiles(project.files || {});
+      const { files: nextFiles, conflict } = mergeWorkspaceFiles(mcpServerFiles.get(project.id), workspace.files, serverFiles);
+      mcpServerFiles.set(project.id, serverFiles);
+      anyConflict = anyConflict || conflict;
+      const stillThere = Object.hasOwn(nextFiles, workspace.lastOpenFile);
+      workspaces[index] = {
+        ...workspace,
         files: nextFiles,
-        lastOpenFile: getPreferredFile(nextFiles, project.lastOpenFile || workspaces[index].lastOpenFile),
-        updatedAt: project.updatedAt || Date.now(),
+        lastOpenFile: getPreferredFile(nextFiles, stillThere ? workspace.lastOpenFile : project.lastOpenFile),
+        updatedAt: Date.now(),
       };
-      workspaces[index] = nextWorkspace;
       if (project.id === activeWorkspaceId) {
         activeChanged = true;
       }
@@ -640,24 +668,52 @@ function applyMcpProjectUpdates(projects) {
       workspaces,
     }));
 
-    if (activeChanged) {
-      syncWorkspaceFiles();
-      if (currentFile && !files[currentFile]) {
-        currentFile = getPreferredFile(files, null);
-        openTabs = new Set();
-      }
-      refreshWorkspaceEditor({ preferredFile: currentFile || getActiveWorkspace()?.lastOpenFile });
-    } else {
-      renderWorkspaceManager();
-    }
-    setMcpStatus('Applied remote MCP workspace edits.');
+    if (activeChanged) showMcpEdits();
+    renderWorkspaceManager();
+    setMcpStatus(anyConflict
+      ? 'An agent changed lines you were changing too. Yours were kept.'
+      : 'Applied remote MCP workspace edits.');
   } finally {
     isApplyingMcpUpdate = false;
   }
 }
 
+// Shows the active workspace's files after an agent changed them. The open file is edited in place, so
+// the cursor stays where it was and the agent's edit can be undone.
+function showMcpEdits() {
+  syncWorkspaceFiles();
+  if (!currentFile || !Object.hasOwn(files, currentFile)) {
+    refreshWorkspaceEditor({ preferredFile: getActiveWorkspace()?.lastOpenFile });
+    return;
+  }
+  [...openTabs].filter((path) => !Object.hasOwn(files, path)).forEach(closeTab);
+  const edits = editorEdits(editor.getModel(), files[currentFile]);
+  if (!edits.length) return;
+  editor.pushUndoStop();
+  editor.executeEdits('mcp', edits);
+  editor.pushUndoStop();
+}
+
+// Tells the server that this page is going away, so that agents' edits aren't taken any more: there
+// would be nobody to save them.
+function closeMcpBridge() {
+  const apiKey = getMcpApiKey();
+  if (!apiKey) return;
+  fetch('/api/mcp/v1/browser/close', {
+    method: 'POST',
+    keepalive: true,
+    headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: mcpSessionId }),
+  }).catch(() => {});
+}
+
 function startMcpBridge() {
   setupMcpSettings();
+  window.addEventListener('pagehide', closeMcpBridge);
+  // Back from the browser's cache of pages.
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) publishMcpWorkspaces();
+  });
   publishMcpWorkspaces();
   clearInterval(mcpHeartbeatTimer);
   clearInterval(mcpPollTimer);

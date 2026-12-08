@@ -6,7 +6,9 @@ use std::{
 };
 
 use actix_web::{
-    delete, get, post,
+    delete, get,
+    http::StatusCode,
+    post,
     web::{self, Data},
     HttpRequest, HttpResponse, Responder,
 };
@@ -21,6 +23,8 @@ use crate::{
 };
 
 const SESSION_TTL: Duration = Duration::from_secs(90);
+/// How long agents' edits that no page has fetched are kept after their page went away.
+const CLOSED_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_FILES: usize = 200;
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
@@ -40,6 +44,9 @@ struct McpStore {
 #[derive(Default)]
 struct UserProjects {
     projects: HashMap<String, ProjectRecord>,
+    /// Projects whose page went away before it fetched an agent's edits: out of agents' reach,
+    /// and given to the page that shares them next.
+    closed: HashMap<String, ProjectRecord>,
     next_seq: u64,
     /// Whom this key's jobs count against: the signed-in user of the page that last sent a
     /// heartbeat with it (see `auth.rs`). Only used while sign-in is on.
@@ -55,9 +62,52 @@ struct ProjectRecord {
     updated_at: u64,
     revision: u64,
     change_seq: u64,
+    /// The last change the page that shares the project has fetched.
+    delivered_seq: u64,
+    /// The files agents have read or written, as they last knew them.
+    known_to_agents: HashMap<String, [u8; 32]>,
     session_id: String,
     last_seen: Instant,
 }
+
+impl ProjectRecord {
+    fn has_undelivered_changes(&self) -> bool {
+        self.change_seq > self.delivered_seq
+    }
+
+    /// An agent reads a file.
+    fn read_by_agent(&mut self, path: &str) -> Option<String> {
+        let content = self.files.get(path)?.clone();
+        self.known_to_agents.insert(path.to_string(), Sha256::digest(content.as_bytes()).into());
+        Some(content)
+    }
+
+    /// An agent creates or replaces a file. A file that has changed in the browser since agents
+    /// last saw it isn't replaced: that would undo what the user typed.
+    fn write_by_agent(&mut self, path: &str, content: &str, mode: &str) -> Result<(), (StatusCode, String)> {
+        match (mode, self.files.get(path)) {
+            ("create", Some(_)) => return Err((StatusCode::CONFLICT, "File already exists".to_string())),
+            ("replace", None) => return Err((StatusCode::NOT_FOUND, "File not found".to_string())),
+            ("replace", Some(current)) => {
+                let current: [u8; 32] = Sha256::digest(current.as_bytes()).into();
+                if self.known_to_agents.get(path).is_some_and(|known| *known != current) {
+                    return Err((StatusCode::CONFLICT, CHANGED_IN_BROWSER.to_string()));
+                }
+            }
+            _ => {}
+        }
+        let mut next_files = self.files.clone();
+        next_files.insert(path.to_string(), content.to_string());
+        validate_files(&next_files).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+        self.files = next_files;
+        self.known_to_agents.insert(path.to_string(), Sha256::digest(content.as_bytes()).into());
+        self.last_open_file = Some(path.to_string());
+        Ok(())
+    }
+}
+
+const CHANGED_IN_BROWSER: &str =
+    "The user has changed this file in the browser since you last read it. Read it again, then make your edit.";
 
 #[derive(Deserialize)]
 pub struct BrowserHeartbeatRequest {
@@ -83,6 +133,14 @@ pub struct BrowserWorkspace {
 struct BrowserHeartbeatResponse {
     ok: bool,
     projects: Vec<ProjectSummary>,
+    /// The workspaces whose files were taken. The others have changes from agents that the page
+    /// hasn't fetched yet.
+    accepted: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct BrowserCloseRequest {
+    pub session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -281,10 +339,26 @@ fn validate_files(files: &HashMap<String, String>) -> Result<(), String> {
 
 fn cleanup_expired(store: &mut McpStore) {
     for user in store.users.values_mut() {
-        user.projects
-            .retain(|_, project| project.last_seen.elapsed() <= SESSION_TTL);
+        user.close_projects(|project| project.last_seen.elapsed() > SESSION_TTL);
+        user.closed.retain(|_, project| project.last_seen.elapsed() <= CLOSED_TTL);
     }
-    store.users.retain(|_, user| !user.projects.is_empty());
+    store.users.retain(|_, user| !user.projects.is_empty() || !user.closed.is_empty());
+}
+
+impl UserProjects {
+    /// Takes the projects that `is_gone` out of agents' reach, and keeps the edits that would be
+    /// lost with them.
+    fn close_projects(&mut self, is_gone: impl Fn(&ProjectRecord) -> bool) {
+        let gone = self.projects.iter().filter(|(_, project)| is_gone(project)).map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        for id in gone {
+            if let Some(mut project) = self.projects.remove(&id) {
+                if project.has_undelivered_changes() {
+                    project.last_seen = Instant::now();
+                    self.closed.insert(id, project);
+                }
+            }
+        }
+    }
 }
 
 fn project_summary(project: &ProjectRecord, active_workspace_id: Option<&str>) -> ProjectSummary {
@@ -427,14 +501,22 @@ pub(crate) fn read_project_file_for_user(
     path: &str,
 ) -> Result<FileContent, String> {
     let file_path = normalize_mcp_path(path)?;
-    let snapshot = project_snapshot_for_user(state, user_key, project_id)?;
-    snapshot
-        .files
-        .get(&file_path)
+    let mut store = state
+        .store
+        .lock()
+        .map_err(|_| "MCP store lock failed".to_string())?;
+    cleanup_expired(&mut store);
+    let project = store
+        .users
+        .get_mut(user_key)
+        .and_then(|user| user.projects.get_mut(project_id))
+        .ok_or_else(|| "Project is not connected".to_string())?;
+    project
+        .read_by_agent(&file_path)
         .map(|content| FileContent {
             path: file_path,
-            content: content.clone(),
-            revision: snapshot.revision,
+            content,
+            revision: project.revision,
         })
         .ok_or_else(|| "File not found".to_string())
 }
@@ -469,17 +551,7 @@ pub(crate) fn upsert_project_file_for_user(
             .projects
             .get_mut(project_id)
             .ok_or_else(|| "Project is not connected".to_string())?;
-        if mode == "create" && project.files.contains_key(&file_path) {
-            return Err("File already exists".to_string());
-        }
-        if mode == "replace" && !project.files.contains_key(&file_path) {
-            return Err("File not found".to_string());
-        }
-        let mut next_files = project.files.clone();
-        next_files.insert(file_path.clone(), content.to_string());
-        validate_files(&next_files)?;
-        project.files = next_files;
-        project.last_open_file = Some(file_path);
+        project.write_by_agent(&file_path, content, mode).map_err(|(_, error)| error)?;
     }
     user.next_seq = user.next_seq.saturating_add(1);
     let project = user
@@ -724,7 +796,10 @@ pub async fn browser_heartbeat(
 
     let user = store.users.entry(user_key).or_default();
     user.client = Some(client);
+    // After a restart (or a long pause) the numbering starts over here, but not on the page.
+    user.next_seq = user.next_seq.max(body.last_seq.unwrap_or(0));
     let mut summaries = Vec::new();
+    let mut accepted = Vec::new();
     let session_id = body.session_id.trim().to_string();
     if body.workspaces.len() > MAX_PROJECTS_PER_USER {
         return error_response(
@@ -752,6 +827,9 @@ pub async fn browser_heartbeat(
             return error_response(actix_web::http::StatusCode::BAD_REQUEST, error);
         }
 
+        if let Some(closed) = user.closed.remove(&workspace.id) {
+            user.projects.entry(workspace.id.clone()).or_insert(closed);
+        }
         let project = user
             .projects
             .entry(workspace.id.clone())
@@ -763,20 +841,28 @@ pub async fn browser_heartbeat(
                 updated_at: workspace.updated_at.unwrap_or_else(now_ms),
                 revision: 0,
                 change_seq: 0,
+                delivered_seq: 0,
+                known_to_agents: HashMap::new(),
                 session_id: session_id.clone(),
                 last_seen: Instant::now(),
             });
 
-        let incoming_updated_at = workspace.updated_at.unwrap_or_else(now_ms);
-        let browser_has_seen_project_changes =
-            body.last_seq.unwrap_or(0) >= project.change_seq || project.change_seq == 0;
-        if project.session_id != session_id
-            || (browser_has_seen_project_changes && incoming_updated_at >= project.updated_at)
-        {
+        if project.session_id == session_id {
+            if body.last_seq.unwrap_or(0) >= project.change_seq {
+                project.delivered_seq = project.change_seq;
+            }
+        } else if project.has_undelivered_changes() {
+            // Another page shares the project now, which hasn't seen these changes either.
+            user.next_seq = user.next_seq.saturating_add(1);
+            project.change_seq = user.next_seq;
+        }
+        // The page's files replace the ones here, unless agents' changes to them would be lost.
+        if !project.has_undelivered_changes() {
             project.name = workspace.name.clone();
             project.files = workspace.files.clone();
             project.last_open_file = workspace.last_open_file.clone();
-            project.updated_at = incoming_updated_at;
+            project.updated_at = workspace.updated_at.unwrap_or_else(now_ms);
+            accepted.push(workspace.id.clone());
         }
         project.session_id = session_id.clone();
         project.last_seen = Instant::now();
@@ -789,7 +875,29 @@ pub async fn browser_heartbeat(
     HttpResponse::Ok().json(BrowserHeartbeatResponse {
         ok: true,
         projects: summaries,
+        accepted,
     })
+}
+
+/// The page is going away (it was closed or reloaded). Agents' edits are refused from now on,
+/// rather than taken with nobody there to save them.
+#[post("/api/mcp/v1/browser/close")]
+pub async fn browser_close(
+    req: HttpRequest,
+    state: Data<McpState>,
+    body: web::Json<BrowserCloseRequest>,
+) -> impl Responder {
+    let user_key = match bearer_hash(&req) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if let Ok(mut store) = state.store.lock() {
+        if let Some(user) = store.users.get_mut(&user_key) {
+            user.close_projects(|project| project.session_id == body.session_id.trim());
+        }
+        cleanup_expired(&mut store);
+    }
+    HttpResponse::NoContent().finish()
 }
 
 #[get("/api/mcp/v1/browser/changes")]
@@ -819,10 +927,15 @@ pub async fn browser_changes(
     let mut projects = Vec::new();
     if let Some(user) = store.users.get_mut(&user_key) {
         for project in user.projects.values_mut() {
-            if project.session_id == query.session_id && project.change_seq > since {
+            if project.session_id != query.session_id {
+                continue;
+            }
+            if project.change_seq > since {
                 project.last_seen = Instant::now();
                 seq = seq.max(project.change_seq);
                 projects.push(project_snapshot(project));
+            } else {
+                project.delivered_seq = project.change_seq;
             }
         }
     }
@@ -891,10 +1004,15 @@ pub async fn get_project(
     cleanup_expired(&mut store);
     match store
         .users
-        .get(&user_key)
-        .and_then(|user| user.projects.get(&project_id))
+        .get_mut(&user_key)
+        .and_then(|user| user.projects.get_mut(&project_id))
     {
-        Some(project) => HttpResponse::Ok().json(project_snapshot(project)),
+        Some(project) => {
+            for path in project.files.keys().cloned().collect::<Vec<_>>() {
+                project.read_by_agent(&path);
+            }
+            HttpResponse::Ok().json(project_snapshot(project))
+        }
         None => error_response(
             actix_web::http::StatusCode::NOT_FOUND,
             "Project is not connected",
@@ -983,8 +1101,8 @@ pub async fn read_file(
     cleanup_expired(&mut store);
     let Some(project) = store
         .users
-        .get(&user_key)
-        .and_then(|user| user.projects.get(&project_id))
+        .get_mut(&user_key)
+        .and_then(|user| user.projects.get_mut(&project_id))
     else {
         return error_response(
             actix_web::http::StatusCode::NOT_FOUND,
@@ -992,10 +1110,10 @@ pub async fn read_file(
         );
     };
 
-    match project.files.get(&file_path) {
+    match project.read_by_agent(&file_path) {
         Some(content) => HttpResponse::Ok().json(FileContent {
             path: file_path,
-            content: content.clone(),
+            content,
             revision: project.revision,
         }),
         None => error_response(actix_web::http::StatusCode::NOT_FOUND, "File not found"),
@@ -1036,25 +1154,9 @@ pub async fn upsert_file(
     }
 
     match mutate_project(&state, &user_key, &project_id, |project| {
-        if mode == "create" && project.files.contains_key(&file_path) {
-            return Err(error_response(
-                actix_web::http::StatusCode::CONFLICT,
-                "File already exists",
-            ));
-        }
-        if mode == "replace" && !project.files.contains_key(&file_path) {
-            return Err(error_response(
-                actix_web::http::StatusCode::NOT_FOUND,
-                "File not found",
-            ));
-        }
-        let mut next_files = project.files.clone();
-        next_files.insert(file_path.clone(), body.content.clone());
-        validate_files(&next_files)
-            .map_err(|error| error_response(actix_web::http::StatusCode::BAD_REQUEST, error))?;
-        project.files = next_files;
-        project.last_open_file = Some(file_path.clone());
-        Ok(())
+        project
+            .write_by_agent(&file_path, &body.content, mode)
+            .map_err(|(status, error)| error_response(status, error))
     }) {
         Ok(response) => HttpResponse::Ok().json(response),
         Err(response) => response,
@@ -1338,7 +1440,7 @@ fn normalize_mcp_path(path: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::{http::StatusCode, test as actix_test, web, App};
+    use actix_web::{test as actix_test, web, App};
     use serde_json::json;
 
     #[test]
@@ -1644,5 +1746,125 @@ mod tests {
         let read_response: serde_json::Value =
             actix_test::call_and_read_body_json(&app, read).await;
         assert_eq!(read_response["content"], "pub fn browser_edit() {}\n");
+    }
+
+    /// Every MCP route, as `token`'s page and agents use them.
+    macro_rules! relay {
+        () => {
+            actix_test::init_service(
+                App::new()
+                    .app_data(web::Data::new(McpState::default()))
+                    .app_data(web::Data::new(crate::auth::AuthState::new(None)))
+                    .service(browser_heartbeat)
+                    .service(browser_changes)
+                    .service(browser_close)
+                    .service(list_projects)
+                    .service(get_project)
+                    .service(upsert_file)
+                    .service(read_file),
+            )
+            .await
+        };
+    }
+
+    fn call(method: &str, path: &str, body: Option<serde_json::Value>) -> actix_test::TestRequest {
+        let request = match method {
+            "POST" => actix_test::TestRequest::post(),
+            _ => actix_test::TestRequest::get(),
+        };
+        let request = request
+            .uri(&format!("/api/mcp/v1/{path}"))
+            .insert_header(("Authorization", format!("Bearer {}", "e".repeat(40))));
+        match body {
+            Some(body) => request.set_json(body),
+            None => request,
+        }
+    }
+
+    fn share(session: &str, last_seq: u64, lib: &str) -> actix_test::TestRequest {
+        call("POST", "browser/heartbeat", Some(json!({
+            "session_id": session,
+            "lastSeq": last_seq,
+            "workspaces": [{ "id": "w", "name": "Demo", "files": { "src/lib.rs": lib, "Cargo.toml": "x" }, "updatedAt": 1 }]
+        })))
+    }
+
+    fn replace(lib: &str) -> actix_test::TestRequest {
+        call("POST", "projects/w/file", Some(json!({ "path": "src/lib.rs", "content": lib, "mode": "replace" })))
+    }
+
+    const READ: &str = "projects/w/file?path=src%2Flib.rs";
+
+    #[actix_web::test]
+    async fn a_closed_page_takes_no_more_edits_and_the_next_one_gets_the_last_ones() {
+        let app = relay!();
+        let shared: serde_json::Value = actix_test::read_body_json(share("session-1", 0, "v1").send_request(&app).await).await;
+        assert_eq!(shared["accepted"], json!(["w"]));
+        assert_eq!(replace("by the agent").send_request(&app).await.status(), StatusCode::OK);
+
+        let close = |session: &str| call("POST", "browser/close", Some(json!({ "session_id": session })));
+        assert_eq!(close("session-other").send_request(&app).await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(replace("another page closed").send_request(&app).await.status(), StatusCode::OK);
+        assert_eq!(close("session-1").send_request(&app).await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(replace("nobody is there").send_request(&app).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(call("GET", READ, None).send_request(&app).await.status(), StatusCode::NOT_FOUND);
+
+        // The reopened page still has the old text. It gets the edits the closed one didn't fetch.
+        let shared: serde_json::Value = actix_test::read_body_json(share("session-2", 0, "v1").send_request(&app).await).await;
+        assert_eq!(shared["accepted"], json!([]));
+        let changes: serde_json::Value =
+            actix_test::read_body_json(call("GET", "browser/changes?session_id=session-2&since=0", None).send_request(&app).await).await;
+        assert_eq!(changes["projects"][0]["files"]["src/lib.rs"], "another page closed");
+
+        // From then on its own text counts.
+        let seq = changes["seq"].as_u64().unwrap();
+        let shared: serde_json::Value = actix_test::read_body_json(share("session-2", seq, "v2").send_request(&app).await).await;
+        assert_eq!(shared["accepted"], json!(["w"]));
+        let read: serde_json::Value = actix_test::read_body_json(call("GET", READ, None).send_request(&app).await).await;
+        assert_eq!(read["content"], "v2");
+    }
+
+    #[actix_web::test]
+    async fn a_page_that_fetched_the_edits_leaves_nothing_behind() {
+        let app = relay!();
+        share("session-1", 0, "v1").send_request(&app).await;
+        replace("by the agent").send_request(&app).await;
+        call("GET", "browser/changes?session_id=session-1&since=1", None).send_request(&app).await;
+        call("POST", "browser/close", Some(json!({ "session_id": "session-1" }))).send_request(&app).await;
+
+        let shared: serde_json::Value = actix_test::read_body_json(share("session-2", 0, "v2").send_request(&app).await).await;
+        assert_eq!(shared["accepted"], json!(["w"]));
+    }
+
+    #[actix_web::test]
+    async fn an_agent_cannot_undo_what_it_has_not_seen() {
+        let app = relay!();
+        share("session-1", 0, "v1").send_request(&app).await;
+        call("GET", READ, None).send_request(&app).await;
+        // The user goes on typing.
+        share("session-1", 0, "v1, and more").send_request(&app).await;
+
+        let response = replace("v1 by the agent").send_request(&app).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(body["error"], CHANGED_IN_BROWSER);
+
+        // Reading the file again, or the whole project, is enough; so is the agent's own last edit.
+        for path in [READ, "projects/w"] {
+            call("GET", path, None).send_request(&app).await;
+            assert_eq!(replace("v2").send_request(&app).await.status(), StatusCode::OK);
+            assert_eq!(replace("v3").send_request(&app).await.status(), StatusCode::OK);
+        }
+    }
+
+    #[actix_web::test]
+    async fn after_a_restart_the_numbering_goes_on_where_the_page_is() {
+        let app = relay!();
+        share("session-1", 7, "v1").send_request(&app).await;
+        let edit: serde_json::Value = actix_test::read_body_json(replace("by the agent").send_request(&app).await).await;
+        assert_eq!(edit["seq"], 8);
+        let changes: serde_json::Value =
+            actix_test::read_body_json(call("GET", "browser/changes?session_id=session-1&since=7", None).send_request(&app).await).await;
+        assert_eq!(changes["projects"][0]["files"]["src/lib.rs"], "by the agent");
     }
 }
