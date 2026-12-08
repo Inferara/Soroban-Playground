@@ -792,6 +792,31 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.confirm-dialog label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.confirm-dialog input {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0 0 8px;
+}
+
+.confirm-dialog .confirm-dialog-hint,
+.confirm-dialog .confirm-dialog-problem {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.confirm-dialog .confirm-dialog-problem {
+  min-height: 1.45em;
+  color: var(--danger-color);
+}
+
 .confirm-dialog-buttons {
   display: flex;
   justify-content: flex-end;
