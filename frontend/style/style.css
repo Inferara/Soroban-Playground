@@ -924,3 +924,18 @@ h1 {
 .portal-related a {
   color: var(--accent-color);
 }
+
+/* What just happened, under the thing it happened to: in Create, AI and Settings. */
+.settings-status {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.settings-status.error {
+  color: var(--danger-color);
+}
+
+.settings-status.success {
+  color: var(--success-color);
+}
