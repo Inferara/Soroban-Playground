@@ -11,9 +11,10 @@
 //!    This server trades the code for tokens at the portal's `/api/v1/connect/token`, asks the
 //!    portal who that is (`GET /api/v1/user/0`: the login id, the name, whether it is enabled),
 //!    and starts a session.
-//! 3. Every 15 minutes of use the server asks the portal again, refreshing the access token
-//!    when it has run out. A login the portal disabled or removed, or a refresh it refuses,
-//!    ends the session. When the portal can't be reached, the session goes on for at most an
+//! 3. Every 15 minutes of use the server refreshes its tokens and asks the portal again. A login
+//!    the portal disabled or removed, or a refresh it refuses, ends the session. The portal only
+//!    refreshes tokens that haven't run out yet, so an hour without use ends it too; an open page
+//!    asks now and then. When the portal can't be reached, the session goes on for at most an
 //!    hour after the last answer.
 //!
 //! Sign-in is on when `PORTAL_URL` is set, and then builds, tests, Scout runs, the AI assistant
@@ -67,7 +68,7 @@ const MAX_PENDING_LOGINS: usize = 20_000;
 /// Sign-ins one connection address (for IPv6, one /48 network) may have under way, so it can't
 /// use up all of the above.
 const MAX_PENDING_LOGINS_PER_ADDRESS: usize = 15;
-/// An access token this close to running out is refreshed first.
+/// An access token this close to running out counts as run out.
 const EXPIRY_MARGIN_SECS: u64 = 60;
 
 /// What a signed-in user's client key starts with; a connection address never does.
@@ -432,22 +433,15 @@ fn redirect(location: &str) -> actix_web::HttpResponseBuilder {
     response
 }
 
-/// Asks the portal whether the login is still there and enabled, refreshing the access token
-/// first when it has run out (or when the portal no longer takes it).
+/// Asks the portal whether the login is still there and enabled, refreshing the tokens first. The
+/// portal refuses a refresh once the access token has run out (after an hour), so waiting until it
+/// is needed would be too late.
 async fn recheck(config: &AuthConfig, mut tokens: Tokens, now: u64) -> Result<(User, Tokens), PortalError> {
     let client = portal_client(config).await?;
-    let mut refreshed = false;
-    if tokens.access_expires <= now + EXPIRY_MARGIN_SECS {
+    if tokens.refresh.is_some() || tokens.access_expires <= now + EXPIRY_MARGIN_SECS {
         tokens = refresh(&client, config, &tokens, now).await?;
-        refreshed = true;
     }
-    let answer = match who_is(&client, config, &tokens.access).await {
-        Err(PortalError::Rejected(_)) if !refreshed && tokens.refresh.is_some() => {
-            tokens = refresh(&client, config, &tokens, now).await?;
-            who_is(&client, config, &tokens.access).await?
-        }
-        other => other?,
-    };
+    let answer = who_is(&client, config, &tokens.access).await?;
     if !answer.is_enabled {
         return Err(PortalError::Rejected("the login is disabled".to_string()));
     }
@@ -976,12 +970,23 @@ mod tests {
             s.checked = s.checked.saturating_sub(RECHECK_SECS);
         };
 
-        // When it's due and the access token is no longer taken, the token is refreshed.
+        // When it's due the tokens are refreshed, long before they run out: after that the portal
+        // refuses to.
+        let expires = || state.sessions.lock().unwrap()[&session_key(&session)].tokens.access_expires;
+        state.sessions.lock().unwrap().get_mut(&session_key(&session)).unwrap().tokens.access_expires -= 15 * 60;
+        let before = expires();
+        make_due();
+        let response = actix_test::call_service(&app, with_session().uri("/gated").to_request()).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(portal.refreshes.load(Ordering::SeqCst), 1);
+        assert!(expires() >= before + 15 * 60, "the sign-in has its full hour again");
+
+        // ...also when the access token is no longer taken.
         make_due();
         *portal.reject_access.lock().unwrap() = true;
         let response = actix_test::call_service(&app, with_session().uri("/gated").to_request()).await;
         assert_eq!(response.status(), 200);
-        assert_eq!(portal.refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(portal.refreshes.load(Ordering::SeqCst), 2);
 
         // The portal can't be reached: the session goes on for now.
         make_due();

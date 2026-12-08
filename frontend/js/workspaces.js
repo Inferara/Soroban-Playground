@@ -441,6 +441,11 @@ async function submitAiAssistantPrompt(message) {
   });
 
   if (!response.ok) {
+    const refusal = await signInRefusalMessage(response);
+    if (refusal) {
+      appendAiTerminalLine(refusal, 'error');
+      return;
+    }
     const text = await response.text();
     try {
       const payload = JSON.parse(text);
@@ -553,7 +558,7 @@ async function publishMcpWorkspaces() {
       }),
     });
     if (!response.ok) {
-      const errorText = await failedResponseText(response);
+      const { text: errorText } = await describeFailedResponse(response);
       throw new Error(errorText || `MCP publish failed (${response.status})`);
     }
     mcpLastSyncAt = Date.now();
