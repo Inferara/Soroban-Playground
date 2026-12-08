@@ -399,8 +399,19 @@
   margin-top: 0;
 }
 
-.method-no-args .method-left {
-  justify-content: space-between;
+/* Under the buttons of the functions that take arguments. */
+.method-no-args .method-call-button {
+  margin-left: 308px;
+}
+
+.method-error {
+  color: var(--danger-color);
+}
+
+.method-box .console summary {
+  margin-top: 4px;
+  color: var(--text-dim);
+  cursor: pointer;
 }
 
 @media (max-width: 980px) {
