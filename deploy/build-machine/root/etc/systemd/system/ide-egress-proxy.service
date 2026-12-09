@@ -1,0 +1,20 @@
+[Unit]
+Description=IDE: the egress proxy
+Requires=docker.service ide-firewall.service
+After=docker.service ide-firewall.service
+
+[Service]
+EnvironmentFile=/etc/ide-images.env
+ExecStartPre=-/usr/bin/docker rm --force ide-egress-proxy
+ExecStart=/usr/bin/docker run --rm --name ide-egress-proxy --pull never \
+    --network host --userns host --user 10001:10001 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --pids-limit 64 --memory 128m --memory-swap 128m --cpus 0.5 \
+    --env EGRESS_ALLOW_HOSTS=index.crates.io,static.crates.io,soroban-testnet.stellar.org,mainnet.sorobanrpc.com \
+    --env EGRESS_DENY=${IDE_EGRESS_DENY} --env RUST_LOG=info \
+    --entrypoint /usr/local/bin/soroban-playground ${IDE_SERVER_IMAGE} --egress-proxy 172.17.0.1:443
+ExecStop=/usr/bin/docker stop --time 5 ide-egress-proxy
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

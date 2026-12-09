@@ -1,0 +1,15 @@
+[Unit]
+Description=IDE: passes connections on the gate's port to its socket
+Requires=ide-gate-port.socket
+After=ide-gate-port.socket
+
+[Service]
+User=ide-gate
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=32 /run/ide-gate/gate.sock
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+CapabilityBoundingSet=
+Restart=on-failure

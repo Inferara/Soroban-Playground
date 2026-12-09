@@ -1,0 +1,30 @@
+[Unit]
+Description=IDE: the Docker gate, which runs the jobs
+Requires=docker.service ide-firewall.service
+Wants=ide-egress-proxy.service
+After=docker.service ide-firewall.service ide-egress-proxy.service
+
+[Service]
+EnvironmentFile=/etc/ide-images.env
+# Never without a token (see README.md): a gate that has none would run anyone's requests.
+ExecStartPre=/usr/bin/grep -qE '^SANDBOX_GATE_TOKEN=.{32,}' /etc/ide-gate-token.env
+ExecStartPre=/usr/bin/install -d -m 0750 -o ide-gate -g ide-gate /run/ide-gate
+ExecStartPre=-/usr/bin/docker rm --force ide-gate
+# On the sandboxes' network, so its check of what they can reach is a check of the same rules.
+# Nothing connects to it there: it listens on a unix socket only.
+ExecStart=/usr/bin/docker run --rm --name ide-gate --pull never \
+    --network bridge --userns host --user ${IDE_GATE_USER} --group-add ${IDE_DOCKER_GROUP} --read-only --tmpfs /tmp:size=64m \
+    --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 768m --memory-swap 768m --cpus 0.5 \
+    --volume /run/docker.sock:/run/docker.sock --volume /run/ide-gate:/run/ide-gate \
+    --env-file /etc/ide-gate-token.env --env SANDBOX_GATE_TOKEN_REQUIRED=1 --env DOCKER_HOST=unix:///run/docker.sock \
+    --env SANDBOX_IMAGE=${IDE_SANDBOX_IMAGE} --env SANDBOX_REGISTRY_VOLUME=${IDE_REGISTRY_VOLUME} \
+    --env SANDBOX_REGISTRY_MAX_MB=5120 --env SANDBOX_EGRESS_PROXY=172.17.0.1 \
+    --env "EGRESS_CHECK_BLOCKED=1.1.1.1:443 169.254.169.254:80 172.17.0.1:22" \
+    --env GATE_MAX_JOBS=2 --env GATE_MAX_CONNECTIONS=12 --env RUST_LOG=info \
+    --entrypoint /usr/local/bin/soroban-playground ${IDE_SERVER_IMAGE} --docker-gate /run/ide-gate/gate.sock
+ExecStop=/usr/bin/docker stop --time 5 ide-gate
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

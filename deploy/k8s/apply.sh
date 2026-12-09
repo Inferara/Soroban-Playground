@@ -25,6 +25,7 @@ esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/images.sh"
+. "$here/build-machine-address.sh"
 ns=stellar-ide
 manifest=$here/10-soropg.yaml
 policies=$here/20-network-policies.yaml
@@ -63,8 +64,8 @@ done
 for name in AI_EGRESS_PROXY PORTAL_EGRESS_PROXY; do
     [[ "$(awk '/name: '"$name"'$/ {getline; print $2}' "$manifest")" == *:9443 ]] || refuse "$name doesn't name the proxy's port 9443"
 done
-grep -qE '^[^#]*iptables -t mangle -I PREROUTING -p tcp --dport 9443 -j DROP' "$manifest" \
-    || refuse "dind's start script doesn't keep containers off the proxy's port 9443"
+grep -qE '^[^#]*iptables -t mangle -I PREROUTING -p tcp --dport \$port -j DROP' "$manifest" && grep -qE '^ *for port in 9443 7443; do' "$manifest" \
+    || refuse "dind's start script doesn't keep containers off the proxy's port 9443 and the tunnel's 7443"
 others=$(awk '$1 == "namespace:" && $2 != "'"$ns"'" {print $2}' "$manifest" "$policies")
 [ -z "$others" ] || refuse "the manifests name other namespaces: $others"
 # A minimum MCP package version the pinned server can serve: the server doesn't start with one
@@ -104,13 +105,21 @@ server=$(kubectl -n "$ns" config view --minify -o jsonpath='{.clusters[0].cluste
 [ "$server" = "$DEPLOY_API_SERVER" ] || stop "KUBECONFIG points at $server, not $DEPLOY_API_SERVER"
 kubectl -n "$ns" get namespace "$ns" -o name >/dev/null || stop "no namespace $ns on $server (apply 00-namespace.yaml first)"
 kubectl -n "$ns" get resourcequota "$ns" -o name >/dev/null || stop "namespace $ns on $server has no quota from 00-namespace.yaml"
+for secret in stellar-ide-build-tunnel stellar-ide-gate-token; do
+    kubectl -n "$ns" get secret "$secret" -o name >/dev/null || stop "namespace $ns on $server has no Secret $secret (see ../build-machine/README.md)"
+done
 kubectl -n "$ns" get persistentvolumeclaim soropg-stats -o name >/dev/null || stop "namespace $ns on $server has no volume for the usage counts (apply 00-namespace.yaml again)"
 
+# --- The policies with the build machine's address in them.
+address=$(build_machine_address "$ns") || stop "the Secret stellar-ide-build-tunnel has no public IPv4 address as its host"
+[ "$(grep -cF "cidr: $address_placeholder" "$policies")" -eq 1 ] || stop "$policies doesn't have the placeholder for the build machine's address exactly once"
+ready_policies=$(sed "s|cidr: $address_placeholder|cidr: $address/32|" "$policies")
+
 # --- A server-side dry run first; apply only if it passes.
-kubectl -n "$ns" apply --dry-run=server -f "$policies" -f "$manifest" || stop "the server-side dry run failed; nothing applied"
+printf '%s\n' "$ready_policies" | kubectl -n "$ns" apply --dry-run=server -f - -f "$manifest" || stop "the server-side dry run failed; nothing applied"
 if [ "$mode" != apply ]; then
     echo "dry run passed against $server; nothing applied"
     exit 0
 fi
-kubectl -n "$ns" apply -f "$policies" -f "$manifest"
+printf '%s\n' "$ready_policies" | kubectl -n "$ns" apply -f - -f "$manifest"
 echo "applied to $server; now run deploy/k8s/verify.sh"

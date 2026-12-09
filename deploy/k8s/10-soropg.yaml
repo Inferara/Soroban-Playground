@@ -67,10 +67,13 @@ spec:
               # Nor the egress proxy's port for the server (9443): they leave from the same pod
               # address as the server, so nothing outside the pod can tell them apart.
               # PREROUTING sees what the containers send, not what the pod's own processes (the
-              # server) send. If the rule can't be set, dind doesn't start.
+              # server) send. If the rule can't be set, dind doesn't start. Nor, for the same
+              # reason, the tunnel to the build machine (7443).
               # (egress-port-test.sh runs this script.)
-              iptables -t mangle -C PREROUTING -p tcp --dport 9443 -j DROP 2>/dev/null \
-                || iptables -t mangle -I PREROUTING -p tcp --dport 9443 -j DROP
+              for port in 9443 7443; do
+                iptables -t mangle -C PREROUTING -p tcp --dport $port -j DROP 2>/dev/null \
+                  || iptables -t mangle -I PREROUTING -p tcp --dport $port -j DROP
+              done
               # The sandbox containers go below this container's own cgroup, so its limits hold
               # for all of them together. A cgroup that has others below it can't hold processes
               # itself, so what runs here moves to one of its own first.
@@ -146,7 +149,7 @@ spec:
             - name: docker-data
               mountPath: /var/lib/docker
         - name: gate
-          image: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
+          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
           restartPolicy: Always
           command: ["/usr/local/bin/soroban-playground", "--docker-gate", "/var/run/gate/gate.sock"]
           env:
@@ -302,7 +305,7 @@ spec:
               mountPath: /var/run/docker
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
+          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
           ports:
             - name: http
               containerPort: 8080
@@ -349,6 +352,13 @@ spec:
                   name: stellar-ide-secrets
                   key: OPENROUTER_API_KEY
                   optional: true
+            # What the build machine's gate asks for (src/gate.rs). A Secret of its own, for this
+            # container alone.
+            - name: SANDBOX_GATE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: stellar-ide-gate-token
+                  key: token
             # Opens the anonymous usage counts at /api/stats to whoever sends it as a bearer
             # token (src/stats.rs). Without it in the Secret, /api/stats answers 404.
             - name: STATS_TOKEN
@@ -456,7 +466,7 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
         - name: proxy
-          image: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
+          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
           command: ["/usr/local/bin/soroban-playground", "--egress-proxy", "0.0.0.0:8443"]
           ports:
             - name: tls
@@ -554,3 +564,154 @@ spec:
     - hosts:
         - stellar-ide.world-access.ru
       secretName: stellar-ide-tls
+---
+# The tunnel to the build machine (../build-machine): an SSH connection this pod opens and keeps
+# open, which carries connections from its port 7443 to the Docker gate there. Its key can do
+# nothing else on that machine, and the machine must show the host key below, whatever its address.
+# The key and the address come from a Secret that whoever sets the machine up creates.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: build-tunnel
+  namespace: stellar-ide
+data:
+  known_hosts: |
+    build-machine ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA3ekMjwRkOxLBrFh/ct18f7Qlaip9oBdfqGEGoup82T
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: build-tunnel
+  namespace: stellar-ide
+  labels:
+    app: build-tunnel
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: build-tunnel
+  template:
+    metadata:
+      labels:
+        app: build-tunnel
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        fsGroup: 10001
+      initContainers:
+        # The pod's own firewall: it may open SSH connections to the build machine, and no others. It
+        # looks at where a connection is meant to go, before the node sends it through its own proxy,
+        # which the network policy can't. The tunnel's container can't change it.
+        - name: firewall
+          image: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
+          command:
+            - sh
+            - -euc
+            - |
+              host=$(cat /etc/build-tunnel/host)
+              iptables -P OUTPUT DROP
+              iptables -F OUTPUT
+              iptables -A OUTPUT -o lo -j ACCEPT
+              iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT
+              iptables -A OUTPUT -p tcp -d "$host/32" --dport 22 -j ACCEPT
+              [ ! -e /proc/net/if_inet6 ] || ip6tables -P OUTPUT DROP
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN", "NET_RAW"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: key
+              mountPath: /etc/build-tunnel/host
+              subPath: host
+              readOnly: true
+      containers:
+        - name: tunnel
+          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+          # A loop rather than a container that restarts: Kubernetes waits longer after each restart.
+          command:
+            - bash
+            - -c
+            - |
+              trap 'kill $! 2>/dev/null; exit 0' TERM
+              while :; do
+                ssh -N -T -F none -i /etc/build-tunnel/key/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes \
+                  -o UserKnownHostsFile=/etc/build-tunnel/known_hosts -o GlobalKnownHostsFile=none \
+                  -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no \
+                  -o HostKeyAlias=build-machine -o CheckHostIP=no -l ide-tunnel \
+                  -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+                  -o ExitOnForwardFailure=yes -L 0.0.0.0:7443:127.0.0.1:7443 -- "$(cat /etc/build-tunnel/key/host)" &
+                wait $!
+                echo "the tunnel ended; trying again" >&2
+                sleep 3 &
+                wait $!
+              done
+          ports:
+            - name: gate
+              containerPort: 7443
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: key
+              mountPath: /etc/build-tunnel/key
+              readOnly: true
+            - name: known-hosts
+              mountPath: /etc/build-tunnel/known_hosts
+              subPath: known_hosts
+              readOnly: true
+      volumes:
+        - name: key
+          secret:
+            secretName: stellar-ide-build-tunnel
+            defaultMode: 0440
+        - name: known-hosts
+          configMap:
+            name: build-tunnel
+---
+# The same number as the pod's port: dind's rule goes by it (see the egress proxy's Service).
+apiVersion: v1
+kind: Service
+metadata:
+  name: build-tunnel
+  namespace: stellar-ide
+spec:
+  type: ClusterIP
+  selector:
+    app: build-tunnel
+  ports:
+    - name: gate
+      port: 7443
+      targetPort: gate

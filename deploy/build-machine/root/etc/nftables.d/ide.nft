@@ -1,0 +1,19 @@
+# What containers on Docker's default network (the sandboxes, and the gate, which checks this from
+# there) may connect to: the egress proxy on this machine, and nothing else. Not the internet, not
+# this machine's other ports, not Oracle's metadata service. Docker's own rules are left alone; a
+# packet has to pass both.
+table inet ide
+delete table inet ide
+table inet ide {
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "docker0" meta l4proto tcp reject with tcp reset
+        iifname "docker0" drop
+    }
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "docker0" ip daddr 172.17.0.1 tcp dport 443 accept
+        iifname "docker0" meta l4proto tcp reject with tcp reset
+        iifname "docker0" drop
+    }
+}

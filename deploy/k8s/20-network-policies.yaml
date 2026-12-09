@@ -1,7 +1,8 @@
 # Traffic rules for the IDE pod and the egress proxy. The sandbox containers run inside the
 # IDE pod's dind and leave through the pod's own address, so its egress rule covers every
 # container a job starts: they may reach DNS and the egress proxy, nothing else. Of the proxy's
-# two ports, 9443 is the server's: these rules can't tell the server from a container, so dind's
+# two ports, 9443 is the server's, and so is the tunnel to the build machine (7443): these rules
+# can't tell the server from a container, so dind's
 # start script (10-soropg.yaml) drops what containers send to it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -60,6 +61,64 @@ spec:
           port: 8443
         - protocol: TCP
           port: 9443
+    # The tunnel to the build machine. dind's start script keeps the containers off it, too.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: build-tunnel
+      ports:
+        - protocol: TCP
+          port: 7443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: build-tunnel-ingress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: build-tunnel
+  policyTypes: ["Ingress"]
+  ingress:
+    # Only the IDE pod.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: soropg
+      ports:
+        - protocol: TCP
+          port: 7443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: build-tunnel-egress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: build-tunnel
+  policyTypes: ["Egress"]
+  egress:
+    # SSH on the build machine. Its address isn't kept here: apply.sh puts it in place of this one,
+    # which is never anyone's (see build-machine-address.sh).
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.1/32
+      ports:
+        - protocol: TCP
+          port: 22
+    # The dev node's proxy, which carries this pod's public traffic (see egress-proxy-egress). The
+    # IDE pod, where the sandbox containers are, doesn't have this. The pod's own firewall (10-soropg.yaml)
+    # lets it send nothing there but SSH to the build machine.
+    - to:
+        - ipBlock:
+            cidr: 10.42.0.1/32
+      ports:
+        - protocol: TCP
+          port: 32768
+          endPort: 60999
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

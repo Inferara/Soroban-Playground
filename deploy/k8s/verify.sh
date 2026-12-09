@@ -32,7 +32,11 @@ proxy_pod=$(kubectl -n "$ns" get pod -l app=egress-proxy -o jsonpath='{.items[0]
 [ -n "$proxy_pod" ] || { echo "no egress-proxy pod"; exit 1; }
 echo "egress proxy pod $proxy_pod"
 proxy_images=$(kubectl -n "$ns" get pod "$proxy_pod" -o jsonpath='{.spec.containers[*].image}' 2>/dev/null)
-for image in $(spec '{.spec.initContainers[*].image} {.spec.containers[*].image}') $proxy_images; do
+tunnel_pod=$(kubectl -n "$ns" get pod -l app=build-tunnel -o jsonpath='{.items[0].metadata.name}')
+[ -n "$tunnel_pod" ] || { echo "no build-tunnel pod"; exit 1; }
+echo "build tunnel pod $tunnel_pod"
+in_tunnel() { kubectl -n "$ns" get pod "$tunnel_pod" -o jsonpath="$1"; }
+for image in $(spec '{.spec.initContainers[*].image} {.spec.containers[*].image}') $proxy_images $(in_tunnel '{.spec.initContainers[*].image} {.spec.containers[*].image}'); do
     case "$image" in *@sha256:*) pass "pinned: $image" ;; *) fail "not pinned by digest: $image" ;; esac
 done
 
@@ -119,8 +123,9 @@ secret_refs+=' {.spec.volumes[*].projected.sources[*].secret.name} {.spec.volume
 secret_refs+=' {.spec.initContainers[*].env[*].valueFrom.secretKeyRef.name} {.spec.containers[*].env[*].valueFrom.secretKeyRef.name}'
 secret_refs+=' {.spec.initContainers[*].envFrom[*].secretRef.name} {.spec.containers[*].envFrom[*].secretRef.name}'
 # The allowed references: the server container's KIMI_API_KEY, OPENROUTER_API_KEY and
-# STATS_TOKEN, each from stellar-ide-secrets under its own name. Anything else, or that Secret anywhere else
-# (another container, a volume, another variable), fails.
+# STATS_TOKEN, each from stellar-ide-secrets under its own name, and its SANDBOX_GATE_TOKEN from
+# stellar-ide-gate-token. Anything else, or those Secrets anywhere else (another container, a volume,
+# another variable), fails.
 ai_key_refs='{range .spec.containers[?(@.name=="server")].env[?(@.valueFrom.secretKeyRef)]}{.name}={.valueFrom.secretKeyRef.name}/{.valueFrom.secretKeyRef.key} {end}'
 if ! refs=$(spec "$secret_refs") || ! ai_refs=$(spec "$ai_key_refs"); then
     fail "couldn't read the pod's secret references"
@@ -129,20 +134,20 @@ else
     unexpected=
     for ref in $ai_refs; do
         case "$ref" in
-            KIMI_API_KEY=stellar-ide-secrets/KIMI_API_KEY|OPENROUTER_API_KEY=stellar-ide-secrets/OPENROUTER_API_KEY|STATS_TOKEN=stellar-ide-secrets/STATS_TOKEN)
+            KIMI_API_KEY=stellar-ide-secrets/KIMI_API_KEY|OPENROUTER_API_KEY=stellar-ide-secrets/OPENROUTER_API_KEY|STATS_TOKEN=stellar-ide-secrets/STATS_TOKEN|SANDBOX_GATE_TOKEN=stellar-ide-gate-token/token)
                 allowed=$((allowed + 1)) ;;
             *) unexpected="$unexpected $ref" ;;
         esac
     done
     # Every secret name the pod refers to must be one of the allowed references.
     # shellcheck disable=SC2086 # one name per line
-    others=$(printf '%s\n' $refs | grep -vxF stellar-ide-secrets || true)
+    others=$(printf '%s\n' $refs | grep -vxE 'stellar-ide-(secrets|gate-token)' || true)
     # shellcheck disable=SC2086
-    count=$(printf '%s\n' $refs | grep -cxF stellar-ide-secrets || true)
+    count=$(printf '%s\n' $refs | grep -cxE 'stellar-ide-(secrets|gate-token)' || true)
     if [ -n "$unexpected" ] || [ -n "${others//[[:space:]]/}" ] || [ "$count" -ne "$allowed" ]; then
-        fail "the pod refers to secrets other than the server's AI provider keys and stats token: $refs$unexpected"
+        fail "the pod refers to secrets other than the server's AI provider keys, stats token and gate token: $refs$unexpected"
     else
-        pass "the pod refers to no secret but the server's AI provider keys and stats token ($allowed)"
+        pass "the pod refers to no secret but the server's AI provider keys, stats token and gate token ($allowed)"
     fi
 fi
 found=$(in_server sh -c 'env | grep -E "^DOCKER_(CONFIG|AUTH)" ; for d in /etc/docker-auth /tmp/.docker /root/.docker /home/*/.docker; do [ -e "$d" ] && echo "$d"; done; true' 2>&1)
@@ -353,7 +358,77 @@ for pair in "$proxy_service 443 the Service's address" "$proxy_ip 8443 the pod's
     fi
 done
 
-# The server goes through that port: both of its settings name it, each of its hosts answers
+# --- The tunnel to the build machine: only the IDE's server reaches it (not the sandbox containers,
+# nor another pod), it has its own key and no other secret, and no one else has that key.
+tunnel=tcp://build-tunnel.$ns.svc.cluster.local:7443
+tunnel_ip=$(in_tunnel '{.status.podIP}')
+tunnel_service=$(kubectl -n "$ns" get service build-tunnel -o jsonpath='{.spec.clusterIP}')
+if from_probe "$tunnel_ip" 7443; then fail "a pod other than the IDE reaches the tunnel"; else pass "other pods can't reach the tunnel"; fi
+results=$(in_dind docker run --rm --network bridge --entrypoint python3 "$sandbox" -c "$raw" "$tunnel_service:7443" "$tunnel_ip:7443" 2>&1)
+for address in "$tunnel_service" "$tunnel_ip"; do
+    if ! from_server "$address" 7443; then
+        fail "the server can't reach the tunnel at $address"
+    elif [ "$(raw_result "$address:7443")" = blocked ]; then
+        pass "the server reaches the tunnel at $address, and a sandbox container can't"
+    else
+        fail "a sandbox container reaches the tunnel at $address"
+    fi
+done
+# Who uses a Secret, however: a volume (projected ones too), a variable, or a pull secret.
+users_of() {
+    kubectl -n "$ns" get pods -o json | jq -r --arg name "$1" '.items[] | select([.spec | .. | objects | .secretName?, (.secretKeyRef?, .secretRef?, .secret? | objects | .name)] + [.spec.imagePullSecrets[]?.name] | index($name)) | .metadata.labels.app // .metadata.name' | sort -u | tr '\n' ' '
+}
+for use in "stellar-ide-build-tunnel build-tunnel" "stellar-ide-gate-token soropg"; do
+    users=$(users_of "${use% *}")
+    if [ "$users" = "${use#* } " ]; then pass "only ${use#* } has the Secret ${use% *}"; else fail "the Secret ${use% *} is used by: ${users:-no pod}"; fi
+done
+# The tunnel's pod reaches SSH on the build machine and nothing else (its own firewall, then the
+# policy). A target counts as blocked only if the pod itself says so, and another pod reaches it. The
+# machine's address isn't printed: "machine" stands for it.
+address=$(build_machine_address "$ns") || fail "couldn't read the build machine's address from its Secret"
+results=$(kubectl -n "$ns" exec -i "$tunnel_pod" -c tunnel -- bash -s <<'SH' 2>&1
+machine=$(cat /etc/build-tunnel/key/host)
+for target in machine:22 machine:443 machine:7443 1.1.1.1:443 1.1.1.1:53 140.82.121.34:22 140.82.121.34:443; do
+    host=${target%:*}
+    [ "$host" != machine ] || host=$machine
+    if timeout 6 bash -c "</dev/tcp/$host/${target#*:}" 2>/dev/null; then echo "$target open"; else echo "$target blocked"; fi
+done
+SH
+)
+if [ "$(raw_result machine:22)" = open ]; then pass "the tunnel's pod reaches the build machine's SSH"; else fail "the tunnel's pod can't reach the build machine's SSH"; fi
+for target in machine:443 machine:7443 1.1.1.1:443 1.1.1.1:53 140.82.121.34:22 140.82.121.34:443; do
+    host=${target%:*}
+    [ "$host" != machine ] || host=$address
+    if [ "$(raw_result "$target")" != blocked ]; then
+        fail "the tunnel's pod reaches $target, or couldn't be asked ($(raw_result "$target"))"
+    elif ! from_probe "$host" "${target#*:}"; then
+        # The machine lets no one else in, so nothing else can be said of it.
+        case "$target" in
+            machine:*) note "the tunnel's pod can't reach $target, and no other pod can either" ;;
+            *) fail "the probe pod can't reach $target, so a blocked result proves nothing" ;;
+        esac
+    else
+        pass "the tunnel's pod can't reach $target"
+    fi
+done
+# The firewall is the init container's: the tunnel's container can't change it.
+rights=$(in_tunnel '{range .spec.containers[*]}{.name}={.securityContext.runAsNonRoot}/{.securityContext.allowPrivilegeEscalation}/{.securityContext.privileged}/{.securityContext.capabilities.drop}/{.securityContext.capabilities.add} {end}{.spec.hostNetwork}')
+if [ "$rights" = 'tunnel=true/false//["ALL"]/ ' ]; then
+    pass "the tunnel's container runs without root or any capability"
+else
+    fail "the tunnel's container has other rights than it should: $rights"
+fi
+# The build machine's gate runs nothing without the token.
+if (cd "$repo" && python3 deploy/k8s/gate-job.py request Scout frontend/templates/scout-check/lib.rs) \
+    | gate_relay "$pod" "$tunnel" no-token | (cd "$repo" && python3 deploy/k8s/gate-job.py reply) 2>&1 | grep -q "didn't accept this server"; then
+    pass "the build machine's gate refuses a request without its token"
+else
+    fail "the build machine's gate doesn't refuse a request without its token"
+fi
+tunnel_secrets=$(in_tunnel '{.spec.volumes[*].secret.secretName} {.spec.containers[*].env[*].valueFrom.secretKeyRef.name} {.spec.containers[*].envFrom[*].secretRef.name}')
+if [ "${tunnel_secrets// /}" = stellar-ide-build-tunnel ]; then pass "the tunnel's pod has no other secret"; else fail "the tunnel's pod refers to: $tunnel_secrets"; fi
+
+# --- The server goes through the egress proxy's port for it: both of its settings name it, each of its hosts answers
 # there with its real certificate, and the containers' hosts don't.
 for name in AI_EGRESS_PROXY PORTAL_EGRESS_PROXY; do
     value=$(spec "{.spec.containers[?(@.name==\"server\")].env[?(@.name==\"$name\")].value}")
@@ -448,15 +523,19 @@ esac
 # only see relative paths, and the shell opens every other file for them.
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 . "$repo/deploy/k8s/gate-relay.sh"
+# Both gates, the pod's own and the build machine's; the server uses one of them.
+note "the server's jobs go to $(spec '{.spec.containers[?(@.name=="server")].env[?(@.name=="SANDBOX_GATE_SOCKET")].value}')"
 scout_report=$(mktemp)
-if ! (cd "$repo" && python3 deploy/k8s/gate-job.py request Scout frontend/templates/scout-check/lib.rs) \
-    | gate_relay "$pod" | (cd "$repo" && python3 deploy/k8s/gate-job.py reply) > "$scout_report"; then
-    fail "Scout on the known-bad contract: no result from the gate"
-elif sh "$repo/scripts/scout-check.sh" "$repo/frontend/templates/scout-check/expected.txt" "$scout_report" >/dev/null; then
-    pass "Scout reports $(tr -d '\r' < "$repo/frontend/templates/scout-check/expected.txt" | tr '\n' ' ')on the known-bad contract"
-else
-    fail "Scout misses findings on the known-bad contract: $(tail -n 5 "$scout_report" | tr '\n' ' ')"
-fi
+for gate in /var/run/gate/gate.sock "$tunnel"; do
+    if ! (cd "$repo" && python3 deploy/k8s/gate-job.py request Scout frontend/templates/scout-check/lib.rs) \
+        | gate_relay "$pod" "$gate" | (cd "$repo" && python3 deploy/k8s/gate-job.py reply) > "$scout_report"; then
+        fail "Scout on the known-bad contract: no result from the gate at $gate"
+    elif sh "$repo/scripts/scout-check.sh" "$repo/frontend/templates/scout-check/expected.txt" "$scout_report" >/dev/null; then
+        pass "Scout at $gate reports $(tr -d '\r' < "$repo/frontend/templates/scout-check/expected.txt" | tr '\n' ' ')on the known-bad contract"
+    else
+        fail "Scout at $gate misses findings on the known-bad contract: $(tail -n 5 "$scout_report" | tr '\n' ' ')"
+    fi
+done
 rm -f "$scout_report"
 
 exit $failed

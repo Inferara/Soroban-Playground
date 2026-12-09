@@ -6,8 +6,8 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
 | File | What it sets up |
 |---|---|
 | `00-namespace.yaml` | the namespace, its resource quota and container defaults, and the volume for the usage counts |
-| `10-soropg.yaml` | the IDE pod (dind and Docker gate sidecars, image loader, server), its Service and Ingress, and the egress proxy |
-| `20-network-policies.yaml` | who may reach the IDE pod (Traefik only) and the egress proxy (the IDE pod only), and where each may connect |
+| `10-soropg.yaml` | the IDE pod (dind and Docker gate sidecars, image loader, server), its Service and Ingress, the egress proxy, and the tunnel to the build machine |
+| `20-network-policies.yaml` | who may reach the IDE pod (Traefik only), the egress proxy and the tunnel (the IDE pod only), and where each may connect |
 | `images.sh` | where images come from, the oldest server commit that may be deployed, and the pinned sandbox image |
 | `apply.sh` | checks that `10-soropg.yaml` is ready to deploy and runs a server-side dry run; with `--apply`, then applies it and the network policies |
 | `verify.sh` | checks a running deployment |
@@ -114,8 +114,17 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
     proxy's port for the server (`AI_EGRESS_PROXY`), which has that host, and only that
     provider's host, on its list.
 - The IDE pod's egress policy applies to the whole pod. That includes every container dind
-  starts, since they leave through the pod's address. It allows DNS and the egress proxy, and
-  nothing else.
+  starts, since they leave through the pod's address. It allows DNS, the egress proxy and the tunnel
+  to the build machine, and nothing else. dind's start script keeps the containers off the tunnel.
+
+## The build machine
+
+Jobs can also run on a machine of their own (`../build-machine`). A separate pod, `build-tunnel`,
+keeps an SSH connection to it open, and the server reaches that machine's gate through the pod's port
+7443. `SANDBOX_GATE_SOCKET` says which gate the server uses; `../build-machine/README.md` has the rest.
+
+The tunnel has a pod of its own so that the IDE pod, with the sandbox containers in it, doesn't get the
+network access that the tunnel needs, or its key.
 
 ## The egress proxy
 
