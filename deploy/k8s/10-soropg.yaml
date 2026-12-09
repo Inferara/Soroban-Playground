@@ -146,7 +146,7 @@ spec:
             - name: docker-data
               mountPath: /var/lib/docker
         - name: gate
-          image: ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c
+          image: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
           restartPolicy: Always
           command: ["/usr/local/bin/soroban-playground", "--docker-gate", "/var/run/gate/gate.sock"]
           env:
@@ -154,11 +154,11 @@ spec:
               value: unix:///var/run/docker/docker.sock
             # The loaded sandbox image, by image ID (see images.sh).
             - name: SANDBOX_IMAGE
-              value: sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
+              value: sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7
             # One registry cache per sandbox image, so an image upgrade starts from that
             # image's crates.
             - name: SANDBOX_REGISTRY_VOLUME
-              value: soropg-registry-e63788b4ad3b
+              value: soropg-registry-788e98778799
             # Containers with network reach their hosts only through the egress proxy.
             - name: SANDBOX_EGRESS_PROXY
               value: egress-proxy.stellar-ide.svc.cluster.local
@@ -262,7 +262,7 @@ spec:
             - name: gate-tmp
               mountPath: /tmp
         - name: loader
-          image: ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed
+          image: ghcr.io/inferara/soropg-sandbox@sha256:22f52315a43f646753d77d6a3f5579e3df0d249fac94ccff0a74977318f56fd8
           command:
             - sh
             - -c
@@ -277,7 +277,7 @@ spec:
             - name: DOCKER_HOST
               value: unix:///var/run/docker/docker.sock
             - name: SANDBOX_IMAGE
-              value: sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
+              value: sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7
           securityContext:
             runAsUser: 10001
             runAsGroup: 10001
@@ -302,7 +302,7 @@ spec:
               mountPath: /var/run/docker
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c
+          image: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
           ports:
             - name: http
               containerPort: 8080
@@ -456,7 +456,7 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
         - name: proxy
-          image: ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c
+          image: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
           command: ["/usr/local/bin/soroban-playground", "--egress-proxy", "0.0.0.0:8443"]
           ports:
             - name: tls

@@ -14,5 +14,5 @@ min_server_commit=c730521bc3086c5ddc1b69b9b9f22f2af9365dad
 # dind gives it once the loader has loaded it (SANDBOX_IMAGE in 10-soropg.yaml). The loader
 # image is the same build's load-sha-<commit> tag. Set all three together.
 sandbox_repo=ghcr.io/inferara/soropg-sandbox
-sandbox_digest=sha256:eaf467307a6d7ae036058cf8c7baf5f873f9756fce060f06da97d066f3942b0c
-sandbox_config_id=sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
+sandbox_digest=sha256:92b0e4ad1e871f44148083e4bd489f361b4a7639b7cefad0c9f2ed2effced7d1
+sandbox_config_id=sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7
