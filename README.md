@@ -91,7 +91,7 @@ The hosted IDE sends a Content-Security-Policy (`src/csp.rs`): it runs only its 
 
 The hosted IDE runs on Kubernetes from the published images; [deploy/k8s/README.md](deploy/k8s/README.md) says how to deploy it, how it is isolated, and how to update the SDK, the CLI and Scout.
 
-Sandboxed jobs (compile, test, Scout, contract interface) go through a build queue: up to `BUILD_MAX_RUNNING` run at once (default 2), each limited to 2 CPUs and 3 GB, and up to `BUILD_MAX_WAITING` wait (default 20). Size `BUILD_MAX_RUNNING` to the CPUs you want the sandboxes to use. Jobs are stopped after `BUILD_TIMEOUT_SECS` (default 300) or `SCOUT_TIMEOUT_SECS` (default 300).
+Sandboxed jobs (compile, test, Scout, contract interface) go through a build queue: up to `BUILD_MAX_RUNNING` run at once (default 2), each limited to 2 CPUs, 3 GB of memory and 4 GB of disk space, and up to `BUILD_MAX_WAITING` wait (default 20). Size `BUILD_MAX_RUNNING` to the CPUs you want the sandboxes to use. Jobs are stopped after `BUILD_TIMEOUT_SECS` (default 300) or `SCOUT_TIMEOUT_SECS` (default 300).
 
 Both images are published to ghcr.io from main only, tagged with the commit: `ghcr.io/inferara/soropg-server:sha-<commit>` (`Dockerfile.server`: the server, the page, the docs and the docker CLI) and `ghcr.io/inferara/soropg-sandbox:sha-<commit>` (`Dockerfile.sandbox`, published after its isolation tests pass). Each is scanned for secrets before it is pushed. Deploy them by digest. The server image waits for the Docker daemon at `DOCKER_HOST`, pulls `SANDBOX_IMAGE` if it isn't there yet, and listens on `PORT` (default 8080) as uid 10001.
 

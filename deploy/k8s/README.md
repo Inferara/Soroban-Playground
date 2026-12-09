@@ -86,7 +86,7 @@ Traefik and cert-manager. The page is served at `stellar-ide.world-access.ru`.
   The gate checks the project again (paths, toolchain files, file contents, size,
   crates.io-only dependencies, the contract name). It builds every docker command itself, from
   fixed templates and its own configuration: the image, the registry volume and the cache cap.
-  Whatever the server's queue does, it runs at most `GATE_MAX_JOBS` requests at once (at most 3)
+  Whatever the server's queue does, it runs at most `GATE_MAX_JOBS` requests at once (at most 2)
   and keeps at most `GATE_MAX_CONNECTIONS` open (at most 12), so it stays within its memory.
   Closing a connection, not reading the output for 30 seconds, or not taking all of it by the
   request's deadline (the longest its job can run, plus a minute) stops that job's container.
