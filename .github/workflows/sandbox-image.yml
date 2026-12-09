@@ -108,6 +108,8 @@ jobs:
           image-ref: wasm_sandbox:ci
           scanners: secret
           exit-code: "1"
+          # The default of 5 minutes is sometimes too short for this image on an ARM runner.
+          timeout: 20m
           # Public third-party sources and their build output (crates.io crates, the Rust
           # toolchain, the Scout checkout) carry test keys; nothing of ours is in them.
           skip-dirs: /cargo-registry/registry/src,/cargo-registry/registry/cache,/cargo-registry/git,/target,/usr/local/rustup,/usr/local/cargo,/scout-audit
