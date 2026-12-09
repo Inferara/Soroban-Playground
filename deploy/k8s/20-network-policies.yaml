@@ -101,7 +101,9 @@ spec:
       app: build-tunnel
   policyTypes: ["Egress"]
   egress:
-    # SSH on the build machine, whose address isn't kept here, so on any public address but our own.
+    # SSH on the build machine. Its address isn't kept here, so this allows any public address but our
+    # own. That is acceptable because the pod runs nothing but ssh, with a key that works on that
+    # machine only, and checks that machine's host key.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

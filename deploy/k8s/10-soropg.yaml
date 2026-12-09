@@ -617,7 +617,7 @@ spec:
                   -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no \
                   -o HostKeyAlias=build-machine -o CheckHostIP=no -l ide-tunnel \
                   -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
-                  -o ExitOnForwardFailure=yes -L 0.0.0.0:7443:127.0.0.1:7443 "$(cat /etc/build-tunnel/key/host)" &
+                  -o ExitOnForwardFailure=yes -L 0.0.0.0:7443:127.0.0.1:7443 -- "$(cat /etc/build-tunnel/key/host)" &
                 wait $!
                 echo "the tunnel ended; trying again" >&2
                 sleep 3 &
