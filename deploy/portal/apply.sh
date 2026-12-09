@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Applies the IDE's pods and network policies to the portal's cluster, after checking that
 # 10-ide.yaml is ready: every image pinned by a digest and the same server image as
-# ../k8s/10-soropg.yaml, nothing outside the stellar-ide namespace, and the namespace, its quota
+# ../k8s/10-soropg.yaml, nothing outside the stellar-ide namespace, only the kinds the IDE is made
+# of and only its own host name, and the namespace, its quota
 # and the Secrets already there (00-namespace.yaml and secrets.template.yaml, see README.md).
 # It always runs a server-side dry run first; with --apply it then applies.
 #
@@ -18,6 +19,8 @@ export KUBECONFIG=$kubeconfig
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/../k8s/build-machine-address.sh"
 ns=stellar-ide
+ide_host=ide.stellarsecurityportal.com
+allowed_kinds="Deployment Service PersistentVolumeClaim Ingress ConfigMap NetworkPolicy"
 manifest=$here/10-ide.yaml
 policies=$here/20-network-policies.yaml
 bad=0
@@ -34,6 +37,22 @@ here_server=$(awk '$1 == "image:" && $2 ~ /\/soropg-server@/ {print $2}' "$manif
 [ "$here_server" = "$dev_server" ] || refuse "10-ide.yaml runs $here_server, ../k8s/10-soropg.yaml $dev_server"
 others=$(awk '$1 == "namespace:" && $2 != "'"$ns"'" {print $2}' "$manifest" "$policies")
 [ -z "$others" ] || refuse "the manifests name other namespaces: $others"
+# Only the kinds the IDE is made of: the deploying account could make others in the namespace.
+for kind in $(awk '/^kind:/ {print $2}' "$manifest" "$policies" | sort -u); do
+    case " $allowed_kinds " in *" $kind "*) ;; *) refuse "the manifests have a $kind, which the IDE doesn't use" ;; esac
+done
+# Only the IDE's host name: the account's admin role could ask the cluster's certificate issuer
+# for any name, and Traefik would route it here.
+names=$(awk '
+    /^[[:space:]]*(- )?host:/ { sub(/.*host:[[:space:]]*/, ""); print; next }
+    /^[[:space:]]*(hosts|dnsNames):[[:space:]]*$/ { list = 1; indent = match($0, /[^ ]/); next }
+    list && /^[[:space:]]*- / && match($0, /[^ ]/) >= indent { sub(/^[[:space:]]*- [[:space:]]*/, ""); print; next }
+    { list = 0 }' "$manifest"; { grep -o 'Host(`[^`]*`)' "$manifest" || true; } | sed 's/^Host(`//; s/`)$//')
+[ -n "$names" ] || refuse "10-ide.yaml names no host"
+for name in $(printf '%s
+' "$names" | tr -d '"'"'"'"' | sort -u); do
+    [ "$name" = "$ide_host" ] || refuse "10-ide.yaml names the host $name, not $ide_host"
+done
 for name in AI_EGRESS_PROXY PORTAL_EGRESS_PROXY; do
     [[ "$(awk '/name: '"$name"'$/ {getline; print $2}' "$manifest")" == *:9443 ]] || refuse "$name doesn't name the proxy's port 9443"
 done

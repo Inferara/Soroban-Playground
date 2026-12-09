@@ -20,8 +20,10 @@ of the node. The dev deployment in [../k8s](../k8s) stays as it is.
 - **At most 0.8 CPU and 832Mi of memory** (the quota, solver and probe pods included). The node
   also runs the portal and its database; the server needs about 380Mi, the proxy and the tunnel a
   few MiB each.
-- **No change to anything outside the namespace.** The Ingress names only
-  `ide.stellarsecurityportal.com`, so Traefik can't send it traffic meant for the portal. The
+- **Nothing of the portal's is changed.** The Ingress names only `ide.stellarsecurityportal.com`,
+  so Traefik can't send it traffic meant for the portal. The deploying account's `admin` role could
+  make an Ingress for any host name (and ask the issuer for its certificate); `apply.sh` refuses
+  manifests that name another host, but only an admission rule on the cluster would enforce it. The
   certificate comes from the cluster's own cert-manager issuer (`prod-letsencrypt-issuer`, HTTP-01
   through Traefik), as the portal's do.
 - **Network:** the server reaches DNS, the egress proxy's port for the server and the tunnel. The
@@ -55,7 +57,8 @@ name resolves: the portal sends the browser back to that name.
 
 ## The way back
 
-`kubectl delete namespace stellar-ide` removes everything above (the usage counts with it), and
-the build machine's SSH allowlist loses the node's address. Nothing of the portal's changes in
-either direction. The dev IDE in [../k8s](../k8s) keeps working throughout, so people can be sent
+`kubectl delete namespace stellar-ide` removes everything above (the usage counts with it); the
+build machine's SSH allowlist loses the node's address; the DNS record `ide` is removed, and so is
+the IDE's redirect URI from the portal's list, once it has one. Nothing else of the portal's changes
+in either direction. The dev IDE in [../k8s](../k8s) keeps working throughout, so people can be sent
 back there at any time.
