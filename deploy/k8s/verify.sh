@@ -361,6 +361,10 @@ done
 # --- The tunnel to the build machine: only the IDE's server reaches it (not the sandbox containers,
 # nor another pod), it has its own key and no other secret, and no one else has that key.
 tunnel=tcp://build-tunnel.$ns.svc.cluster.local:7443
+# Native programs (python3 on Windows) get no path conversion here (MSYS_NO_PATHCONV), so they
+# only see relative paths, and the shell opens every other file for them.
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+. "$repo/deploy/k8s/gate-relay.sh"
 tunnel_ip=$(in_tunnel '{.status.podIP}')
 tunnel_service=$(kubectl -n "$ns" get service build-tunnel -o jsonpath='{.spec.clusterIP}')
 if from_probe "$tunnel_ip" 7443; then fail "a pod other than the IDE reaches the tunnel"; else pass "other pods can't reach the tunnel"; fi
@@ -376,7 +380,7 @@ for address in "$tunnel_service" "$tunnel_ip"; do
 done
 # Who uses a Secret, however: a volume (projected ones too), a variable, or a pull secret.
 users_of() {
-    kubectl -n "$ns" get pods -o json | jq -r --arg name "$1" '.items[] | select([.spec | .. | objects | .secretName?, (.secretKeyRef?, .secretRef?, .secret? | objects | .name)] + [.spec.imagePullSecrets[]?.name] | index($name)) | .metadata.labels.app // .metadata.name' | sort -u | tr '\n' ' '
+    kubectl -n "$ns" get pods -o json | jq -r --arg name "$1" '.items[] | select([.spec | .. | objects | .secretName?, (.secretKeyRef?, .secretRef?, .secret? | objects | .name)] + [.spec.imagePullSecrets[]?.name] | index($name)) | .metadata.labels.app // .metadata.name' | tr -d '\r' | sort -u | tr '\n' ' '
 }
 for use in "stellar-ide-build-tunnel build-tunnel" "stellar-ide-gate-token soropg"; do
     users=$(users_of "${use% *}")
@@ -388,7 +392,7 @@ done
 address=$(build_machine_address "$ns") || fail "couldn't read the build machine's address from its Secret"
 results=$(kubectl -n "$ns" exec -i "$tunnel_pod" -c tunnel -- bash -s <<'SH' 2>&1
 machine=$(cat /etc/build-tunnel/key/host)
-for target in machine:22 machine:443 machine:7443 1.1.1.1:443 1.1.1.1:53 140.82.121.34:22 140.82.121.34:443; do
+for target in machine:22 machine:443 machine:7443 1.1.1.1:443 1.1.1.1:53 140.82.121.3:22 140.82.121.3:443; do
     host=${target%:*}
     [ "$host" != machine ] || host=$machine
     if timeout 6 bash -c "</dev/tcp/$host/${target#*:}" 2>/dev/null; then echo "$target open"; else echo "$target blocked"; fi
@@ -396,7 +400,7 @@ done
 SH
 )
 if [ "$(raw_result machine:22)" = open ]; then pass "the tunnel's pod reaches the build machine's SSH"; else fail "the tunnel's pod can't reach the build machine's SSH"; fi
-for target in machine:443 machine:7443 1.1.1.1:443 1.1.1.1:53 140.82.121.34:22 140.82.121.34:443; do
+for target in machine:443 machine:7443 1.1.1.1:443 1.1.1.1:53 140.82.121.3:22 140.82.121.3:443; do
     host=${target%:*}
     [ "$host" != machine ] || host=$address
     if [ "$(raw_result "$target")" != blocked ]; then
@@ -418,13 +422,14 @@ if [ "$rights" = 'tunnel=true/false//["ALL"]/ ' ]; then
 else
     fail "the tunnel's container has other rights than it should: $rights"
 fi
-# The build machine's gate runs nothing without the token.
-if (cd "$repo" && python3 deploy/k8s/gate-job.py request Scout frontend/templates/scout-check/lib.rs) \
-    | gate_relay "$pod" "$tunnel" no-token | (cd "$repo" && python3 deploy/k8s/gate-job.py reply) 2>&1 | grep -q "didn't accept this server"; then
-    pass "the build machine's gate refuses a request without its token"
-else
-    fail "the build machine's gate doesn't refuse a request without its token"
-fi
+# The build machine's gate runs nothing without the token. (gate-job.py fails on a refusal, so
+# its output is read whole rather than through a pipe that pipefail would judge by it.)
+refusal=$( (cd "$repo" && python3 deploy/k8s/gate-job.py request Scout frontend/templates/scout-check/lib.rs) \
+    | gate_relay "$pod" "$tunnel" no-token | (cd "$repo" && python3 deploy/k8s/gate-job.py reply) 2>&1)
+case "$refusal" in
+    *"didn't accept this server"*) pass "the build machine's gate refuses a request without its token" ;;
+    *) fail "the build machine's gate doesn't refuse a request without its token: $(tail -n 1 <<<"$refusal")" ;;
+esac
 tunnel_secrets=$(in_tunnel '{.spec.volumes[*].secret.secretName} {.spec.containers[*].env[*].valueFrom.secretKeyRef.name} {.spec.containers[*].envFrom[*].secretRef.name}')
 if [ "${tunnel_secrets// /}" = stellar-ide-build-tunnel ]; then pass "the tunnel's pod has no other secret"; else fail "the tunnel's pod refers to: $tunnel_secrets"; fi
 
@@ -519,10 +524,6 @@ esac
 # (frontend/templates/scout-check), reports every finding in its expected.txt. A Scout that
 # can't analyse prints "0 findings" or an error instead. Takes a minute or two. The public route
 # needs a signed-in user, so the job goes straight to the gate, from the server container.
-# Native programs (python3 on Windows) get no path conversion here (MSYS_NO_PATHCONV), so they
-# only see relative paths, and the shell opens every other file for them.
-repo=$(cd "$(dirname "$0")/../.." && pwd)
-. "$repo/deploy/k8s/gate-relay.sh"
 # Both gates, the pod's own and the build machine's; the server uses one of them.
 note "the server's jobs go to $(spec '{.spec.containers[?(@.name=="server")].env[?(@.name=="SANDBOX_GATE_SOCKET")].value}')"
 scout_report=$(mktemp)
