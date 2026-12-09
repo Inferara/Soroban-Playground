@@ -504,14 +504,21 @@ pub fn sandbox_runner() -> Runner {
 /// Runs the gate on a unix socket until the process ends.
 #[cfg(unix)]
 pub async fn run(socket: &str) -> std::io::Result<()> {
+    let token = TokenHash::from_settings(|name| std::env::var(name).ok());
+    run_with_token(socket, token).await
+}
+
+/// Settings it can't run with end it before it touches the socket or Docker.
+#[cfg(unix)]
+async fn run_with_token(socket: &str, token: Result<Option<TokenHash>, String>) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    let token = token.map_err(std::io::Error::other)?;
+    let check = crate::egress_check::EgressCheck::from_env().map_err(std::io::Error::other)?;
+    let limits = GateLimits::from_env();
     let _ = std::fs::remove_file(socket);
     let listener = tokio::net::UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))?;
     crate::docker::remove_leftover_sandboxes().await;
-    let check = crate::egress_check::EgressCheck::from_env().map_err(std::io::Error::other)?;
-    let limits = GateLimits::from_env();
-    let token = TokenHash::from_settings(|name| std::env::var(name).ok()).map_err(std::io::Error::other)?;
     tracing::info!(
         socket,
         token = token.is_some(),
@@ -791,6 +798,21 @@ mod tests {
                 assert!(token_setting(Some(&"x".repeat(bad)), required).is_err(), "{bad}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_gate_without_the_token_it_needs_leaves_its_socket_alone() {
+        let socket = std::env::temp_dir().join(format!("soropg-gate-{}.sock", uuid::Uuid::new_v4().simple()));
+        let run = || run_with_token(socket.to_str().unwrap(), token_setting(None, Some("1")));
+        let error = run().await.unwrap_err();
+        assert!(error.to_string().contains("SANDBOX_GATE_TOKEN"), "{error}");
+        assert!(!socket.exists(), "it didn't listen");
+        // Nor does it remove what is there already.
+        std::fs::write(&socket, "another gate's").unwrap();
+        run().await.unwrap_err();
+        assert_eq!(std::fs::read_to_string(&socket).unwrap(), "another gate's");
+        std::fs::remove_file(&socket).unwrap();
     }
 
     #[test]
