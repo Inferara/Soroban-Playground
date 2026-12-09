@@ -382,6 +382,16 @@ for use in "stellar-ide-build-tunnel build-tunnel" "stellar-ide-gate-token sorop
     users=$(users_of "${use% *}")
     if [ "$users" = "${use#* } " ]; then pass "only ${use#* } has the Secret ${use% *}"; else fail "the Secret ${use% *} is used by: ${users:-no pod}"; fi
 done
+# The tunnel's pod reaches nothing but the build machine (its own firewall, then the policy).
+for target in 1.1.1.1:443 1.1.1.1:53 140.82.121.34:22 140.82.121.34:443; do
+    if ! from_probe "${target%:*}" "${target#*:}"; then
+        fail "the probe pod can't reach $target, so a blocked result proves nothing"
+    elif kubectl -n "$ns" exec "$tunnel_pod" -c tunnel -- timeout 6 bash -c "</dev/tcp/${target%:*}/${target#*:}" >/dev/null 2>&1; then
+        fail "the tunnel's pod reaches $target"
+    else
+        pass "the tunnel's pod can't reach $target"
+    fi
+done
 # The build machine's gate runs nothing without the token.
 if (cd "$repo" && python3 deploy/k8s/gate-job.py request Scout frontend/templates/scout-check/lib.rs) \
     | gate_relay "$pod" "$tunnel" no-token | (cd "$repo" && python3 deploy/k8s/gate-job.py reply) 2>&1 | grep -q "didn't accept this server"; then

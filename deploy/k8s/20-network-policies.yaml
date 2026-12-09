@@ -101,26 +101,17 @@ spec:
       app: build-tunnel
   policyTypes: ["Egress"]
   egress:
-    # SSH on the build machine. Its address isn't kept here, so this allows any public address but our
-    # own. That is acceptable because the pod runs nothing but ssh, with a key that works on that
-    # machine only, and checks that machine's host key.
+    # SSH on the build machine. Its address isn't kept here: apply.sh puts it in place of this one,
+    # which is never anyone's (see build-machine-address.sh).
     - to:
         - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 10.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 100.64.0.0/10
-              - 169.254.0.0/16
-              - 127.0.0.0/8
-              - 88.201.225.137/32
-              - 95.182.119.3/32
+            cidr: 192.0.2.1/32
       ports:
         - protocol: TCP
           port: 22
     # The dev node's proxy, which carries this pod's public traffic (see egress-proxy-egress). The
-    # IDE pod, where the sandbox containers are, doesn't have this.
+    # IDE pod, where the sandbox containers are, doesn't have this. The pod's own firewall (10-soropg.yaml)
+    # lets it send nothing there but SSH to the build machine.
     - to:
         - ipBlock:
             cidr: 10.42.0.1/32

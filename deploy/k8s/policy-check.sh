@@ -12,6 +12,7 @@
 policy_names="build-tunnel-egress build-tunnel-ingress egress-proxy-egress egress-proxy-ingress soropg-egress soropg-ingress"
 strict_names="soropg-egress egress-proxy-ingress egress-proxy-egress build-tunnel-ingress build-tunnel-egress"
 policy_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$policy_dir/build-machine-address.sh"
 
 expected_spec() {
     case "$1" in
@@ -34,10 +35,7 @@ JSON
             ;;
         build-tunnel-egress) cat <<'JSON'
 {"podSelector": {"matchLabels": {"app": "build-tunnel"}}, "policyTypes": ["Egress"], "egress": [
-  {"to": [{"ipBlock": {"cidr": "0.0.0.0/0",
-    "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
-               "127.0.0.0/8", "88.201.225.137/32", "95.182.119.3/32"]}}],
-   "ports": [{"protocol": "TCP", "port": 22}]},
+  {"to": [{"ipBlock": {"cidr": "192.0.2.1/32"}}], "ports": [{"protocol": "TCP", "port": 22}]},
   {"to": [{"ipBlock": {"cidr": "10.42.0.1/32"}}],
    "ports": [{"protocol": "TCP", "port": 32768, "endPort": 60999}]}]}
 JSON
@@ -77,7 +75,7 @@ file_specs() {
 
 # Checks the live policies in namespace $1, reporting with the caller's pass and fail.
 check_live_policies() {
-    local ns=$1 live specs names name
+    local ns=$1 live specs names name address
     if ! live=$(kubectl -n "$ns" get networkpolicy -o json | jq -e 'reduce .items[] as $p ({}; . + {($p.metadata.name): $p.spec})'); then
         fail "couldn't read the namespace's network policies"
         return
@@ -85,6 +83,15 @@ check_live_policies() {
     if ! specs=$(file_specs); then
         fail "couldn't read 20-network-policies.yaml"
         return
+    fi
+    # The file has a placeholder for the build machine's address; what is live must have the address.
+    if ! address=$(build_machine_address "$ns"); then
+        fail "couldn't read the build machine's address from its Secret"
+    elif [ "$(jq -r '."build-tunnel-egress".egress[0].to[0].ipBlock.cidr' <<<"$live")" = "$address/32" ]; then
+        pass "build-tunnel-egress has the build machine's address, and only that one"
+        live=$(jq --arg placeholder "$address_placeholder" '."build-tunnel-egress".egress[0].to[0].ipBlock.cidr = $placeholder' <<<"$live")
+    else
+        fail "build-tunnel-egress doesn't have the build machine's address"
     fi
     names=$(jq -r 'keys | join(" ")' <<<"$live")
     if [ "$names" = "$policy_names" ]; then
@@ -109,7 +116,7 @@ check_live_policies() {
 }
 
 self_test() {
-    local failed=0 specs spec name label change verdict
+    local failed=0 specs spec name label change verdict address
     check() {
         if [ "$1" = "$2" ]; then echo "ok    $3"; else echo "FAIL  $3"; failed=1; fi
     }
@@ -118,6 +125,14 @@ self_test() {
     for name in $strict_names; do
         spec_is "$name" "$(jq -c --arg n "$name" '.[$n]' <<<"$specs")" && verdict=same || verdict=different
         check "$verdict" same "the file's $name is the expected spec"
+    done
+    for address in 8.8.8.8 100.128.0.1 172.32.0.1; do
+        is_public_address "$address" && verdict=taken || verdict=refused
+        check "$verdict" taken "$address is an address for the build machine"
+    done
+    for address in "" 10.1.2.3 100.64.0.1 127.0.0.1 169.254.169.254 172.16.0.1 192.168.0.1 192.0.2.1 224.0.0.1 256.1.1.1 1.2.3 08.8.8.8 8.8.8.8/0 "8.8.8.8 9.9.9.9" host.example; do
+        is_public_address "$address" && verdict=taken || verdict=refused
+        check "$verdict" refused "\"$address\" isn't an address for the build machine"
     done
     # Each change widens (or loosens) the policy, and each must be caught.
     spec=$(jq -c '."soropg-egress"' <<<"$specs")
@@ -171,7 +186,7 @@ CASES
         spec_is build-tunnel-egress "$(jq -c "$change" <<<"$spec")" && verdict=passed || verdict=caught
         check "$verdict" caught "build-tunnel-egress with $label is caught"
     done <<'CASES'
-private addresses no longer excepted|.egress[0].to[0].ipBlock.except -= ["10.0.0.0/8"]
+any address|.egress[0].to[0].ipBlock.cidr = "0.0.0.0/0"
 another port|.egress[0].ports += [{"protocol": "TCP", "port": 443}]
 CASES
     return $failed

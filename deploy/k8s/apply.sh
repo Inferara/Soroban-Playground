@@ -25,6 +25,7 @@ esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/images.sh"
+. "$here/build-machine-address.sh"
 ns=stellar-ide
 manifest=$here/10-soropg.yaml
 policies=$here/20-network-policies.yaml
@@ -109,11 +110,16 @@ for secret in stellar-ide-build-tunnel stellar-ide-gate-token; do
 done
 kubectl -n "$ns" get persistentvolumeclaim soropg-stats -o name >/dev/null || stop "namespace $ns on $server has no volume for the usage counts (apply 00-namespace.yaml again)"
 
+# --- The policies with the build machine's address in them.
+address=$(build_machine_address "$ns") || stop "the Secret stellar-ide-build-tunnel has no public IPv4 address as its host"
+[ "$(grep -cF "cidr: $address_placeholder" "$policies")" -eq 1 ] || stop "$policies doesn't have the placeholder for the build machine's address exactly once"
+ready_policies=$(sed "s|cidr: $address_placeholder|cidr: $address/32|" "$policies")
+
 # --- A server-side dry run first; apply only if it passes.
-kubectl -n "$ns" apply --dry-run=server -f "$policies" -f "$manifest" || stop "the server-side dry run failed; nothing applied"
+printf '%s\n' "$ready_policies" | kubectl -n "$ns" apply --dry-run=server -f - -f "$manifest" || stop "the server-side dry run failed; nothing applied"
 if [ "$mode" != apply ]; then
     echo "dry run passed against $server; nothing applied"
     exit 0
 fi
-kubectl -n "$ns" apply -f "$policies" -f "$manifest"
+printf '%s\n' "$ready_policies" | kubectl -n "$ns" apply -f - -f "$manifest"
 echo "applied to $server; now run deploy/k8s/verify.sh"

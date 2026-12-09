@@ -602,6 +602,44 @@ spec:
       terminationGracePeriodSeconds: 5
       securityContext:
         fsGroup: 10001
+      initContainers:
+        # The pod's own firewall: it may open SSH connections to the build machine, and no others. It
+        # looks at where a connection is meant to go, before the node sends it through its own proxy,
+        # which the network policy can't. The tunnel's container can't change it.
+        - name: firewall
+          image: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
+          command:
+            - sh
+            - -euc
+            - |
+              host=$(cat /etc/build-tunnel/host)
+              iptables -P OUTPUT DROP
+              iptables -F OUTPUT
+              iptables -A OUTPUT -o lo -j ACCEPT
+              iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT
+              iptables -A OUTPUT -p tcp -d "$host/32" --dport 22 -j ACCEPT
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN", "NET_RAW"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: key
+              mountPath: /etc/build-tunnel/host
+              subPath: host
+              readOnly: true
       containers:
         - name: tunnel
           image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
