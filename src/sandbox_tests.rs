@@ -293,6 +293,39 @@ async fn sandbox_a_job_that_runs_out_of_memory_says_so() {
 
 #[tokio::test]
 #[ignore = "needs Docker and the sandbox image"]
+async fn sandbox_a_job_that_fills_the_disk_is_stopped() {
+    let config = config();
+    let filler = probing_project(
+        r#"
+    use std::io::Write;
+    let chunk = vec![7u8; 64 << 20];
+    let mut file = std::fs::File::create(std::env::var("OUT_DIR").unwrap() + "/filler").unwrap();
+    for _ in 0..192 {
+        file.write_all(&chunk).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    println!("cargo:warning=PROBE wrote 12 GB");
+"#,
+    );
+    let error = timed(&config, Job::Build, &filler, "a full disk").await.expect_err("the build is stopped");
+    assert!(error.contains("more than 4096 MB of disk space"), "{error}");
+    // Its files go with the container, which is removed in the background.
+    let mut left = String::from("not asked yet");
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let list = ["ps", "--all", "--quiet", "--filter", "label=soropg.sandbox=1"];
+        let output = tokio::process::Command::new("docker").args(list).output().await.expect("docker ps");
+        left = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() && left.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(left, "", "the stopped job's container is removed");
+    cleanup(&config).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the sandbox image"]
 async fn sandbox_an_edited_project_is_built_and_tested_again() {
     let config = config();
     let original = timed(&config, Job::Build, &template(TEMPLATE_CARGO), "template build")
