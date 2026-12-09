@@ -1,0 +1,7 @@
+{
+  "userns-remap": "default",
+  "icc": false,
+  "log-driver": "local",
+  "storage-driver": "overlay2",
+  "storage-opts": ["overlay2.size=5g"]
+}

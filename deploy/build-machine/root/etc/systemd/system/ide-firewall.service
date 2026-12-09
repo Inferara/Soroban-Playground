@@ -1,0 +1,15 @@
+[Unit]
+Description=IDE: what sandbox containers may connect to
+After=netfilter-persistent.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nftables.d/ide.nft
+# Oracle's image refuses every incoming connection but SSH, so the proxy's port needs a rule there.
+ExecStart=/bin/sh -c 'iptables -C INPUT -i docker0 -d 172.17.0.1 -p tcp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT -i docker0 -d 172.17.0.1 -p tcp --dport 443 -j ACCEPT'
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=docker.service

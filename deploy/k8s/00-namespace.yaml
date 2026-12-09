@@ -15,19 +15,20 @@ metadata:
 spec:
   hard:
     # Limits: the IDE pod (dind 3.7 CPU / 9600Mi, gate 0.2 / 768Mi, server 0.2 / 640Mi) is
-    # 4.1 CPU / 11008Mi, the egress proxy 0.2 / 128Mi, which makes 4.3 / 11136Mi. That leaves
-    # 0.1 / 64Mi each for cert-manager's short-lived solver pod and verify.sh's probe pod (the
-    # container defaults below): 4.5 / 11Gi when both run at once.
-    limits.cpu: "4.5"
-    limits.memory: 11Gi
+    # 4.1 CPU / 11008Mi, the egress proxy 0.2 / 128Mi, the tunnel to the build machine 0.2 / 64Mi,
+    # which makes 4.5 / 11200Mi. That leaves 0.1 / 64Mi each for cert-manager's short-lived solver
+    # pod and verify.sh's probe pod (the container defaults below): 4.7 / 11328Mi when both run at
+    # once.
+    limits.cpu: "4.7"
+    limits.memory: 11328Mi
     requests.cpu: "1"
     requests.memory: 3Gi
     limits.ephemeral-storage: 45Gi
     requests.ephemeral-storage: 4Gi
-    # The IDE, the egress proxy, the solver, the probe, and one for a replacement pod.
-    pods: "5"
-    # The IDE's, the egress proxy's and the solver's.
-    services: "3"
+    # The IDE, the egress proxy, the tunnel, the solver, the probe, and one for a replacement pod.
+    pods: "6"
+    # The IDE's, the egress proxy's, the tunnel's and the solver's.
+    services: "4"
     services.loadbalancers: "0"
     # cert-manager's HTTP-01 solver uses a NodePort Service while a certificate is issued.
     services.nodeports: "1"

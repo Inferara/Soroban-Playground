@@ -1,0 +1,10 @@
+[Unit]
+Description=IDE: the gate's port, where the IDE's SSH tunnel ends
+
+[Socket]
+# Loopback only. The tunnel's key may reach this port and nothing else (sshd_config.d/ide-tunnel.conf).
+ListenStream=127.0.0.1:7443
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

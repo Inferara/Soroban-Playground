@@ -1,0 +1,14 @@
+[Unit]
+Description=IDE: Docker's storage, an XFS disk of its own in a file
+# XFS with project quotas is what Docker's size limit per container needs (daemon.json). The file's
+# size is all that Docker can use, so nothing in it can fill the machine's own disk.
+Before=docker.service
+
+[Mount]
+What=/var/lib/docker.xfs
+Where=/var/lib/docker
+Type=xfs
+Options=loop,prjquota
+
+[Install]
+RequiredBy=docker.service

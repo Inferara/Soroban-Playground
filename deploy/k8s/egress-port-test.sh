@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks that the containers dind starts can't reach the egress proxy's port for the server
-# (9443), by running the dind container's own start script from 10-soropg.yaml next to a
+# (9443) or the tunnel to the build machine (7443), by running the dind container's own start script from 10-soropg.yaml next to a
 # stand-in for the proxy. Needs Docker (for a privileged container) and python3 with PyYAML;
 # CI runs it.
 #
@@ -36,9 +36,9 @@ docker pull -q "$image" >/dev/null
 docker tag "$image" "$tag"
 docker network create "$id" >/dev/null
 
-# The stand-in: a listener on each of the two Service ports.
+# The stand-in: a listener on each of the proxy's two Service ports, and on the tunnel's.
 docker run -d --name "$id-proxy" --network "$id" --entrypoint sh "$image" \
-    -c 'nc -lk -p 443 -e true & exec nc -lk -p 9443 -e true' >/dev/null
+    -c 'nc -lk -p 443 -e true & nc -lk -p 7443 -e true & exec nc -lk -p 9443 -e true' >/dev/null
 proxy=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$id-proxy")
 [ -n "$proxy" ] || { echo "the stand-in for the proxy has no address"; exit 1; }
 
@@ -59,10 +59,12 @@ from_container() {
     if in_dind docker run --rm --entrypoint nc "$tag" -z -w 5 "$proxy" "$1" >/dev/null 2>&1; then echo open; else echo blocked; fi
 }
 check "$(from_pod 443)" open "the pod reaches the proxy on 443"
-check "$(from_pod 9443)" open "the pod reaches the proxy on 9443"
+for port in 9443 7443; do check "$(from_pod $port)" open "the pod reaches port $port"; done
 check "$(from_container 443)" open "a container reaches the proxy on 443"
-check "$(from_container 9443)" blocked "a container can't reach the proxy on 9443"
-# Without the rule it could, so the rule is what blocks it.
-in_dind iptables -t mangle -D PREROUTING -p tcp --dport 9443 -j DROP
-check "$(from_container 9443)" open "without the rule, a container reaches the proxy on 9443"
+for port in 9443 7443; do
+    check "$(from_container $port)" blocked "a container can't reach port $port"
+    # Without the rule it could, so the rule is what blocks it.
+    in_dind iptables -t mangle -D PREROUTING -p tcp --dport $port -j DROP
+    check "$(from_container $port)" open "without the rule, a container reaches port $port"
+done
 exit $failed

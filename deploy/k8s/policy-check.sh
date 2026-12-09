@@ -5,11 +5,12 @@
 #   deploy/k8s/policy-check.sh --self-test
 #
 # Policies add up: every policy that selects a pod adds to what it may do. So the namespace must
-# hold exactly the policies in 20-network-policies.yaml, each exactly as written there. The three
-# that keep sandbox traffic in (the IDE pod's egress, and the egress proxy's ingress and egress)
-# must also equal the specs written out below, so a change to the file can't widen them unnoticed.
+# hold exactly the policies in 20-network-policies.yaml, each exactly as written there. The five
+# that keep sandbox traffic in (the IDE pod's egress, and the egress proxy's and the build tunnel's
+# ingress and egress) must also equal the specs written out below, so a change to the file can't widen them unnoticed.
 
-policy_names="egress-proxy-egress egress-proxy-ingress soropg-egress soropg-ingress"
+policy_names="build-tunnel-egress build-tunnel-ingress egress-proxy-egress egress-proxy-ingress soropg-egress soropg-ingress"
+strict_names="soropg-egress egress-proxy-ingress egress-proxy-egress build-tunnel-ingress build-tunnel-egress"
 policy_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 expected_spec() {
@@ -20,7 +21,25 @@ expected_spec() {
            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
   {"to": [{"podSelector": {"matchLabels": {"app": "egress-proxy"}}}],
-   "ports": [{"protocol": "TCP", "port": 8443}, {"protocol": "TCP", "port": 9443}]}]}
+   "ports": [{"protocol": "TCP", "port": 8443}, {"protocol": "TCP", "port": 9443}]},
+  {"to": [{"podSelector": {"matchLabels": {"app": "build-tunnel"}}}],
+   "ports": [{"protocol": "TCP", "port": 7443}]}]}
+JSON
+            ;;
+        build-tunnel-ingress) cat <<'JSON'
+{"podSelector": {"matchLabels": {"app": "build-tunnel"}}, "policyTypes": ["Ingress"], "ingress": [
+  {"from": [{"podSelector": {"matchLabels": {"app": "soropg"}}}],
+   "ports": [{"protocol": "TCP", "port": 7443}]}]}
+JSON
+            ;;
+        build-tunnel-egress) cat <<'JSON'
+{"podSelector": {"matchLabels": {"app": "build-tunnel"}}, "policyTypes": ["Egress"], "egress": [
+  {"to": [{"ipBlock": {"cidr": "0.0.0.0/0",
+    "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
+               "127.0.0.0/8", "88.201.225.137/32", "95.182.119.3/32"]}}],
+   "ports": [{"protocol": "TCP", "port": 22}]},
+  {"to": [{"ipBlock": {"cidr": "10.42.0.1/32"}}],
+   "ports": [{"protocol": "TCP", "port": 32768, "endPort": 60999}]}]}
 JSON
             ;;
         egress-proxy-ingress) cat <<'JSON'
@@ -80,7 +99,7 @@ check_live_policies() {
             fail "$name differs from 20-network-policies.yaml"
         fi
     done
-    for name in soropg-egress egress-proxy-ingress egress-proxy-egress; do
+    for name in $strict_names; do
         if spec_is "$name" "$(jq -c --arg n "$name" '.[$n]' <<<"$live")"; then
             pass "$name allows exactly what it should"
         else
@@ -96,7 +115,7 @@ self_test() {
     }
     specs=$(file_specs) || { echo "FAIL  couldn't read 20-network-policies.yaml"; return 1; }
     check "$(jq -r 'keys | join(" ")' <<<"$specs")" "$policy_names" "the file has exactly the expected policies"
-    for name in soropg-egress egress-proxy-ingress egress-proxy-egress; do
+    for name in $strict_names; do
         spec_is "$name" "$(jq -c --arg n "$name" '.[$n]' <<<"$specs")" && verdict=same || verdict=different
         check "$verdict" same "the file's $name is the expected spec"
     done
@@ -138,6 +157,22 @@ a private range no longer excepted|.egress[1].to[0].ipBlock.except -= ["192.168.
 our own address no longer excepted|.egress[1].to[0].ipBlock.except -= ["88.201.225.137/32"]
 another public port|.egress[1].ports += [{"protocol": "TCP", "port": 80}]
 an empty rule (allow all)|.egress += [{}]
+CASES
+    spec=$(jq -c '."build-tunnel-ingress"' <<<"$specs")
+    while IFS='|' read -r label change; do
+        spec_is build-tunnel-ingress "$(jq -c "$change" <<<"$spec")" && verdict=passed || verdict=caught
+        check "$verdict" caught "build-tunnel-ingress with $label is caught"
+    done <<'CASES'
+any pod as a peer|.ingress[0].from += [{"podSelector": {}}]
+an empty rule (allow all)|.ingress += [{}]
+CASES
+    spec=$(jq -c '."build-tunnel-egress"' <<<"$specs")
+    while IFS='|' read -r label change; do
+        spec_is build-tunnel-egress "$(jq -c "$change" <<<"$spec")" && verdict=passed || verdict=caught
+        check "$verdict" caught "build-tunnel-egress with $label is caught"
+    done <<'CASES'
+private addresses no longer excepted|.egress[0].to[0].ipBlock.except -= ["10.0.0.0/8"]
+another port|.egress[0].ports += [{"protocol": "TCP", "port": 443}]
 CASES
     return $failed
 }
