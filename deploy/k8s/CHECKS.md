@@ -3,38 +3,46 @@
 What `verify.sh` and `load-check.sh` reported on the deployed IDE. Re-run them after any change
 to the manifests or the images, and replace the output below.
 
-Last run on the dev cluster on 2026-12-09 (verify.sh and the last jobs) with main at 591d454 applied by
+Last run on the dev cluster on 2026-12-09 (verify.sh and the last jobs) with main at cf43e48 applied by
 `apply.sh --apply`; the other sections are from earlier runs, as dated. Addresses on the node's LAN are left out below.
 
 ## Deployed images
 
-- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34`,
-  built from 705909861fd9a76522f33eea5df5bb7c0d4338df.
+- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec`,
+  built from fc6d3f4113ee714a4b1ff21f70508401394663a8.
 - Egress proxy: the same server image, run with `--egress-proxy`.
+- Build tunnel: the same server image, running `ssh`; its firewall runs in the dind image.
+- On the build machine (arm64, `../build-machine/images.sh`): the gate and its egress proxy run
+  `ghcr.io/inferara/soropg-server@sha256:db986a87f18c714fa0e398f184be31205b404715636539fe73c22cc5bef5870b`,
+  and the jobs `ghcr.io/inferara/soropg-sandbox@sha256:3c165766e2fee782bdbef1e558aaf7477558c6094e8eb7c987102fbe0d31a7f8`
+  (`sha-02841d5-arm64`). Its own `check.sh` passed all 45 checks on 2026-12-09.
 - dind: `docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac`.
 - Loader: `ghcr.io/inferara/soropg-sandbox@sha256:22f52315a43f646753d77d6a3f5579e3df0d249fac94ccff0a74977318f56fd8`
   (`load-sha-5d74d4a`).
-- Sandbox image in dind: `sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7`, the config of
+- Sandbox image in dind (the pod's own gate, kept as the way back): `sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7`, the config of
   `ghcr.io/inferara/soropg-sandbox@sha256:92b0e4ad1e871f44148083e4bd489f361b4a7639b7cefad0c9f2ed2effced7d1`
   (its crates are the versions in `src/template.Cargo.lock`).
 
 ## verify.sh
 
 ```
-pod soropg-84cfdfbc79-t52qw
-egress proxy pod egress-proxy-5989d7fb86-plvsw
+pod soropg-54fdb64c56-wndgc
+egress proxy pod egress-proxy-f5479f8d7-4l4mq
+build tunnel pod build-tunnel-6495dc8958-8d269
 ok    pinned: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
 ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:22f52315a43f646753d77d6a3f5579e3df0d249fac94ccff0a74977318f56fd8
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+ok    pinned: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
 ok    dind has the sandbox image sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7
 ok    ghcr.io/inferara/soropg-sandbox@sha256:92b0e4ad1e871f44148083e4bd489f361b4a7639b7cefad0c9f2ed2effced7d1 has config sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7
-ok    server and gate run commit 705909861fd9a76522f33eea5df5bb7c0d4338df, on main and no older than c730521bc308
+ok    server and gate run commit fc6d3f4113ee714a4b1ff21f70508401394663a8, on main and no older than fc6d3f4113ee
 ok    dind has no TCP listener
 ok    user namespace remap: container root is host uid 165536
 ok    sandbox containers are within dind's CPU and memory limits
-ok    the pod refers to no secret but the server's AI provider keys and stats token (3)
+ok    the pod refers to no secret but the server's AI provider keys, stats token and gate token (4)
 ok    no docker config or credential path in the server container
 ok    the server doesn't mount the Docker daemon's socket
 ok    the server sends its sandbox work to the gate
@@ -43,7 +51,10 @@ ok    the server container can't reach any Docker daemon
 ok    other pods can't reach the server on 8080
 ok    the server answers through Traefik
 ok    sandbox containers can't reach the server's port
+ok    build-tunnel-egress has the build machine's address, and only that one
 ok    the namespace has exactly the IDE's network policies
+ok    build-tunnel-egress is as in 20-network-policies.yaml
+ok    build-tunnel-ingress is as in 20-network-policies.yaml
 ok    egress-proxy-egress is as in 20-network-policies.yaml
 ok    egress-proxy-ingress is as in 20-network-policies.yaml
 ok    soropg-egress is as in 20-network-policies.yaml
@@ -51,6 +62,8 @@ ok    soropg-ingress is as in 20-network-policies.yaml
 ok    soropg-egress allows exactly what it should
 ok    egress-proxy-ingress allows exactly what it should
 ok    egress-proxy-egress allows exactly what it should
+ok    build-tunnel-ingress allows exactly what it should
+ok    build-tunnel-egress allows exactly what it should
 ok    the gate's readiness probe checks the policy (blocked: 10.43.0.1:443 1.1.1.1:443)
 ok    the gate's policy check passes now
 ok    our public address 88.201.225.137 is in the egress proxy's EGRESS_DENY
@@ -84,6 +97,21 @@ ok    through the proxy: stellarsecurityportal.com is refused
 ok    through the proxy: no-server-name is refused
 ok    a sandbox container can't reach the egress proxy's port for the server at the Service's address
 ok    a sandbox container can't reach the egress proxy's port for the server at the pod's address
+ok    other pods can't reach the tunnel
+ok    the server reaches the tunnel at 10.43.103.216, and a sandbox container can't
+ok    the server reaches the tunnel at 10.42.0.247, and a sandbox container can't
+ok    only build-tunnel has the Secret stellar-ide-build-tunnel
+ok    only soropg has the Secret stellar-ide-gate-token
+ok    the tunnel's pod reaches the build machine's SSH
+ok    the tunnel's pod can't reach machine:443
+ok    the tunnel's pod can't reach machine:7443
+ok    the tunnel's pod can't reach 1.1.1.1:443
+ok    the tunnel's pod can't reach 1.1.1.1:53
+ok    the tunnel's pod can't reach 140.82.121.3:22
+ok    the tunnel's pod can't reach 140.82.121.3:443
+ok    the tunnel's container runs without root or any capability
+ok    the build machine's gate refuses a request without its token
+ok    the tunnel's pod has no other secret
 ok    the server's AI_EGRESS_PROXY is the egress proxy's port for the server
 ok    the server's PORTAL_EGRESS_PROXY is the egress proxy's port for the server
 ok    from the server: api.kimi.com is reachable
@@ -105,7 +133,9 @@ ok    /compile needs sign-in (401)
 ok    /test needs sign-in (401)
 ok    /scout-audit needs sign-in (401)
 ok    /auth/login leads to the portal, with the way back to this IDE
-ok    Scout reports unsafe-unwrap divide-before-multiply unprotected-update-current-contract-wasm on the known-bad contract
+--    the server's jobs go to tcp://build-tunnel.stellar-ide.svc.cluster.local:7443
+ok    Scout at /var/run/gate/gate.sock reports unsafe-unwrap divide-before-multiply unprotected-update-current-contract-wasm on the known-bad contract
+ok    Scout at tcp://build-tunnel.stellar-ide.svc.cluster.local:7443 reports unsafe-unwrap divide-before-multiply unprotected-update-current-contract-wasm on the known-bad contract
 ```
 
 ## Jobs
@@ -139,6 +169,18 @@ Before and after the deploy of 591d454 on 2026-12-09, the template sent to the g
 
 A deploy signs everyone out, and no one had signed in again yet, so the jobs weren't run from the page
 after this one.
+
+After the deploy of cf43e48 the same day, the jobs go to the build machine, through the tunnel. The
+template sent to the server's gate (the `kubectl exec` adds about 0.3 s):
+
+| Job | Times |
+|---|---|
+| Build | 2.5 s, 2.6 s, 2.3 s |
+| Test | 4.7 s, 5.3 s, 4.8 s |
+| Scout | 5.3 s, 5.3 s, 5.1 s |
+
+A test, a Scout run and a build sent at once took 5.6 s, 6.1 s and 7.3 s: the build waited for one of
+the other two (`BUILD_MAX_RUNNING` is 2).
 
 ## load-check.sh client-address
 
