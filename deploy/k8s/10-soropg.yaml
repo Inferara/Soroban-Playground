@@ -310,9 +310,10 @@ spec:
             - name: http
               containerPort: 8080
           env:
-            # Sandbox work goes to the gate; the server has no Docker socket.
+            # Sandbox work goes to the build machine's gate, through the tunnel; the server has no Docker
+            # socket. To go back to the pod's own gate, set /var/run/gate/gate.sock here.
             - name: SANDBOX_GATE_SOCKET
-              value: /var/run/gate/gate.sock
+              value: tcp://build-tunnel.stellar-ide.svc.cluster.local:7443
             - name: BUILD_MAX_RUNNING
               value: "2"
             - name: BUILD_MAX_WAITING
