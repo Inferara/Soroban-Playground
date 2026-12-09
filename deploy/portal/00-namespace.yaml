@@ -1,0 +1,88 @@
+# The IDE's namespace on the portal's cluster, with its limits and the account that deploys the
+# IDE. Applied once, by whoever runs that cluster (see README.md): the account below can change
+# what is inside the namespace and nothing else, so it can't change these limits or the
+# namespace's pod security level. It can still make an Ingress, and so ask the cluster's
+# certificate issuer, for any host name; apply.sh refuses manifests that name another host.
+#
+# Builds, tests and Scout don't run here: the server sends them to the build machine through
+# the tunnel (10-ide.yaml). No pod here needs privileges or added capabilities, so the namespace
+# enforces the baseline level and warns about anything below the restricted one.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: stellar-ide
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: stellar-ide
+  namespace: stellar-ide
+spec:
+  hard:
+    # Limits: the server 0.2 CPU / 576Mi, the egress proxy 0.2 / 64Mi, the tunnel 0.2 / 64Mi,
+    # which makes 0.6 / 704Mi. That leaves room for cert-manager's short-lived solver pod and
+    # verify.sh's probe pod (0.1 / 64Mi each, the container defaults below) at once: 0.8 / 832Mi.
+    # The node also runs the portal and its database, so this is all the IDE may ever take.
+    limits.cpu: 800m
+    limits.memory: 832Mi
+    # Requests: 70m / 448Mi for the three pods, and the solver's and the probe's.
+    requests.cpu: 200m
+    requests.memory: 576Mi
+    limits.ephemeral-storage: 2Gi
+    requests.ephemeral-storage: 512Mi
+    # The server, the egress proxy, the tunnel, the solver and the probe.
+    pods: "5"
+    # The server's, the egress proxy's, the tunnel's and the solver's.
+    services: "4"
+    services.loadbalancers: "0"
+    # cert-manager's HTTP-01 solver uses a NodePort Service while a certificate is issued.
+    services.nodeports: "1"
+    # The usage counts (soropg-stats in 10-ide.yaml), and nothing else.
+    persistentvolumeclaims: "1"
+    requests.storage: 1Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: stellar-ide
+  namespace: stellar-ide
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 100m
+        memory: 64Mi
+        ephemeral-storage: 256Mi
+      defaultRequest:
+        cpu: 10m
+        memory: 32Mi
+        ephemeral-storage: 64Mi
+---
+# The account apply.sh and verify.sh run as: the built-in admin role, in this namespace only.
+# It can't read or change other namespaces, nor the quota, the limits or the namespace itself
+# (an Ingress it makes can still name any host: see above). Its kubeconfig is made with a
+# short-lived token (README.md, "Steps").
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: stellar-ide-deployer
+  namespace: stellar-ide
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: stellar-ide-deployer
+  namespace: stellar-ide
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin
+subjects:
+  - kind: ServiceAccount
+    name: stellar-ide-deployer
+    namespace: stellar-ide
