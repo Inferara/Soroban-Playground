@@ -6,6 +6,11 @@
 //! here from fixed templates and the gate's own configuration (image, registry volume, cache
 //! cap), so nothing the server sends reaches the daemon as it was sent.
 //!
+//! The gate may also run on another machine. Then the server's `SANDBOX_GATE_SOCKET` is
+//! `tcp://host:port` (an SSH tunnel to that machine, see deploy/build-machine/README.md) instead of
+//! the socket's path. The protocol has no encryption or sign-in of its own: what reaches that port
+//! can run jobs, so the deployment must let nothing but the server reach it.
+//!
 //! The gate is the same binary as the server, started with `--docker-gate`. It enforces its own
 //! limits, whatever the server's build queue does: at most `GATE_MAX_JOBS` requests run at once
 //! and at most `GATE_MAX_CONNECTIONS` are open (running or waiting); more are refused. The
@@ -467,9 +472,19 @@ pub async fn run(_socket: &str) -> std::io::Result<()> {
 // ---------------------------------------------------------------------------------------------
 // The server side
 
-/// The gate's socket, if this server sends its sandbox work to a gate (`SANDBOX_GATE_SOCKET`).
+/// How long connecting to a gate on another machine may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a user gets when the connection ends before the job does.
+const CLOSED: &str = "The connection to the sandbox was lost. Please try again.";
+
+/// What a user gets while the gate can't be reached.
+const UNREACHABLE: &str = "The sandbox isn't reachable right now. Please try again in a few minutes.";
+
+/// Where the gate is, if this server sends its sandbox work to one (`SANDBOX_GATE_SOCKET`): the
+/// path of its unix socket, or `tcp://host:port`.
 pub fn socket_from_env() -> Option<String> {
-    std::env::var("SANDBOX_GATE_SOCKET").ok().filter(|v| !v.trim().is_empty())
+    std::env::var("SANDBOX_GATE_SOCKET").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 /// Sends one request and waits for its result, forwarding output to `tx` as it comes.
@@ -481,10 +496,14 @@ pub async fn call<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Done, String> {
     let (mut r, mut w) = tokio::io::split(stream);
     let payload = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-    write_frame(&mut w, FRAME_REQUEST, &payload).await.map_err(|e| format!("The sandbox is not reachable: {e}"))?;
+    let lost = |error: &dyn std::fmt::Display| {
+        tracing::error!(%error, "lost the connection to the gate");
+        CLOSED.to_string()
+    };
+    write_frame(&mut w, FRAME_REQUEST, &payload).await.map_err(|e| lost(&e))?;
     let decode = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).map_err(|e| e.to_string());
     loop {
-        match read_frame(&mut r, MAX_RESULT_BYTES).await? {
+        match read_frame(&mut r, MAX_RESULT_BYTES).await.map_err(|e| lost(&e))? {
             Some((FRAME_OUTPUT, chunk)) => {
                 if let Some(tx) = &tx {
                     let _ = tx.send(Bytes::from(chunk));
@@ -502,21 +521,45 @@ pub async fn call<S: AsyncRead + AsyncWrite + Unpin>(
                 };
             }
             Some(_) => return Err("unexpected reply from the sandbox".into()),
-            None => return Err("The sandbox closed the connection.".into()),
+            None => return Err(lost(&"closed")),
+        }
+    }
+}
+
+/// Sends a request to the gate at `socket`, as `socket_from_env` gives it.
+pub async fn call_socket(socket: &str, request: &GateRequest, tx: Option<mpsc::UnboundedSender<Bytes>>) -> Result<Done, String> {
+    let Some(address) = socket.strip_prefix("tcp://") else {
+        return call_unix_socket(socket, request, tx).await;
+    };
+    match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(address)).await {
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            call(stream, request, tx).await
+        }
+        Ok(Err(error)) => {
+            tracing::error!(address, %error, "the gate isn't reachable");
+            Err(UNREACHABLE.into())
+        }
+        Err(_) => {
+            tracing::error!(address, "connecting to the gate took too long");
+            Err(UNREACHABLE.into())
         }
     }
 }
 
 #[cfg(unix)]
-pub async fn call_socket(socket: &str, request: &GateRequest, tx: Option<mpsc::UnboundedSender<Bytes>>) -> Result<Done, String> {
+async fn call_unix_socket(socket: &str, request: &GateRequest, tx: Option<mpsc::UnboundedSender<Bytes>>) -> Result<Done, String> {
     let stream = tokio::net::UnixStream::connect(socket)
         .await
-        .map_err(|e| format!("The sandbox is not reachable: {e}"))?;
+        .map_err(|error| {
+            tracing::error!(socket, %error, "the gate isn't reachable");
+            UNREACHABLE.to_string()
+        })?;
     call(stream, request, tx).await
 }
 
 #[cfg(not(unix))]
-pub async fn call_socket(_socket: &str, _request: &GateRequest, _tx: Option<mpsc::UnboundedSender<Bytes>>) -> Result<Done, String> {
+async fn call_unix_socket(_socket: &str, _request: &GateRequest, _tx: Option<mpsc::UnboundedSender<Bytes>>) -> Result<Done, String> {
     Err("the docker gate runs on unix only".into())
 }
 
@@ -576,6 +619,33 @@ mod tests {
         let gate = gate.clone();
         tokio::spawn(async move { gate.serve_connection(server).await });
         client
+    }
+
+    /// A gate on another machine: the server reaches it over TCP.
+    #[tokio::test]
+    async fn a_gate_is_reached_over_tcp_too() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let socket = format!("tcp://{address}");
+        let (gate, calls, release) = gate(limits());
+        release.notify_one();
+        let serving = gate.clone();
+        let gone = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serving.serve_connection(stream).await;
+            // The next connection is accepted and dropped, as by a tunnel whose far end is down.
+            drop(listener.accept().await);
+        });
+        let done = call_socket(&socket, &job_request(), None).await.unwrap();
+        assert!(matches!(done, Done::Job(JobOutput { ref wasm, .. }) if wasm.as_deref() == Some(&b"\0asm"[..])));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let lost = call_socket(&socket, &job_request(), None).await.err().unwrap();
+        assert_eq!(lost, CLOSED);
+        gone.await.unwrap();
+        let refused = call_socket(&socket, &job_request(), None).await.err().unwrap();
+        assert_eq!(refused, UNREACHABLE);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     async fn reply_to_raw(gate: &Arc<Gate>, raw: &[u8]) -> Vec<u8> {

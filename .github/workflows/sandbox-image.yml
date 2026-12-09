@@ -3,8 +3,11 @@ name: Sandbox image
 # The sandbox image compiles Scout and pre-builds both contract templates, so it
 # takes a while. Build it only when something that goes into it changes.
 #
+# It is built both for x86 (amd64), which the cluster runs, and for ARM (arm64), which the machine
+# that runs the jobs may be (deploy/build-machine).
+#
 # A push to main (or a manual run on main) publishes the image that passed the isolation tests
-# and the secret scans, tagged with the commit. The job that builds and tests has no write
+# and the secret scans, tagged with the commit (and, for ARM, -arm64). The job that builds and tests has no write
 # access; it hands the tested image to the publish job, which runs no repository code.
 on:
   pull_request:
@@ -53,11 +56,20 @@ env:
 
 jobs:
   build:
-    name: Build wasm_sandbox and test its isolation
-    runs-on: ubuntu-latest
+    name: Build wasm_sandbox and test its isolation (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     outputs:
-      image-id: ${{ steps.handoff.outputs.image-id }}
+      amd64: ${{ steps.handoff.outputs.amd64 }}
+      arm64: ${{ steps.handoff.outputs.arm64 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -77,8 +89,9 @@ jobs:
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           push: false
           load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # One architecture's layers are all the cache has room for.
+          cache-from: ${{ matrix.arch == 'amd64' && 'type=gha' || '' }}
+          cache-to: ${{ matrix.arch == 'amd64' && 'type=gha,mode=max' || '' }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Sandbox isolation tests (and a job through the Docker gate)
@@ -102,26 +115,36 @@ jobs:
         id: handoff
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: |
-          echo "image-id=$(docker image inspect --format '{{.Id}}' wasm_sandbox:ci)" >> "$GITHUB_OUTPUT"
+          echo "${{ matrix.arch }}=$(docker image inspect --format '{{.Id}}' wasm_sandbox:ci)" >> "$GITHUB_OUTPUT"
           docker save wasm_sandbox:ci | gzip -1 > "$RUNNER_TEMP/sandbox-image.tar.gz"
           ls -lh "$RUNNER_TEMP/sandbox-image.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.handoff.outcome == 'success'
         with:
-          name: sandbox-image
+          name: sandbox-image-${{ matrix.arch }}
           path: ${{ runner.temp }}/sandbox-image.tar.gz
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
 
   publish:
-    name: Publish to ghcr.io
+    name: Publish to ghcr.io (${{ matrix.arch }})
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            suffix: ""
+          - arch: arm64
+            suffix: -arm64
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
       packages: write
+    env:
+      SUFFIX: ${{ matrix.suffix }}
     steps:
       - name: Free disk space (the image is large)
         run: |
@@ -129,16 +152,16 @@ jobs:
           docker image prune -af
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: sandbox-image
+          name: sandbox-image-${{ matrix.arch }}
           path: ${{ runner.temp }}
       - name: Load the tested image
         env:
-          TESTED: ${{ needs.build.outputs.image-id }}
+          TESTED: ${{ needs.build.outputs[matrix.arch] }}
         run: |
           gunzip -c "$RUNNER_TEMP/sandbox-image.tar.gz" | docker load
           rm "$RUNNER_TEMP/sandbox-image.tar.gz"
           test "$(docker image inspect --format '{{.Id}}' wasm_sandbox:ci)" = "$TESTED"
-          docker tag wasm_sandbox:ci "$IMAGE:sha-$GITHUB_SHA"
+          docker tag wasm_sandbox:ci "$IMAGE:sha-$GITHUB_SHA$SUFFIX"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -146,18 +169,19 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
         run: |
-          docker push "$IMAGE:sha-$GITHUB_SHA" | tee "$RUNNER_TEMP/push.log"
+          docker push "$IMAGE:sha-$GITHUB_SHA$SUFFIX" | tee "$RUNNER_TEMP/push.log"
           digest=$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/push.log" | tail -n 1 | cut -d' ' -f2)
           test -n "$digest"
-          echo "Published $IMAGE@$digest (sha-$GITHUB_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Published $IMAGE@$digest (sha-$GITHUB_SHA$SUFFIX)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build and check the loader image
+        if: matrix.arch == 'amd64'
         # The same image saved as files inside an image (tag load-sha-<commit>), for a cluster
         # whose IDE pod loads the sandbox image from a file instead of pulling it:
         #   tar -cf - -C /sandbox . | docker load
         # One layer per saved blob. The check loads it back through this runner's Docker and
         # compares the image ID.
         env:
-          TESTED: ${{ needs.build.outputs.image-id }}
+          TESTED: ${{ needs.build.outputs.amd64 }}
         run: |
           df -h / /mnt
           work=/mnt/sandbox-load
@@ -180,6 +204,7 @@ jobs:
           docker image rm "$IMAGE:sha-$GITHUB_SHA"
           df -h / /mnt
       - name: Push the loader image
+        if: matrix.arch == 'amd64'
         run: |
           docker push "$IMAGE:load-sha-$GITHUB_SHA" | tee "$RUNNER_TEMP/push-load.log"
           digest=$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/push-load.log" | tail -n 1 | cut -d' ' -f2)

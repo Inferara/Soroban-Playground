@@ -1,8 +1,11 @@
 #!/bin/sh
 # Entry point of the server image. With a Docker gate (SANDBOX_GATE_SOCKET), waits for the
-# gate's socket. Without one, waits for the Docker daemon that DOCKER_HOST points at and makes
+# gate's socket, unless the gate is on another machine (tcp://): the page works without it, so
+# the server doesn't wait for that one. Without a gate, waits for the Docker daemon that DOCKER_HOST points at and makes
 # sure the sandbox image (SANDBOX_IMAGE) is there. Then starts the server on PORT.
 set -eu
+
+case "${SANDBOX_GATE_SOCKET:-}" in tcp://*) exec /usr/local/bin/soroban-playground --port "${PORT:-8080}" ;; esac
 
 if [ -n "${SANDBOX_GATE_SOCKET:-}" ]; then
     tries=0
