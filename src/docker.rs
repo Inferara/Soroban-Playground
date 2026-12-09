@@ -501,6 +501,15 @@ const JOB_LIMITS: Limits = Limits {
     pids: "512",
 };
 
+/// The disk space a job may use: what it writes to its container's own layer, `/target` included. A
+/// job that compiles all of a template's dependencies itself writes about 0.5 GB.
+const JOB_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// How often a running job's disk use is looked at.
+const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// A job whose disk use isn't known for this long is stopped, so one can't avoid the limit by
+/// writing files that Docker can't count, or not in time.
+const DISK_CHECK_PATIENCE: Duration = Duration::from_secs(30);
+
 const FETCH_LIMITS: Limits = Limits {
     network: true,
     read_only_root: true,
@@ -946,6 +955,48 @@ async fn collect_capped<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// The bytes in a container's own layer; None if Docker doesn't say (no such container, or it
+/// couldn't count them).
+async fn container_layer_bytes(name: &str) -> Option<u64> {
+    let output = docker_command()
+        .args(["container", "inspect", "--size", "--format", "{{.SizeRw}}", name])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // Docker says -1 when it couldn't count them, which isn't a u64.
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+/// Looks at a job's disk use (`measure`) every `interval`. Ends only when the job has to be stopped,
+/// with what to tell the user: it is over `limit`, or its use has not been known for `patience`.
+async fn watch_disk_use<M, F>(mut measure: M, limit: u64, interval: Duration, patience: Duration) -> String
+where
+    M: FnMut() -> F,
+    F: std::future::Future<Output = Option<u64>>,
+{
+    let mut known = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep(interval).await;
+        match tokio::time::timeout_at(known + patience, measure()).await {
+            Ok(Some(bytes)) if bytes > limit => {
+                tracing::warn!(bytes, limit, "stopped a job that used too much disk space");
+                return format!("The job used more than {} MB of disk space and was stopped.", limit / (1024 * 1024));
+            }
+            Ok(Some(_)) => known = tokio::time::Instant::now(),
+            _ if known.elapsed() >= patience => {
+                tracing::warn!("stopped a job whose disk use isn't known");
+                return "The job was stopped because its disk use could not be checked. Please try again.".into();
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn run_process(
     program: &str,
     args: Vec<String>,
@@ -1298,7 +1349,11 @@ pub async fn run_contract_job_with(
     args.extend(self_limited(job_script(job, &project.wasm_name()), job.timeout()));
 
     let streamed = tx.is_some();
-    let run = run_container(args, tar, &name, job.timeout(), tx).await?;
+    let run = tokio::select! {
+        run = run_container(args, tar, &name, job.timeout(), tx) => run?,
+        // Dropping the run stops the container.
+        stopped = watch_disk_use(|| container_layer_bytes(&name), JOB_DISK_BYTES, DISK_CHECK_INTERVAL, DISK_CHECK_PATIENCE) => return Err(stopped),
+    };
     let mut output = run.stderr;
     if !run.success {
         if streamed {
@@ -2357,6 +2412,27 @@ Caused by: Failed to connect to crates.io API
     #[test]
     fn prune_limits_have_no_network() {
         assert!(isolation_args("x", &PRUNE_LIMITS, SANDBOX_TOOLCHAIN).join(" ").contains("--network none"));
+    }
+
+    #[tokio::test]
+    async fn a_job_is_stopped_when_it_uses_too_much_disk_space_or_that_is_not_known() {
+        let ms = Duration::from_millis;
+        let over_after = |sizes: Vec<Option<u64>>| {
+            let mut sizes = sizes.into_iter();
+            move || std::future::ready(sizes.next().expect("it was stopped by now"))
+        };
+        let mb = 1024 * 1024;
+        // At the limit is fine, and so is a check or two without an answer.
+        let sizes = over_after(vec![None, Some(0), None, Some(5 * mb), Some(5 * mb + 1)]);
+        let stopped = watch_disk_use(sizes, 5 * mb, ms(1), Duration::from_secs(60)).await;
+        assert_eq!(stopped, "The job used more than 5 MB of disk space and was stopped.");
+
+        // No answer, again and again.
+        let stopped = watch_disk_use(|| std::future::ready(None), 5 * mb, ms(1), ms(50)).await;
+        assert!(stopped.contains("could not be checked"), "{stopped}");
+        // A check that never ends.
+        let stopped = watch_disk_use(std::future::pending, 5 * mb, ms(1), ms(50)).await;
+        assert!(stopped.contains("could not be checked"), "{stopped}");
     }
 
     #[cfg(unix)]

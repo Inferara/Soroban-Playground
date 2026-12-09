@@ -54,14 +54,16 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(60);
 /// The most connections `GATE_MAX_CONNECTIONS` may allow, whatever it is set to.
 const MAX_CONNECTIONS_CEILING: usize = 12;
 /// The most jobs `GATE_MAX_JOBS` may allow, whatever it is set to.
-const MAX_JOBS_CEILING: usize = 3;
+const MAX_JOBS_CEILING: usize = 2;
 /// The most a running job holds: its stdout and stderr as read, the output and the WASM taken
 /// from them, and the result frame (those as base64 in JSON, a third larger).
 const MAX_JOB_HELD_BYTES: usize = 4 * (crate::docker::MAX_STDOUT_BYTES + crate::docker::MAX_STDERR_BYTES);
 /// The memory one docker CLI process may use. The server image workflow measures the CLI the
 /// image ships while it runs a container, and fails if it uses more.
 const DOCKER_CLI_BYTES: usize = 64 * 1024 * 1024;
-/// Docker CLI processes besides one per running job: a registry prune, and the removal of
+/// Docker CLI processes per running job: its container's, and a look at its disk use.
+const DOCKER_PROCESSES_PER_JOB: usize = 2;
+/// Docker CLI processes besides those: a registry prune, and the removal of
 /// containers of dropped jobs.
 const OTHER_DOCKER_PROCESSES: usize = 1 + crate::docker::MAX_CLEANUP_PROCESSES;
 /// The memory the gate container has (its limit in the deployment).
@@ -256,7 +258,7 @@ impl GateLimits {
     /// limits: each open connection's request (the frame and the strings parsed from it), what
     /// each running job holds, and the docker processes the jobs and the cleanup run.
     pub fn worst_case_bytes(&self) -> usize {
-        let docker_processes = self.max_jobs + OTHER_DOCKER_PROCESSES;
+        let docker_processes = self.max_jobs * DOCKER_PROCESSES_PER_JOB + OTHER_DOCKER_PROCESSES;
         self.max_connections * 2 * MAX_REQUEST_BYTES
             + self.max_jobs * MAX_JOB_HELD_BYTES
             + docker_processes * DOCKER_CLI_BYTES
