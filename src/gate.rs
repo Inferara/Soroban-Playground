@@ -8,8 +8,9 @@
 //!
 //! The gate may also run on another machine. Then the server's `SANDBOX_GATE_SOCKET` is
 //! `tcp://host:port` (an SSH tunnel to that machine, see deploy/build-machine/README.md) instead of
-//! the socket's path. The protocol has no encryption or sign-in of its own: what reaches that port
-//! can run jobs, so the deployment must let nothing but the server reach it.
+//! the socket's path. The protocol has no encryption of its own, so the deployment must let nothing
+//! but the server reach that port. In case something does, both ends have the same secret,
+//! `SANDBOX_GATE_TOKEN`: a gate that has one runs no request without it.
 //!
 //! The gate is the same binary as the server, started with `--docker-gate`. It enforces its own
 //! limits, whatever the server's build queue does: at most `GATE_MAX_JOBS` requests run at once
@@ -25,12 +26,13 @@
 //! stops the jobs that are running.
 //!
 //! Wire format, both ways: frames of a type byte, a big-endian u32 length and the payload.
+//! - `T` (server to gate, at most once, first): the token.
 //! - `Q` (server to gate, once): the request as JSON ([`GateRequest`]).
 //! - `O` (gate to server, any number): output as the job prints it.
 //! - `R` (gate to server, last): the result as JSON ([`GateResult`]).
 //!
 //! Closing the connection cancels the request: its container is stopped and removed. Anything
-//! that isn't one well-formed `Q` frame with a valid request gets an error result and the
+//! that isn't one well-formed `Q` frame with a valid request (after the token) gets an error result and the
 //! connection is closed.
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
@@ -76,6 +78,7 @@ const GATE_MEMORY_BYTES: usize = 768 * 1024 * 1024;
 /// What a request gets while the pod's network policy isn't known to be in force.
 const EGRESS_CLOSED: &str = "The sandbox can't run jobs right now. Please try again in a few minutes.";
 
+const FRAME_TOKEN: u8 = b'T';
 const FRAME_REQUEST: u8 = b'Q';
 const FRAME_OUTPUT: u8 = b'O';
 const FRAME_RESULT: u8 = b'R';
@@ -214,6 +217,32 @@ fn result_frame(result: &GateResult) -> Vec<u8> {
 // ---------------------------------------------------------------------------------------------
 // The gate side
 
+/// The shortest token a gate takes, and the longest.
+const TOKEN_BYTES: std::ops::RangeInclusive<usize> = 32..=256;
+/// What a request without the gate's token gets.
+const WRONG_TOKEN: &str = "The sandbox didn't accept this server.";
+
+/// A gate's token, as its hash: comparing two of those says nothing about the token itself.
+#[derive(Clone, PartialEq, Eq)]
+struct TokenHash([u8; 32]);
+
+impl TokenHash {
+    fn of(token: &[u8]) -> Self {
+        use sha2::Digest;
+        Self(sha2::Sha256::digest(token).into())
+    }
+
+    /// From `SANDBOX_GATE_TOKEN`. None if it isn't set; one that is set but can't be a token is an
+    /// error, so a gate that is meant to have one never runs without.
+    fn from_setting(token: Option<String>) -> Result<Option<Self>, String> {
+        match token.as_deref().map(str::trim) {
+            None => Ok(None),
+            Some(token) if TOKEN_BYTES.contains(&token.len()) => Ok(Some(Self::of(token.as_bytes()))),
+            Some(_) => Err(format!("SANDBOX_GATE_TOKEN must have {} to {} characters", TOKEN_BYTES.start(), TOKEN_BYTES.end())),
+        }
+    }
+}
+
 pub type RunFuture = Pin<Box<dyn Future<Output = Result<Done, String>> + Send>>;
 /// Runs a validated request; the sandbox runner in production, a stand-in in tests.
 pub type Runner = Arc<dyn Fn(Validated, Option<mpsc::UnboundedSender<Bytes>>) -> RunFuture + Send + Sync>;
@@ -227,6 +256,8 @@ pub struct Gate {
     /// Whether the pod's network policy is in force, when something checks it; jobs run only
     /// while it is. A channel whose checking task has gone counts as not in force.
     egress: Option<watch::Receiver<bool>>,
+    /// The token a request must come with, if this gate has one.
+    token: Option<TokenHash>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -277,6 +308,35 @@ impl Gate {
             write_timeout: OUTPUT_WRITE_TIMEOUT,
             deadline: Validated::deadline,
             egress: None,
+            token: None,
+        }
+    }
+
+    /// Reads the request, and before it the token, if there is one or must be one.
+    async fn read_request<R: AsyncRead + Unpin>(&self, r: &mut R) -> Result<Option<Validated>, String> {
+        let bad = |e: String| format!("bad frame: {e}");
+        // Until the token is checked, a frame may be no larger than a token.
+        let largest = if self.token.is_some() { *TOKEN_BYTES.end() } else { MAX_REQUEST_BYTES };
+        let first = match read_frame(r, largest).await {
+            Ok(first) => first,
+            Err(_) if self.token.is_some() => return Err(WRONG_TOKEN.into()),
+            Err(e) => return Err(bad(e)),
+        };
+        let request = match (first, &self.token) {
+            (None, _) => return Ok(None),
+            (Some((FRAME_TOKEN, sent)), Some(token)) if TokenHash::of(&sent) == *token => read_frame(r, MAX_REQUEST_BYTES).await.map_err(bad)?,
+            (Some(_), Some(_)) => return Err(WRONG_TOKEN.into()),
+            // A gate without a token doesn't need the one that the server sends.
+            (Some((FRAME_TOKEN, _)), None) => read_frame(r, MAX_REQUEST_BYTES).await.map_err(bad)?,
+            (request, None) => request,
+        };
+        match request {
+            Some((FRAME_REQUEST, payload)) => serde_json::from_slice::<GateRequest>(&payload)
+                .map_err(|e| format!("not a valid request: {e}"))
+                .and_then(GateRequest::validate)
+                .map(Some),
+            Some(_) => Err("not a request frame".into()),
+            None => Ok(None),
         }
     }
 
@@ -310,13 +370,10 @@ impl Gate {
         };
         let refuse = |message: String| GateResult::Error { message };
 
-        let request = match tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut r, MAX_REQUEST_BYTES)).await {
-            Ok(Ok(Some((FRAME_REQUEST, payload)))) => serde_json::from_slice::<GateRequest>(&payload)
-                .map_err(|e| format!("not a valid request: {e}"))
-                .and_then(GateRequest::validate),
-            Ok(Ok(Some(_))) => Err("not a request frame".into()),
+        let request = match tokio::time::timeout(REQUEST_TIMEOUT, self.read_request(&mut r)).await {
+            Ok(Ok(Some(request))) => Ok(request),
             Ok(Ok(None)) => return,
-            Ok(Err(e)) => Err(format!("bad frame: {e}")),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err("no request in time".into()),
         };
         let request = request.and_then(|v| if self.egress_open() { Err(EGRESS_CLOSED.to_string()) } else { Ok(v) });
@@ -439,14 +496,16 @@ pub async fn run(socket: &str) -> std::io::Result<()> {
     crate::docker::remove_leftover_sandboxes().await;
     let check = crate::egress_check::EgressCheck::from_env().map_err(std::io::Error::other)?;
     let limits = GateLimits::from_env();
+    let token = TokenHash::from_setting(std::env::var(TOKEN_SETTING).ok()).map_err(std::io::Error::other)?;
     tracing::info!(
         socket,
+        token = token.is_some(),
         max_jobs = limits.max_jobs,
         max_connections = limits.max_connections,
         worst_case_mb = limits.worst_case_bytes() >> 20,
         "docker gate listening"
     );
-    let mut gate = Gate::new(sandbox_runner(), limits);
+    let mut gate = Gate { token, ..Gate::new(sandbox_runner(), limits) };
     match check {
         Some(check) => {
             tracing::info!(control = ?check.control, blocked = ?check.blocked, "egress check on");
@@ -464,7 +523,7 @@ pub async fn run(socket: &str) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 pub async fn run(_socket: &str) -> std::io::Result<()> {
-    let _ = (sandbox_runner, GateLimits::from_env, GateLimits::worst_case_bytes, Gate::with_egress);
+    let _ = (TokenHash::from_setting, sandbox_runner, GateLimits::from_env, GateLimits::worst_case_bytes, Gate::with_egress);
     let _ = (crate::egress_check::EgressCheck::from_env, crate::egress_check::watch);
     Err(std::io::Error::other("the docker gate runs on unix only"))
 }
@@ -487,10 +546,23 @@ pub fn socket_from_env() -> Option<String> {
     std::env::var("SANDBOX_GATE_SOCKET").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
+/// The server sends this token to the gate, if it is set.
+const TOKEN_SETTING: &str = "SANDBOX_GATE_TOKEN";
+
 /// Sends one request and waits for its result, forwarding output to `tx` as it comes.
 /// Dropping the returned future closes the connection, which stops the job.
 pub async fn call<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
+    request: &GateRequest,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+) -> Result<Done, String> {
+    let token = std::env::var(TOKEN_SETTING).unwrap_or_default();
+    call_with_token(stream, token.trim(), request, tx).await
+}
+
+async fn call_with_token<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    token: &str,
     request: &GateRequest,
     tx: Option<mpsc::UnboundedSender<Bytes>>,
 ) -> Result<Done, String> {
@@ -500,10 +572,19 @@ pub async fn call<S: AsyncRead + AsyncWrite + Unpin>(
         tracing::error!(%error, "lost the connection to the gate");
         CLOSED.to_string()
     };
-    write_frame(&mut w, FRAME_REQUEST, &payload).await.map_err(|e| lost(&e))?;
+    if !token.is_empty() {
+        write_frame(&mut w, FRAME_TOKEN, token.as_bytes()).await.map_err(|e| lost(&e))?;
+    }
+    // A gate that refuses the token closes the connection, and may do so before it has the request:
+    // what it says is in its reply.
+    let sent = write_frame(&mut w, FRAME_REQUEST, &payload).await;
     let decode = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).map_err(|e| e.to_string());
     loop {
-        match read_frame(&mut r, MAX_RESULT_BYTES).await.map_err(|e| lost(&e))? {
+        let reply = read_frame(&mut r, MAX_RESULT_BYTES).await;
+        if let (Err(error), Err(_) | Ok(None)) = (&sent, &reply) {
+            return Err(lost(error));
+        }
+        match reply.map_err(|e| lost(&e))? {
             Some((FRAME_OUTPUT, chunk)) => {
                 if let Some(tx) = &tx {
                     let _ = tx.send(Bytes::from(chunk));
@@ -646,6 +727,48 @@ mod tests {
         let refused = call_socket(&socket, &job_request(), None).await.err().unwrap();
         assert_eq!(refused, UNREACHABLE);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gate_with_a_token_runs_only_what_comes_with_it() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let (plain, calls, release) = gate(limits());
+        let plain = Arc::try_unwrap(plain).ok().expect("the only one");
+        let gate = Arc::new(Gate { token: TokenHash::from_setting(Some(format!("{token}\n"))).unwrap(), ..plain });
+
+        let other = "0123456789abcdef0123456789abcdeF";
+        for wrong in ["", other, &token[1..], &format!("{token}0"), &"x".repeat(5000)] {
+            let refused = call_with_token(connect(&gate), wrong, &job_request(), None).await.err().unwrap();
+            assert_eq!(refused, WRONG_TOKEN, "with {wrong:?}");
+        }
+        // The token alone isn't a request, and a second one isn't either.
+        let mut twice = vec![FRAME_TOKEN, 0, 0, 0, 32];
+        twice.extend(token.as_bytes());
+        twice.extend(twice.clone());
+        let reply = String::from_utf8_lossy(&reply_to_raw(&gate, &twice).await).to_string();
+        assert!(reply.contains("not a request frame"), "{reply}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        release.notify_one();
+        assert!(call_with_token(connect(&gate), token, &job_request(), None).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gate_without_a_token_takes_a_request_that_has_one() {
+        let (gate, calls, release) = gate(limits());
+        release.notify_one();
+        assert!(call_with_token(connect(&gate), "any", &job_request(), None).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_token_that_is_set_must_be_a_long_one() {
+        assert!(TokenHash::from_setting(None).unwrap().is_none());
+        assert!(TokenHash::from_setting(Some("x".repeat(32))).unwrap().is_some());
+        for bad in [0, 31, 257] {
+            assert!(TokenHash::from_setting(Some("x".repeat(bad))).is_err(), "{bad}");
+        }
     }
 
     async fn reply_to_raw(gate: &Arc<Gate>, raw: &[u8]) -> Vec<u8> {
