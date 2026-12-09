@@ -1,0 +1,405 @@
+# The IDE on the portal's cluster, at https://ide.stellarsecurityportal.com. Three pods:
+#
+#   soropg        The IDE server. Sends builds, tests and Scout to the build machine's Docker gate
+#                 through the tunnel, so this cluster runs no sandbox and no Docker. No credential
+#                 but its own, read-only root, unprivileged, no capabilities.
+#   egress-proxy  Its only way out to the internet (src/egress_proxy.rs): TLS to the names on its
+#                 list for the server (the AI provider, the portal for sign-in), nothing else.
+#   build-tunnel  An SSH connection to the build machine that carries the server's jobs to the gate
+#                 there (../build-machine). Its key can do nothing else on that machine.
+#
+# The images are the ones deploy/k8s/10-soropg.yaml pins (apply.sh checks that they are the same),
+# so this cluster and the dev one never run different server builds. Memory is kept tight: this
+# cluster's one node also runs the portal and its database.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: soropg
+  namespace: stellar-ide
+  labels:
+    app: soropg
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: soropg
+  template:
+    metadata:
+      labels:
+        app: soropg
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The server gives open connections 30 seconds to finish, then saves the usage counts.
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: server
+          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # All sandbox work goes to the build machine's gate, through the tunnel.
+            - name: SANDBOX_GATE_SOCKET
+              value: tcp://build-tunnel.stellar-ide.svc.cluster.local:7443
+            - name: BUILD_MAX_RUNNING
+              value: "2"
+            - name: BUILD_MAX_WAITING
+              value: "20"
+            # Traefik's pod address changes whenever it restarts, so it can't be pinned here. This
+            # is the node's pod range (one node); the ingress NetworkPolicy lets only Traefik
+            # connect, so in practice only Traefik's X-Real-Ip is believed.
+            - name: TRUSTED_PROXIES
+              value: 10.42.0.0/24
+            - name: CLIENT_IP_HEADER
+              value: X-Real-Ip
+            # The AI assistant (see README.md, "AI assistant limits"), as on dev: capped at 1000
+            # requests a month for the whole server and 50 a day per client.
+            - name: AI_PROVIDER
+              value: kimi
+            - name: AI_MONTHLY_REQUESTS
+              value: "1000"
+            - name: AI_EGRESS_PROXY
+              value: egress-proxy.stellar-ide.svc.cluster.local:9443
+            # The keys come only from this Secret (secrets.template.yaml). Both are optional:
+            # without the active provider's key the assistant says it isn't set up.
+            - name: KIMI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: stellar-ide-secrets
+                  key: KIMI_API_KEY
+                  optional: true
+            - name: OPENROUTER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: stellar-ide-secrets
+                  key: OPENROUTER_API_KEY
+                  optional: true
+            # What the build machine's gate asks for (src/gate.rs). A Secret of its own.
+            - name: SANDBOX_GATE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: stellar-ide-gate-token
+                  key: token
+            # Opens the anonymous usage counts at /api/stats to whoever sends it as a bearer
+            # token (src/stats.rs). Without it, /api/stats answers 404.
+            - name: STATS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: stellar-ide-secrets
+                  key: STATS_TOKEN
+                  optional: true
+            - name: STATS_FILE
+              value: /var/lib/soropg-stats/stats.json
+            # Sign-in through the portal (README.md, "Sign-in"). The portal must accept
+            # IDE_PUBLIC_URL + /auth/callback as a redirect URI. The server reaches the portal
+            # through the egress proxy's port for the server.
+            - name: PORTAL_URL
+              value: https://stellarsecurityportal.com
+            - name: IDE_PUBLIC_URL
+              value: https://ide.stellarsecurityportal.com
+            - name: PORTAL_EGRESS_PROXY
+              value: egress-proxy.stellar-ide.svc.cluster.local:9443
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          resources:
+            # The dev server uses about 380Mi; the request says so, so the node keeps room for it.
+            requests:
+              cpu: 50m
+              memory: 384Mi
+              ephemeral-storage: 256Mi
+            limits:
+              cpu: 200m
+              memory: 576Mi
+              ephemeral-storage: 512Mi
+          volumeMounts:
+            - name: stats
+              mountPath: /var/lib/soropg-stats
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: stats
+          persistentVolumeClaim:
+            claimName: soropg-stats
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+# The usage counts (STATS_FILE, src/stats.rs): numbers per day, no user ids or addresses. Only
+# the server mounts it. Deleting this claim (or the namespace) deletes the counts.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: soropg-stats
+  namespace: stellar-ide
+spec:
+  storageClassName: local-path
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# The egress proxy. Here only the server uses it, on port 9443 (EGRESS_SERVER_ALLOW_HOSTS); the
+# sandbox containers that use port 8443 run on the build machine, and the network policies let
+# nothing reach 8443 here. The proxy still needs a list for 8443 to start, so it keeps dev's.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-proxy
+  namespace: stellar-ide
+  labels:
+    app: egress-proxy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: egress-proxy
+  template:
+    metadata:
+      labels:
+        app: egress-proxy
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: proxy
+          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+          command: ["/usr/local/bin/soroban-playground", "--egress-proxy", "0.0.0.0:8443"]
+          ports:
+            - name: tls
+              containerPort: 8443
+            - name: tls-server
+              containerPort: 9443
+          env:
+            - name: EGRESS_ALLOW_HOSTS
+              value: index.crates.io,static.crates.io,soroban-testnet.stellar.org,mainnet.sorobanrpc.com
+            - name: EGRESS_SERVER_ALLOW_HOSTS
+              value: api.kimi.com,stellarsecurityportal.com
+            # The cluster's pod and service ranges and our other public addresses. Not the node's
+            # own address: the portal is there, and sign-in needs it.
+            - name: EGRESS_DENY
+              value: 88.201.225.137/32,95.182.119.3/32,192.168.0.0/16,10.42.0.0/16,10.43.0.0/16
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            tcpSocket:
+              port: tls-server
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-proxy
+  namespace: stellar-ide
+spec:
+  type: ClusterIP
+  selector:
+    app: egress-proxy
+  ports:
+    - name: tls-server
+      port: 9443
+      targetPort: tls-server
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: soropg
+  namespace: stellar-ide
+spec:
+  type: ClusterIP
+  selector:
+    app: soropg
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Like the portal's own: an Ingress for Traefik with a certificate from the cluster's
+# cert-manager issuer (HTTP-01 through this Ingress). It names only the IDE's host, so it can't
+# take traffic meant for the portal.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: soropg
+  namespace: stellar-ide
+  annotations:
+    cert-manager.io/cluster-issuer: prod-letsencrypt-issuer
+    acme.cert-manager.io/http01-edit-in-place: "true"
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: ide.stellarsecurityportal.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: soropg
+                port:
+                  name: http
+  tls:
+    - hosts:
+        - ide.stellarsecurityportal.com
+      secretName: stellar-ide-tls
+---
+# The tunnel to the build machine. The machine must show the host key below, whatever its
+# address; the key and the address come from the Secret stellar-ide-build-tunnel.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: build-tunnel
+  namespace: stellar-ide
+data:
+  known_hosts: |
+    build-machine ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA3ekMjwRkOxLBrFh/ct18f7Qlaip9oBdfqGEGoup82T
+---
+# Unlike on dev, the pod has no firewall of its own (an init container with NET_ADMIN, which
+# this namespace's pod security level doesn't allow): here nothing redirects pod traffic on the
+# node, so the network policy's /32 for the build machine holds, and verify.sh checks it does.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: build-tunnel
+  namespace: stellar-ide
+  labels:
+    app: build-tunnel
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: build-tunnel
+  template:
+    metadata:
+      labels:
+        app: build-tunnel
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: tunnel
+          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+          # A loop rather than a container that restarts: Kubernetes waits longer after each restart.
+          command:
+            - bash
+            - -c
+            - |
+              trap 'kill $! 2>/dev/null; exit 0' TERM
+              while :; do
+                ssh -N -T -F none -i /etc/build-tunnel/key/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes \
+                  -o UserKnownHostsFile=/etc/build-tunnel/known_hosts -o GlobalKnownHostsFile=none \
+                  -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no \
+                  -o HostKeyAlias=build-machine -o CheckHostIP=no -l ide-tunnel \
+                  -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+                  -o ExitOnForwardFailure=yes -L 0.0.0.0:7443:127.0.0.1:7443 -- "$(cat /etc/build-tunnel/key/host)" &
+                wait $!
+                echo "the tunnel ended; trying again" >&2
+                sleep 3 &
+                wait $!
+              done
+          ports:
+            - name: gate
+              containerPort: 7443
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: key
+              mountPath: /etc/build-tunnel/key
+              readOnly: true
+            - name: known-hosts
+              mountPath: /etc/build-tunnel/known_hosts
+              subPath: known_hosts
+              readOnly: true
+      volumes:
+        - name: key
+          secret:
+            secretName: stellar-ide-build-tunnel
+            defaultMode: 0440
+        - name: known-hosts
+          configMap:
+            name: build-tunnel
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: build-tunnel
+  namespace: stellar-ide
+spec:
+  type: ClusterIP
+  selector:
+    app: build-tunnel
+  ports:
+    - name: gate
+      port: 7443
+      targetPort: gate

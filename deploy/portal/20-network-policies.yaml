@@ -1,0 +1,195 @@
+# Traffic rules for the IDE on the portal's cluster. The server may reach DNS, the egress proxy's
+# port for the server and the tunnel, nothing else; the proxy may reach DNS and HTTPS on public
+# addresses (it checks each name and address itself); the tunnel may reach the build machine's
+# SSH and nothing else. Only Traefik reaches the server, and only the server reaches the proxy
+# and the tunnel. Nothing here selects or reaches the portal's own pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: soropg-ingress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: soropg
+  policyTypes: ["Ingress"]
+  ingress:
+    # Only Traefik, on the server port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: soropg-egress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: soropg
+  policyTypes: ["Egress"]
+  egress:
+    # DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The egress proxy's port for the server.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: egress-proxy
+      ports:
+        - protocol: TCP
+          port: 9443
+    # The tunnel to the build machine.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: build-tunnel
+      ports:
+        - protocol: TCP
+          port: 7443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: build-tunnel-ingress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: build-tunnel
+  policyTypes: ["Ingress"]
+  ingress:
+    # Only the IDE's server.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: soropg
+      ports:
+        - protocol: TCP
+          port: 7443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: build-tunnel-egress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: build-tunnel
+  policyTypes: ["Egress"]
+  egress:
+    # SSH on the build machine, and nothing else (no DNS either: the Secret holds its address).
+    # Its address isn't kept here: apply.sh puts it in place of this one, which is never anyone's
+    # (see ../k8s/build-machine-address.sh).
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.1/32
+      ports:
+        - protocol: TCP
+          port: 22
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-proxy-ingress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: egress-proxy
+  policyTypes: ["Ingress"]
+  ingress:
+    # Only the IDE's server, on its port. Port 8443 (the sandbox containers' list) has no use here.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: soropg
+      ports:
+        - protocol: TCP
+          port: 9443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-proxy-egress
+  namespace: stellar-ide
+spec:
+  podSelector:
+    matchLabels:
+      app: egress-proxy
+  policyTypes: ["Egress"]
+  egress:
+    # DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # HTTPS to public addresses. No private, cluster, link-local or loopback ranges, and none of
+    # our other public addresses (the proxy refuses those too).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 88.201.225.137/32
+              - 95.182.119.3/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # The portal, for sign-in. Its name points at this node, where a connection to the node's
+    # address on 443 is handed to Traefik inside the cluster before this policy sees it: to
+    # Traefik's pod (websecure, 8443) or to the k3s service load balancer's pod in front of it
+    # (443). Traefik then routes by name, as for anyone on the internet.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              svccontroller.k3s.cattle.io/svcname: traefik
+      ports:
+        - protocol: TCP
+          port: 443
