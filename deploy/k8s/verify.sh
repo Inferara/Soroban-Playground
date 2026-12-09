@@ -382,16 +382,42 @@ for use in "stellar-ide-build-tunnel build-tunnel" "stellar-ide-gate-token sorop
     users=$(users_of "${use% *}")
     if [ "$users" = "${use#* } " ]; then pass "only ${use#* } has the Secret ${use% *}"; else fail "the Secret ${use% *} is used by: ${users:-no pod}"; fi
 done
-# The tunnel's pod reaches nothing but the build machine (its own firewall, then the policy).
-for target in 1.1.1.1:443 1.1.1.1:53 140.82.121.34:22 140.82.121.34:443; do
-    if ! from_probe "${target%:*}" "${target#*:}"; then
-        fail "the probe pod can't reach $target, so a blocked result proves nothing"
-    elif kubectl -n "$ns" exec "$tunnel_pod" -c tunnel -- timeout 6 bash -c "</dev/tcp/${target%:*}/${target#*:}" >/dev/null 2>&1; then
-        fail "the tunnel's pod reaches $target"
+# The tunnel's pod reaches SSH on the build machine and nothing else (its own firewall, then the
+# policy). A target counts as blocked only if the pod itself says so, and another pod reaches it. The
+# machine's address isn't printed: "machine" stands for it.
+address=$(build_machine_address "$ns") || fail "couldn't read the build machine's address from its Secret"
+results=$(kubectl -n "$ns" exec -i "$tunnel_pod" -c tunnel -- bash -s <<'SH' 2>&1
+machine=$(cat /etc/build-tunnel/key/host)
+for target in machine:22 machine:443 machine:7443 1.1.1.1:443 1.1.1.1:53 140.82.121.34:22 140.82.121.34:443; do
+    host=${target%:*}
+    [ "$host" != machine ] || host=$machine
+    if timeout 6 bash -c "</dev/tcp/$host/${target#*:}" 2>/dev/null; then echo "$target open"; else echo "$target blocked"; fi
+done
+SH
+)
+if [ "$(raw_result machine:22)" = open ]; then pass "the tunnel's pod reaches the build machine's SSH"; else fail "the tunnel's pod can't reach the build machine's SSH"; fi
+for target in machine:443 machine:7443 1.1.1.1:443 1.1.1.1:53 140.82.121.34:22 140.82.121.34:443; do
+    host=${target%:*}
+    [ "$host" != machine ] || host=$address
+    if [ "$(raw_result "$target")" != blocked ]; then
+        fail "the tunnel's pod reaches $target, or couldn't be asked ($(raw_result "$target"))"
+    elif ! from_probe "$host" "${target#*:}"; then
+        # The machine lets no one else in, so nothing else can be said of it.
+        case "$target" in
+            machine:*) note "the tunnel's pod can't reach $target, and no other pod can either" ;;
+            *) fail "the probe pod can't reach $target, so a blocked result proves nothing" ;;
+        esac
     else
         pass "the tunnel's pod can't reach $target"
     fi
 done
+# The firewall is the init container's: the tunnel's container can't change it.
+rights=$(in_tunnel '{range .spec.containers[*]}{.name}={.securityContext.runAsNonRoot}/{.securityContext.allowPrivilegeEscalation}/{.securityContext.privileged}/{.securityContext.capabilities.drop}/{.securityContext.capabilities.add} {end}{.spec.hostNetwork}')
+if [ "$rights" = 'tunnel=true/false//["ALL"]/ ' ]; then
+    pass "the tunnel's container runs without root or any capability"
+else
+    fail "the tunnel's container has other rights than it should: $rights"
+fi
 # The build machine's gate runs nothing without the token.
 if (cd "$repo" && python3 deploy/k8s/gate-job.py request Scout frontend/templates/scout-check/lib.rs) \
     | gate_relay "$pod" "$tunnel" no-token | (cd "$repo" && python3 deploy/k8s/gate-job.py reply) 2>&1 | grep -q "didn't accept this server"; then
