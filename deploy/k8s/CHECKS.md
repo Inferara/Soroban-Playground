@@ -3,34 +3,34 @@
 What `verify.sh` and `load-check.sh` reported on the deployed IDE. Re-run them after any change
 to the manifests or the images, and replace the output below.
 
-Last run on the dev cluster on 2026-12-08 (verify.sh and the last jobs) with main at 1281e22 applied by
+Last run on the dev cluster on 2026-12-09 (verify.sh and the last jobs) with main at 591d454 applied by
 `apply.sh --apply`; the other sections are from earlier runs, as dated. Addresses on the node's LAN are left out below.
 
 ## Deployed images
 
-- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c`,
-  built from f02d9856fcde18d1c9330db3e7cf98df6692bb33.
+- IDE server and Docker gate: `ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34`,
+  built from 705909861fd9a76522f33eea5df5bb7c0d4338df.
 - Egress proxy: the same server image, run with `--egress-proxy`.
 - dind: `docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac`.
-- Loader: `ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed`
-  (`load-sha-b83cd26`).
-- Sandbox image in dind: `sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5`, the config of
-  `ghcr.io/inferara/soropg-sandbox@sha256:eaf467307a6d7ae036058cf8c7baf5f873f9756fce060f06da97d066f3942b0c`
+- Loader: `ghcr.io/inferara/soropg-sandbox@sha256:22f52315a43f646753d77d6a3f5579e3df0d249fac94ccff0a74977318f56fd8`
+  (`load-sha-5d74d4a`).
+- Sandbox image in dind: `sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7`, the config of
+  `ghcr.io/inferara/soropg-sandbox@sha256:92b0e4ad1e871f44148083e4bd489f361b4a7639b7cefad0c9f2ed2effced7d1`
   (its crates are the versions in `src/template.Cargo.lock`).
 
 ## verify.sh
 
 ```
-pod soropg-5f6954544-bk8ll
-egress proxy pod egress-proxy-758d8d77d5-w9kh5
+pod soropg-84cfdfbc79-t52qw
+egress proxy pod egress-proxy-5989d7fb86-plvsw
 ok    pinned: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c
-ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:23b9c075c7908c73226ae03c9a74e71b701c45a7c679ed81a4c02c0791b325ed
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c
-ok    pinned: ghcr.io/inferara/soropg-server@sha256:b1e7807797ce936313fe9ee5bf9262ae1876af83273749b18fc9c6d76be3181c
-ok    dind has the sandbox image sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
-ok    ghcr.io/inferara/soropg-sandbox@sha256:eaf467307a6d7ae036058cf8c7baf5f873f9756fce060f06da97d066f3942b0c has config sha256:e63788b4ad3be5d3ccef0fb562cd623e939b6edebdd3fc30f1153e9647ee40c5
-ok    server and gate run commit f02d9856fcde18d1c9330db3e7cf98df6692bb33, on main and no older than c730521bc308
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
+ok    pinned: ghcr.io/inferara/soropg-sandbox@sha256:22f52315a43f646753d77d6a3f5579e3df0d249fac94ccff0a74977318f56fd8
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
+ok    pinned: ghcr.io/inferara/soropg-server@sha256:712221d370b02c117fd558a2767ed56caab7fdd48a26621713c438f04266dc34
+ok    dind has the sandbox image sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7
+ok    ghcr.io/inferara/soropg-sandbox@sha256:92b0e4ad1e871f44148083e4bd489f361b4a7639b7cefad0c9f2ed2effced7d1 has config sha256:788e987787994d645bbacba3620a2c6644579adeb7dcd24c74e254393ab007f7
+ok    server and gate run commit 705909861fd9a76522f33eea5df5bb7c0d4338df, on main and no older than c730521bc308
 ok    dind has no TCP listener
 ok    user namespace remap: container root is host uid 165536
 ok    sandbox containers are within dind's CPU and memory limits
@@ -130,6 +130,16 @@ After the deploy of 1281e22 the same day, signed in on the page, Scout took 16 s
 builds of the template, sent at once over MCP: the first ran for 15 s, and the second waited 14 s in the
 queue and ran for 14 s.
 
+Before and after the deploy of 591d454 on 2026-12-09, the template sent to the gate:
+
+| Job | Before | After |
+|---|---|---|
+| Build | 32 s, 29 s | 17 s for the first one, then 4 s and 4 s |
+| Scout | 35 s, 22 s | 8 s, 8 s and 8 s |
+
+A deploy signs everyone out, and no one had signed in again yet, so the jobs weren't run from the page
+after this one.
+
 ## load-check.sh client-address
 
 Last run before the public routes needed sign-in. One dropped connection at the first heartbeat in 5 runs, not reproduced; the home link was
@@ -157,6 +167,8 @@ most 1.9 CPU of its 3.7 limit, and the node's temperature stayed flat (40-41 °C
   On 2026-12-07 the b83cd26 loader took 9m35s to pull and 4m41s to load, and the pod was Ready
   16 minutes after the apply. The next deploy that day kept the loader, and the pod was Ready in
   under 6 minutes.
+  On 2026-12-09 the 5d74d4a loader took 20m19s to pull before the deploy, and the pod was Ready 5
+  minutes after the apply.
 - Load: the loader init container (`docker load` and the image ID check) took 4m48s on an idle
   node, and 7m19s to 9m23s on a loaded one; for the 817feeb loader, about 7 minutes (the pod was
   Ready about 8 minutes after the apply).
