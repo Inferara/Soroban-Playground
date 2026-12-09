@@ -13,6 +13,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "proce
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 sha2 = "0.11"
+subtle = "2"
 hex = "0.4"
 once_cell = "1.21"
 tokio-stream = "0.1"

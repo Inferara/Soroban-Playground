@@ -10,7 +10,8 @@
 //! `tcp://host:port` (an SSH tunnel to that machine, see deploy/build-machine/README.md) instead of
 //! the socket's path. The protocol has no encryption of its own, so the deployment must let nothing
 //! but the server reach that port. In case something does, both ends have the same secret,
-//! `SANDBOX_GATE_TOKEN`: a gate that has one runs no request without it.
+//! `SANDBOX_GATE_TOKEN`: a gate that has one runs no request without it. The gate on the other machine
+//! also has `SANDBOX_GATE_TOKEN_REQUIRED`, so that it doesn't start if it has lost its token.
 //!
 //! The gate is the same binary as the server, started with `--docker-gate`. It enforces its own
 //! limits, whatever the server's build queue does: at most `GATE_MAX_JOBS` requests run at once
@@ -219,13 +220,16 @@ fn result_frame(result: &GateResult) -> Vec<u8> {
 // ---------------------------------------------------------------------------------------------
 // The gate side
 
+/// The token: the server sends it if it is set, and a gate where it is set asks for it.
+const TOKEN_SETTING: &str = "SANDBOX_GATE_TOKEN";
+/// On the gate: don't start without a token.
+const TOKEN_REQUIRED_SETTING: &str = "SANDBOX_GATE_TOKEN_REQUIRED";
 /// The shortest token a gate takes, and the longest.
 const TOKEN_BYTES: std::ops::RangeInclusive<usize> = 32..=256;
 /// What a request without the gate's token gets.
 const WRONG_TOKEN: &str = "The sandbox didn't accept this server.";
 
-/// A gate's token, as its hash: comparing two of those says nothing about the token itself.
-#[derive(Clone, PartialEq, Eq)]
+/// A gate's token, as its hash, so that tokens of any length compare in the same time.
 struct TokenHash([u8; 32]);
 
 impl TokenHash {
@@ -234,10 +238,19 @@ impl TokenHash {
         Self(sha2::Sha256::digest(token).into())
     }
 
-    /// From `SANDBOX_GATE_TOKEN`. None if it isn't set; one that is set but can't be a token is an
-    /// error, so a gate that is meant to have one never runs without.
-    fn from_setting(token: Option<String>) -> Result<Option<Self>, String> {
-        match token.as_deref().map(str::trim) {
+    /// In constant time.
+    fn matches(&self, token: &[u8]) -> bool {
+        use subtle::ConstantTimeEq;
+        self.0.ct_eq(&Self::of(token).0).into()
+    }
+
+    /// From the gate's settings: `SANDBOX_GATE_TOKEN`, and `SANDBOX_GATE_TOKEN_REQUIRED`, which is on
+    /// if it is set to anything but `0` or `false`. No token is an error if one is required, and so is
+    /// one that is set but can't be a token: a gate that is meant to have one never runs without.
+    fn from_settings(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let required = get(TOKEN_REQUIRED_SETTING).is_some_and(|v| !matches!(v.trim(), "0" | "false"));
+        match get(TOKEN_SETTING).as_deref().map(str::trim) {
+            None if required => Err(format!("{TOKEN_REQUIRED_SETTING} is set, but not {TOKEN_SETTING}")),
             None => Ok(None),
             Some(token) if TOKEN_BYTES.contains(&token.len()) => Ok(Some(Self::of(token.as_bytes()))),
             Some(_) => Err(format!("SANDBOX_GATE_TOKEN must have {} to {} characters", TOKEN_BYTES.start(), TOKEN_BYTES.end())),
@@ -326,7 +339,7 @@ impl Gate {
         };
         let request = match (first, &self.token) {
             (None, _) => return Ok(None),
-            (Some((FRAME_TOKEN, sent)), Some(token)) if TokenHash::of(&sent) == *token => read_frame(r, MAX_REQUEST_BYTES).await.map_err(bad)?,
+            (Some((FRAME_TOKEN, sent)), Some(token)) if token.matches(&sent) => read_frame(r, MAX_REQUEST_BYTES).await.map_err(bad)?,
             (Some(_), Some(_)) => return Err(WRONG_TOKEN.into()),
             // A gate without a token doesn't need the one that the server sends.
             (Some((FRAME_TOKEN, _)), None) => read_frame(r, MAX_REQUEST_BYTES).await.map_err(bad)?,
@@ -498,7 +511,7 @@ pub async fn run(socket: &str) -> std::io::Result<()> {
     crate::docker::remove_leftover_sandboxes().await;
     let check = crate::egress_check::EgressCheck::from_env().map_err(std::io::Error::other)?;
     let limits = GateLimits::from_env();
-    let token = TokenHash::from_setting(std::env::var(TOKEN_SETTING).ok()).map_err(std::io::Error::other)?;
+    let token = TokenHash::from_settings(|name| std::env::var(name).ok()).map_err(std::io::Error::other)?;
     tracing::info!(
         socket,
         token = token.is_some(),
@@ -525,7 +538,7 @@ pub async fn run(socket: &str) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 pub async fn run(_socket: &str) -> std::io::Result<()> {
-    let _ = (TokenHash::from_setting, sandbox_runner, GateLimits::from_env, GateLimits::worst_case_bytes, Gate::with_egress);
+    let _ = (TokenHash::from_settings(|_| None), sandbox_runner, GateLimits::from_env, GateLimits::worst_case_bytes, Gate::with_egress);
     let _ = (crate::egress_check::EgressCheck::from_env, crate::egress_check::watch);
     Err(std::io::Error::other("the docker gate runs on unix only"))
 }
@@ -548,8 +561,6 @@ pub fn socket_from_env() -> Option<String> {
     std::env::var("SANDBOX_GATE_SOCKET").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-/// The server sends this token to the gate, if it is set.
-const TOKEN_SETTING: &str = "SANDBOX_GATE_TOKEN";
 
 /// Sends one request and waits for its result, forwarding output to `tx` as it comes.
 /// Dropping the returned future closes the connection, which stops the job.
@@ -736,7 +747,7 @@ mod tests {
         let token = "0123456789abcdef0123456789abcdef";
         let (plain, calls, release) = gate(limits());
         let plain = Arc::try_unwrap(plain).ok().expect("the only one");
-        let gate = Arc::new(Gate { token: TokenHash::from_setting(Some(format!("{token}\n"))).unwrap(), ..plain });
+        let gate = Arc::new(Gate { token: token_setting(Some(&format!("{token}\n")), None).unwrap(), ..plain });
 
         let other = "0123456789abcdef0123456789abcdeF";
         for wrong in ["", other, &token[1..], &format!("{token}0"), &"x".repeat(5000)] {
@@ -764,12 +775,32 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    fn token_setting(token: Option<&str>, required: Option<&str>) -> Result<Option<TokenHash>, String> {
+        TokenHash::from_settings(|name| match name {
+            "SANDBOX_GATE_TOKEN" => token.map(str::to_string),
+            "SANDBOX_GATE_TOKEN_REQUIRED" => required.map(str::to_string),
+            _ => None,
+        })
+    }
+
     #[test]
     fn a_token_that_is_set_must_be_a_long_one() {
-        assert!(TokenHash::from_setting(None).unwrap().is_none());
-        assert!(TokenHash::from_setting(Some("x".repeat(32))).unwrap().is_some());
-        for bad in [0, 31, 257] {
-            assert!(TokenHash::from_setting(Some("x".repeat(bad))).is_err(), "{bad}");
+        for required in [None, Some("1")] {
+            assert!(token_setting(Some(&"x".repeat(32)), required).unwrap().is_some());
+            for bad in [0, 31, 257] {
+                assert!(token_setting(Some(&"x".repeat(bad)), required).is_err(), "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gate_that_must_have_a_token_does_not_start_without_one() {
+        for off in [None, Some("0"), Some("false")] {
+            assert!(token_setting(None, off).unwrap().is_none(), "{off:?}");
+        }
+        // Anything else counts as on, a mistake included.
+        for on in ["1", "true", "", "no"] {
+            assert!(token_setting(None, Some(on)).is_err(), "{on:?}");
         }
     }
 
