@@ -36,7 +36,7 @@ tunnel_pod=$(kubectl -n "$ns" get pod -l app=build-tunnel -o jsonpath='{.items[0
 [ -n "$tunnel_pod" ] || { echo "no build-tunnel pod"; exit 1; }
 echo "build tunnel pod $tunnel_pod"
 in_tunnel() { kubectl -n "$ns" get pod "$tunnel_pod" -o jsonpath="$1"; }
-for image in $(spec '{.spec.initContainers[*].image} {.spec.containers[*].image}') $proxy_images $(in_tunnel '{.spec.containers[*].image}'); do
+for image in $(spec '{.spec.initContainers[*].image} {.spec.containers[*].image}') $proxy_images $(in_tunnel '{.spec.initContainers[*].image} {.spec.containers[*].image}'); do
     case "$image" in *@sha256:*) pass "pinned: $image" ;; *) fail "not pinned by digest: $image" ;; esac
 done
 

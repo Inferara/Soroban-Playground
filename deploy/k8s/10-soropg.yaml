@@ -618,6 +618,7 @@ spec:
               iptables -A OUTPUT -o lo -j ACCEPT
               iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT
               iptables -A OUTPUT -p tcp -d "$host/32" --dport 22 -j ACCEPT
+              [ ! -e /proc/net/if_inet6 ] || ip6tables -P OUTPUT DROP
           securityContext:
             runAsUser: 0
             allowPrivilegeEscalation: false
