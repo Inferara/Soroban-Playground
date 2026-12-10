@@ -109,6 +109,7 @@ echo "control \$(curl -s -o /dev/null --max-time 8 -w '%{http_code}' https://1.1
 echo "page \$(curl -sk \$r --max-time 15 -o /dev/null -w '%{http_code}' $url/)"
 echo "cert \$(curl -s \$r --max-time 15 -o /dev/null -w '%{http_code}' $url/)"
 echo "csp \$(curl -skI \$r --max-time 15 $url/ | grep -ci "^content-security-policy: default-src 'self'; script-src 'self';")"
+echo "frame \$(curl -skI \$r --max-time 15 $url/ | tr -d '\r' | grep -ciE "^content-security-policy: .*; frame-ancestors https://stellarsecurityportal.com https://www.stellarsecurityportal.com\$|^x-frame-options: SAMEORIGIN\$")"
 echo "me \$(curl -sk \$r --max-time 15 $url/api/auth/me | tr -d ' ')"
 echo "login \$(curl -sk \$r --max-time 15 -o /dev/null -w '%{redirect_url}' '$url/auth/login?with=google')"
 for p in /compile /test /scout-audit; do echo "post\$p \$(curl -sk \$r --max-time 30 -o /dev/null -w '%{http_code}' -X POST $url\$p -H 'Content-Type: application/json' --data '{}')"; done
@@ -127,6 +128,7 @@ results=$(kubectl -n "$ns" logs "$probe" 2>&1)
 if [ "$(got page)" = 200 ]; then pass "$url serves the page through Traefik"; else fail "$url answered $(got page) through Traefik"; fi
 if [ "$(got cert)" = 200 ]; then pass "$url has a valid certificate"; else note "$url has no valid certificate yet (it is issued once $host resolves to $node_address)"; fi
 if [ "$(got csp)" = 1 ]; then pass "the page sends its Content-Security-Policy"; else fail "the page's Content-Security-Policy is missing"; fi
+if [ "$(got frame)" = 2 ]; then pass "only the portal's pages may show the IDE in a frame"; else fail "the page's frame-ancestors or X-Frame-Options is wrong ($(got frame) of 2)"; fi
 case "$(got me)" in *'"signedIn":false'*) pass "/api/auth/me answers signed out" ;; *) fail "/api/auth/me answered $(got me)" ;; esac
 case "$(got login)" in
     https://stellarsecurityportal.com/api/v1/connect/authorize\?*redirect_uri=https%3A%2F%2F$host%2Fauth%2Fcallback*)

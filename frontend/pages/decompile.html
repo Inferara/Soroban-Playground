@@ -1,0 +1,43 @@
+<div class="panel" id="decompile-panel">
+            <h1><i class="fas fa-magnifying-glass-chart accent"></i> Decompile</h1>
+            <div class="panel-content">
+              <div class="info-card">
+                <p>Turn a contract's WebAssembly back into Rust-like code with the Stellar Security Portal's decompiler
+                  (soroban-ret). The WebAssembly is sent to the portal; your source code is not.</p>
+              </div>
+              <div class="decompile-source" role="radiogroup" aria-label="What to decompile">
+                <label><input type="radio" name="decompile-source" value="build" checked /> The last build</label>
+                <label><input type="radio" name="decompile-source" value="file" /> A .wasm file</label>
+                <label><input type="radio" name="decompile-source" value="address" /> A contract on the network</label>
+              </div>
+              <div class="decompile-input" data-source="build">
+                <span id="decompile-build-name" class="dim">Nothing built yet. Build the contract first (BUILD).</span>
+              </div>
+              <div class="decompile-input" data-source="file" hidden>
+                <input type="file" id="decompile-file" accept=".wasm,application/wasm" />
+              </div>
+              <div class="decompile-input" data-source="address" hidden>
+                <input type="text" id="decompile-address" placeholder="Contract address (C…)" spellcheck="false" autocomplete="off" />
+                <label for="decompile-network">Network: </label>
+                <select id="decompile-network">
+                  <option value="testnet" selected>Testnet</option>
+                  <option value="mainnet">Mainnet</option>
+                </select>
+              </div>
+              <div class="build-controls">
+                <button id="decompile-button" class="primary-button" type="button">
+                  <i class="fas fa-magnifying-glass-chart"></i> Decompile
+                </button>
+                <span id="decompile-status" class="status" role="status"></span>
+              </div>
+              <div id="decompile-result" hidden>
+                <div class="decompile-views" role="tablist">
+                  <button type="button" class="decompile-view active" data-view="source" role="tab" aria-selected="true">Rust</button>
+                  <button type="button" class="decompile-view" data-view="wat" role="tab" aria-selected="false">WAT</button>
+                  <button type="button" class="decompile-view" data-view="summary" role="tab" aria-selected="false">Summary</button>
+                </div>
+                <ul id="decompile-warnings" class="decompile-warnings"></ul>
+                <pre id="decompile-output" class="console decompile-output"></pre>
+              </div>
+            </div>
+          </div>

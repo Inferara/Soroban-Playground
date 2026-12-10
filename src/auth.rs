@@ -7,10 +7,13 @@
 //! 1. `GET /auth/login?with=google|discord` keeps a PKCE verifier and a `state` here (and the
 //!    state in a short cookie, so the sign-in must finish in the browser that started it), then
 //!    sends the browser to the portal's `/api/v1/connect/authorize`.
+//!    With `&then=popup` (a page in the portal's frame, which Google won't show inside a frame,
+//!    opens the sign-in in a window of its own) a second short cookie says so.
 //! 2. The portal (with Google or Discord) sends it back to `/auth/callback?code=...&state=...`.
 //!    This server trades the code for tokens at the portal's `/api/v1/connect/token`, asks the
 //!    portal who that is (`GET /api/v1/user/0`: the login id, the name, whether it is enabled),
-//!    and starts a session.
+//!    and starts a session. Then it sends the browser to the IDE, or for a popup to
+//!    `/signed-in.html`, which tells the page in the frame and closes (frontend/js/signed-in.js).
 //! 3. Every 15 minutes of use the server refreshes its tokens and asks the portal again. A login
 //!    the portal disabled or removed, or a refresh it refuses, ends the session. The portal only
 //!    refreshes tokens that haven't run out yet, so an hour without use ends it too; an open page
@@ -45,6 +48,10 @@ use crate::stats::{self, Event, Outcome};
 
 pub const SESSION_COOKIE: &str = "__Host-soropg_session";
 const LOGIN_COOKIE: &str = "__Host-soropg_login";
+/// Set while a sign-in started in a popup is under way (`/auth/login?then=popup`).
+const POPUP_COOKIE: &str = "__Host-soropg_login_popup";
+/// Where a sign-in in a popup ends.
+const POPUP_PAGE: &str = "/signed-in.html";
 
 /// What a request that needs sign-in gets without it.
 pub const SIGN_IN_REQUIRED: &str =
@@ -549,6 +556,7 @@ async fn who_is(client: &reqwest::Client, config: &AuthConfig, access: &str) -> 
 #[derive(Deserialize)]
 pub struct LoginQuery {
     with: Option<String>,
+    then: Option<String>,
 }
 
 #[get("/auth/login")]
@@ -565,7 +573,12 @@ pub async fn login(req: HttpRequest, state: web::Data<AuthState>, query: web::Qu
         Err(response) => return response,
     };
     let url = config.authorize_url(provider, &login_state, &challenge(&verifier));
-    redirect(&url).cookie(cookie(LOGIN_COOKIE, login_state, LOGIN_TTL_SECS as i64)).finish()
+    // A popup sign-in says so; any other clears what an abandoned one left.
+    let popup = match query.then.as_deref() {
+        Some("popup") => cookie(POPUP_COOKIE, "1".to_string(), LOGIN_TTL_SECS as i64),
+        _ => cookie(POPUP_COOKIE, String::new(), 0),
+    };
+    redirect(&url).cookie(cookie(LOGIN_COOKIE, login_state, LOGIN_TTL_SECS as i64)).cookie(popup).finish()
 }
 
 #[derive(Deserialize)]
@@ -579,27 +592,32 @@ pub async fn callback(req: HttpRequest, state: web::Data<AuthState>, query: web:
     let Some(config) = state.config.as_ref() else {
         return HttpResponse::NotFound().finish();
     };
-    let failed = |outcome: Outcome, page: &str, reason: &str| {
+    // Back to the IDE, or for a popup to the page that tells the frame and closes.
+    let back = if req.cookie(POPUP_COOKIE).is_some_and(|c| c.value() == "1") { POPUP_PAGE } else { "/" };
+    let failed = |outcome: Outcome, result: &str, reason: &str| {
         tracing::info!("sign-in didn't finish: {reason}");
         stats::record(Event::SignIn, outcome);
-        redirect(page).cookie(cookie(LOGIN_COOKIE, String::new(), 0)).finish()
+        redirect(&format!("{back}?signin={result}"))
+            .cookie(cookie(LOGIN_COOKIE, String::new(), 0))
+            .cookie(cookie(POPUP_COOKIE, String::new(), 0))
+            .finish()
     };
     let (Some(code), Some(login_state)) = (query.code.as_deref(), query.state.as_deref()) else {
-        return failed(Outcome::Invalid, "/?signin=failed", "no code or state");
+        return failed(Outcome::Invalid, "failed", "no code or state");
     };
     // The state must be the one this browser was given: a sign-in someone else started can't
     // be finished here (that would sign this browser in as them).
     if req.cookie(LOGIN_COOKIE).map(|c| c.value().to_string()).as_deref() != Some(login_state) {
-        return failed(Outcome::Invalid, "/?signin=failed", "the state isn't this browser's");
+        return failed(Outcome::Invalid, "failed", "the state isn't this browser's");
     }
     let now = now_unix();
     let Some(verifier) = state.finish_login(login_state, now) else {
-        return failed(Outcome::Invalid, "/?signin=failed", "an unknown or expired sign-in");
+        return failed(Outcome::Invalid, "failed", "an unknown or expired sign-in");
     };
     let tokens = match exchange_code(config, code, &verifier, now).await {
         Ok(tokens) => tokens,
-        Err(PortalError::Rejected(reason)) => return failed(Outcome::Refused, "/?signin=failed", &reason),
-        Err(PortalError::Unavailable(reason)) => return failed(Outcome::Failed, "/?signin=unavailable", &reason),
+        Err(PortalError::Rejected(reason)) => return failed(Outcome::Refused, "failed", &reason),
+        Err(PortalError::Unavailable(reason)) => return failed(Outcome::Failed, "unavailable", &reason),
     };
     let answer = match portal_client(config).await {
         Ok(client) => who_is(&client, config, &tokens.access).await,
@@ -607,11 +625,11 @@ pub async fn callback(req: HttpRequest, state: web::Data<AuthState>, query: web:
     };
     let answer = match answer {
         Ok(answer) => answer,
-        Err(PortalError::Rejected(reason)) => return failed(Outcome::Refused, "/?signin=failed", &reason),
-        Err(PortalError::Unavailable(reason)) => return failed(Outcome::Failed, "/?signin=unavailable", &reason),
+        Err(PortalError::Rejected(reason)) => return failed(Outcome::Refused, "failed", &reason),
+        Err(PortalError::Unavailable(reason)) => return failed(Outcome::Failed, "unavailable", &reason),
     };
     if !answer.is_enabled {
-        return failed(Outcome::Refused, "/?signin=disabled", "the login is disabled");
+        return failed(Outcome::Refused, "disabled", "the login is disabled");
     }
     let user = answer.user();
     let login_id = user.login_id;
@@ -622,8 +640,9 @@ pub async fn callback(req: HttpRequest, state: web::Data<AuthState>, query: web:
     };
     stats::record(Event::SignIn, Outcome::Ok);
     stats::record_user(login_id);
-    redirect("/")
+    redirect(back)
         .cookie(cookie(LOGIN_COOKIE, String::new(), 0))
+        .cookie(cookie(POPUP_COOKIE, String::new(), 0))
         .cookie(cookie(SESSION_COOKIE, session, MAX_AGE_SECS as i64))
         .finish()
 }
@@ -1061,6 +1080,50 @@ mod tests {
         assert_eq!(cookie_value(&response, SESSION_COOKIE).as_deref(), Some(""));
         let response = actix_test::call_service(&app, actix_test::TestRequest::get().uri("/gated").cookie(Cookie::new(SESSION_COOKIE, session)).to_request()).await;
         assert_eq!(response.status(), 401);
+    }
+
+    #[actix_web::test]
+    async fn a_sign_in_in_a_popup_ends_on_the_page_that_tells_the_frame() {
+        let portal = Arc::new(FakePortal::default());
+        *portal.enabled.lock().unwrap() = true;
+        let base = start_fake_portal(portal.clone()).await;
+        let config = AuthConfig { portal: base, client_id: "SorobanSecurityPortal".into(), public_url: "https://ide.example".into(), egress_proxy: None };
+        let state = web::Data::new(AuthState::new(Some(config)));
+        let app = actix_test::init_service(App::new().app_data(state.clone()).service(login).service(callback)).await;
+
+        // The popup's sign-in is marked with a cookie of its own.
+        let response = actix_test::call_service(&app, actix_test::TestRequest::get().uri("/auth/login?with=google&then=popup").to_request()).await;
+        assert_eq!(response.status(), 302);
+        let login_state = cookie_value(&response, LOGIN_COOKIE).unwrap();
+        assert_eq!(cookie_value(&response, POPUP_COOKIE).as_deref(), Some("1"));
+        let response = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&format!("/auth/callback?code=good-code&state={login_state}"))
+                .cookie(Cookie::new(LOGIN_COOKIE, login_state.clone()))
+                .cookie(Cookie::new(POPUP_COOKIE, "1"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.headers().get("Location").unwrap(), "/signed-in.html");
+        assert!(cookie_value(&response, SESSION_COOKIE).is_some_and(|s| !s.is_empty()));
+        assert_eq!(cookie_value(&response, POPUP_COOKIE).as_deref(), Some(""), "the mark is cleared");
+
+        // A popup sign-in that doesn't finish says so on the same page.
+        let response = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&format!("/auth/callback?code=good-code&state={login_state}"))
+                .cookie(Cookie::new(LOGIN_COOKIE, login_state))
+                .cookie(Cookie::new(POPUP_COOKIE, "1"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.headers().get("Location").unwrap(), "/signed-in.html?signin=failed");
+
+        // A sign-in in the IDE's own tab clears a mark an abandoned popup left.
+        let response = actix_test::call_service(&app, actix_test::TestRequest::get().uri("/auth/login?with=google").to_request()).await;
+        assert_eq!(cookie_value(&response, POPUP_COOKIE).as_deref(), Some(""));
     }
 
     #[actix_web::test]

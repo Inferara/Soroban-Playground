@@ -461,7 +461,8 @@ if curl -fsS --max-time 15 "$url/" >/dev/null; then pass "$url serves the page w
 page_headers=$(curl -fsSI --max-time 15 "$url/" | tr -d '\r' || true)
 page_body=$(curl -fsS --max-time 15 "$url/" || true)
 if printf '%s\n' "$page_headers" | grep -qi "^content-security-policy: default-src 'self'; script-src 'self';" \
-    && printf '%s\n' "$page_headers" | grep -qi "frame-ancestors 'none'" \
+    && printf '%s\n' "$page_headers" | grep -qi "frame-ancestors https://stellarsecurityportal.com https://www.stellarsecurityportal.com$" \
+    && printf '%s\n' "$page_headers" | grep -qi "^x-frame-options: SAMEORIGIN$" \
     && ! printf '%s' "$page_body" | grep -qE 'cdn\.jsdelivr|cdnjs|unpkg'; then
     pass "the page sends its Content-Security-Policy and loads no third-party scripts"
 else
