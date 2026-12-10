@@ -149,7 +149,7 @@ spec:
             - name: docker-data
               mountPath: /var/lib/docker
         - name: gate
-          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+          image: ghcr.io/inferara/soropg-server@sha256:e07a2008c3140d533d5114984a78a0fa4d66e98cc3ecf6f8cb050414efd37596
           restartPolicy: Always
           command: ["/usr/local/bin/soroban-playground", "--docker-gate", "/var/run/gate/gate.sock"]
           env:
@@ -305,7 +305,7 @@ spec:
               mountPath: /var/run/docker
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+          image: ghcr.io/inferara/soropg-server@sha256:e07a2008c3140d533d5114984a78a0fa4d66e98cc3ecf6f8cb050414efd37596
           ports:
             - name: http
               containerPort: 8080
@@ -467,7 +467,7 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
         - name: proxy
-          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+          image: ghcr.io/inferara/soropg-server@sha256:e07a2008c3140d533d5114984a78a0fa4d66e98cc3ecf6f8cb050414efd37596
           command: ["/usr/local/bin/soroban-playground", "--egress-proxy", "0.0.0.0:8443"]
           ports:
             - name: tls
@@ -644,7 +644,7 @@ spec:
               readOnly: true
       containers:
         - name: tunnel
-          image: ghcr.io/inferara/soropg-server@sha256:5411ddb0b30f73b2ca53bef390afa468b625e0d725e505df3ec2ea65fe8861ec
+          image: ghcr.io/inferara/soropg-server@sha256:e07a2008c3140d533d5114984a78a0fa4d66e98cc3ecf6f8cb050414efd37596
           # A loop rather than a container that restarts: Kubernetes waits longer after each restart.
           command:
             - bash
