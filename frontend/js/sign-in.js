@@ -3,6 +3,11 @@
 // The portal's tokens never reach this page: the server keeps them and gives the browser an
 // HttpOnly session cookie. The page only asks /api/auth/me whether sign-in is on and who is
 // signed in, links to /auth/login, and posts to /auth/logout.
+//
+// In the portal's frame (its Dev Tools page has an IDE tab) the sign-in opens in a window of its
+// own, since Google won't show its page inside a frame. That window ends on signed-in.html, which
+// tells this page on SIGN_IN_CHANNEL and closes; the portal and the IDE are one site, so the
+// session cookie it got is this frame's too.
 
 const SIGN_IN_PROVIDERS = [
   { id: 'google', label: 'Google' },
@@ -16,6 +21,18 @@ const SIGN_IN_RESULT_MESSAGES = {
 };
 
 const SIGN_IN_ENDED = 'Your sign-in has ended. Please sign in again.';
+
+const SIGN_IN_CHANNEL = 'soropg-sign-in';
+
+// Whether the IDE is shown in another page's frame (the portal's).
+const IN_FRAME = (() => {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch (error) {
+    return true; // Another origin's top window can't even be compared in some browsers.
+  }
+})();
 
 // How often the page asks whether it's still signed in. Asking also keeps the sign-in going.
 const SIGN_IN_CHECK_MS = 5 * 60 * 1000;
@@ -110,6 +127,7 @@ function renderSignIn(slot, state, notice) {
       link.className = 'sign-in-button';
       link.href = `/auth/login?with=${provider.id}`;
       link.textContent = provider.label;
+      if (IN_FRAME) openSignInWindow(link);
       slot.append(link);
     }
   }
@@ -120,6 +138,47 @@ function renderSignIn(slot, state, notice) {
     message.textContent = notice;
     slot.append(message);
   }
+}
+
+// In a frame: the link opens the sign-in in a small window. Where the browser blocks that, the
+// link opens it in a new tab instead, which also ends on signed-in.html. Neither keeps a way back
+// to this page (opener): the sign-in passes through other sites, and the window reports back on
+// the BroadcastChannel only.
+function openSignInWindow(link) {
+  link.href += '&then=popup';
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.addEventListener('click', (event) => {
+    // Not the noopener feature: with it, window.open returns null even when the window opened.
+    const opened = window.open(link.href, 'soropg-sign-in', 'popup,width=520,height=720');
+    if (!opened) return;
+    opened.opener = null;
+    event.preventDefault();
+  });
+}
+
+// What the sign-in window said: ask who is signed in now, and say if it didn't finish.
+async function onSignInWindowMessage(event) {
+  if (!event.data || event.data.type !== 'signed-in') return;
+  const state = await fetchSignInState();
+  if (state) setSignInState(state);
+  const notice = event.data.result === 'ok' ? null : SIGN_IN_RESULT_MESSAGES[event.data.result] || SIGN_IN_RESULT_MESSAGES.failed;
+  const slot = document.getElementById('sign-in-slot');
+  if (notice && slot) renderSignIn(slot, signInState, notice);
+}
+
+// In a frame: a link that opens the IDE full screen, in a tab of its own.
+function addFullScreenLink() {
+  const menu = document.getElementById('header-menu');
+  if (!menu || document.getElementById('full-screen-link')) return;
+  const link = document.createElement('a');
+  link.id = 'full-screen-link';
+  link.href = '/';
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.title = 'Open the IDE in a tab of its own';
+  link.textContent = 'FULL SCREEN';
+  menu.prepend(link);
 }
 
 async function fetchSignInState() {
@@ -146,11 +205,21 @@ async function initSignIn() {
   setInterval(checkSignIn, SIGN_IN_CHECK_MS);
   // Back to this tab: it may have been signed in or out in another one meanwhile.
   document.addEventListener('visibilitychange', checkSignIn);
+  if (IN_FRAME) {
+    addFullScreenLink();
+    if (typeof BroadcastChannel === 'function') {
+      new BroadcastChannel(SIGN_IN_CHANNEL).addEventListener('message', onSignInWindowMessage);
+    }
+    // Where the channel is missing or the window was closed early: ask again when the frame is
+    // used next. visibilitychange doesn't fire for a frame when a window opens over it.
+    window.addEventListener('focus', checkSignIn);
+  }
   return signInState;
 }
 
 if (typeof module !== 'undefined') {
   module.exports = {
     signInRefusalMessage, describeFailedResponse, setSignInState, takeSignInResult, SIGN_IN_ENDED, SIGN_IN_RESULT_MESSAGES,
+    openSignInWindow,
   };
 }

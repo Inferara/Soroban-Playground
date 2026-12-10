@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Stellar Security Portal IDE: sign-in</title>
+    <link rel="stylesheet" href="./style/style.css?v=0.8.2" />
+  </head>
+  <body class="signed-in-page">
+    <!-- Where a sign-in opened from the IDE in the portal's frame ends (src/auth.rs, then=popup).
+         signed-in.js tells the IDE in the frame and closes this window. -->
+    <main class="signed-in-message">
+      <h1>Stellar Security Portal IDE</h1>
+      <p id="signed-in-text">Signing in…</p>
+      <p><a href="/" id="signed-in-open">Open the IDE</a></p>
+    </main>
+    <script src="./js/signed-in.js?v=0.8.2"></script>
+  </body>
+</html>

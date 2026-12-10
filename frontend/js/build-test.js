@@ -1,5 +1,8 @@
 const FUNNY_MESSAGE_INTERVAL_MS = 12000;
 
+// The last contract built in this page, for the Decompile panel: { name, bytes }.
+let lastBuiltWasm = null;
+
 async function compileCode() {
   const compileButton = document.getElementById('compile-code');
   trackAnalyticsEvent('compile_to_wasm_click');
@@ -111,6 +114,8 @@ async function compileCode() {
       for (let i = 0; i < binary.length; i++) {
         bytes[i] = binary.charCodeAt(i);
       }
+      // For the Decompile panel (decompile.js).
+      lastBuiltWasm = { name: contractName, bytes };
       const blob = new Blob([bytes], { type: 'application/wasm' });
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');

@@ -24,6 +24,7 @@ async function init() {
     StellarWalletsKit.createButton(exploreButtonWrapper);
   }
   setupWalletMenus();
+  if (IN_FRAME) addWalletFrameNotes();
 
   // A browser wallet that is still connected was chosen after the saved key.
   const keyStore = localStorage.getItem('secretKey');
@@ -372,3 +373,19 @@ window.addEventListener('resize', function() {
     editor.layout();
   }
 });
+
+// In the portal's frame a browser wallet extension may not reach the page, so each wallet
+// toolbar says where it works for sure: the IDE in a tab of its own.
+function addWalletFrameNotes() {
+  document.querySelectorAll('.wallet-toolbar').forEach((toolbar) => {
+    const note = document.createElement('p');
+    note.className = 'wallet-frame-note dim';
+    const link = document.createElement('a');
+    link.href = '/';
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = 'Open the IDE full screen';
+    note.append("A browser wallet extension may not work inside the portal's page. ", link, ' to use one.');
+    toolbar.append(note);
+  });
+}

@@ -62,3 +62,29 @@ test('the sign-in result in the address is read once and removed', () => {
   assert.equal(takeSignInResult({ href: 'https://ide.example/?x=1' }, history), null);
   assert.equal(takeSignInResult({ href: 'https://ide.example/?signin=<b>' }, history), null);
 });
+
+test('in a frame, a sign-in link opens a window of its own, or a tab where windows are blocked', () => {
+  const { openSignInWindow } = require('../../frontend/js/sign-in.js');
+  const handlers = {};
+  const link = { href: '/auth/login?with=google', addEventListener: (type, fn) => { handlers[type] = fn; } };
+  openSignInWindow(link);
+  assert.equal(link.href, '/auth/login?with=google&then=popup');
+  assert.equal(link.target, '_blank');
+  assert.equal(link.rel, 'noopener', 'a tab opened instead has no way back to the frame either');
+  const opened = [];
+  let prevented = false;
+  const signInWindow = { opener: 'the frame' };
+  globalThis.window = { open: (...args) => { opened.push(args); return signInWindow; } };
+  try {
+    handlers.click({ preventDefault: () => { prevented = true; } });
+    assert.equal(opened[0][0], '/auth/login?with=google&then=popup');
+    assert.equal(prevented, true);
+    assert.equal(signInWindow.opener, null, 'the pages the sign-in passes through cannot reach the frame');
+    prevented = false;
+    globalThis.window.open = () => null;
+    handlers.click({ preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, false, 'the link opens it in a tab instead');
+  } finally {
+    delete globalThis.window;
+  }
+});

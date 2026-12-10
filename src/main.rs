@@ -130,7 +130,7 @@ async fn main() -> std::io::Result<()> {
             // The sign-in callback's address carries a one-time code, so it stays out of the log.
             .wrap(Logger::default().exclude("/auth/callback"))
             // Cache-Control for GETs (see cache_headers.rs), unless the handler set its own; the
-            // Content-Security-Policy (csp.rs) and nosniff on every response.
+            // Content-Security-Policy (csp.rs), nosniff and X-Frame-Options on every response.
             .wrap_fn(|req, srv| {
                 let cache = matches!(*req.method(), Method::GET | Method::HEAD)
                     .then(|| cache_headers::cache_control_for(req.path(), req.query_string()));
@@ -148,6 +148,9 @@ async fn main() -> std::io::Result<()> {
                     }
                     headers.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(policy));
                     headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+                    // For browsers too old for the policy's frame-ancestors (the portal's pages):
+                    // they can't show the IDE in another site's frame at all. Others ignore it.
+                    headers.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("SAMEORIGIN"));
                     headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("strict-origin-when-cross-origin"));
                     Ok(response)
                 }

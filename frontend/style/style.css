@@ -990,3 +990,68 @@ h1 {
 .settings-status.success {
   color: var(--success-color);
 }
+
+/* Decompile panel (pages/decompile.html) */
+.decompile-source {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 12px 0 8px;
+}
+
+.decompile-input {
+  margin-bottom: 10px;
+}
+
+.decompile-input input[type="text"] {
+  width: 100%;
+  max-width: 560px;
+  font-family: monospace;
+}
+
+.decompile-views {
+  display: flex;
+  gap: 6px;
+  margin-top: 14px;
+}
+
+.decompile-view {
+  padding: 4px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-light);
+  cursor: pointer;
+}
+
+.decompile-view.active {
+  background: var(--interactive-hover-bg);
+}
+
+.decompile-output {
+  height: 55vh;
+  white-space: pre;
+}
+
+.decompile-warnings:empty {
+  display: none;
+}
+
+.decompile-warnings {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--text-light);
+}
+
+/* The IDE in the portal's frame (sign-in.js, app-init.js) */
+.wallet-frame-note {
+  margin: 6px 0 0;
+  font-size: 0.85em;
+}
+
+.signed-in-message {
+  max-width: 480px;
+  margin: 15vh auto;
+  padding: 0 20px;
+  text-align: center;
+}
