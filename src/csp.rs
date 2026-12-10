@@ -5,10 +5,12 @@
 //! connects only to this server, GitHub, the Stellar endpoints in `CONNECT_ORIGINS` and servers
 //! on the user's own computer (a local network). `frontend/js/allowed-hosts.js` holds the same
 //! list for the page's own checks and messages; a test keeps the two equal. It also reaches the
-//! portal's decompiler (`DECOMPILER_ORIGIN`, frontend/js/decompile.js).
+//! portal's decompiler, and only its path there (`DECOMPILER_API`, frontend/js/decompile.js): the
+//! rest of that origin is the portal's own API.
 //!
 //! Only the Stellar Security Portal may show the IDE in a frame (its Dev Tools page has an IDE
-//! tab): `FRAME_ANCESTORS`, for the docs too. main.rs adds `X-Frame-Options: SAMEORIGIN` for
+//! tab): `FRAME_ANCESTORS`, for the docs too. frame-ancestors takes no path, so any page on those
+//! two origins may frame the IDE, not only Dev Tools. main.rs adds `X-Frame-Options: SAMEORIGIN` for
 //! browsers too old for frame-ancestors; a browser that knows frame-ancestors ignores it.
 //!
 //! The docs (/docs, a Starlight site) get a policy of their own: scripts from this server only
@@ -39,9 +41,10 @@ pub const CONNECT_ORIGINS: &[&str] = &[
     "https://rpc.ankr.com",
 ];
 
-/// The Stellar Security Portal, where the decompiler runs (its Dev Tools service, soroban-ret).
-/// Not a network the IDE may use, so it is kept out of `CONNECT_ORIGINS`.
-pub const DECOMPILER_ORIGIN: &str = "https://stellarsecurityportal.com";
+/// The Stellar Security Portal's decompiler (its Dev Tools service, soroban-ret). Not a network
+/// the IDE may use, so it is kept out of `CONNECT_ORIGINS`. A path, ending in `/`, so the page may
+/// reach the decompiler and nothing else on the portal's origin.
+pub const DECOMPILER_API: &str = "https://stellarsecurityportal.com/devtools/api/dev-tools/";
 
 /// The pages that may show the IDE in a frame: the portal's own.
 pub const FRAME_ANCESTORS: &str = "https://stellarsecurityportal.com https://www.stellarsecurityportal.com";
@@ -60,7 +63,7 @@ fn app_policy() -> String {
     format!(
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: blob: {IMAGE_ORIGINS}; font-src 'self' data:; worker-src 'self' blob:; \
-         connect-src 'self' {} {DECOMPILER_ORIGIN} {LOCAL_ORIGINS}; frame-src {VIDEO_ORIGIN}; object-src 'none'; \
+         connect-src 'self' {} {DECOMPILER_API} {LOCAL_ORIGINS}; frame-src {VIDEO_ORIGIN}; object-src 'none'; \
          base-uri 'self'; form-action 'self'; frame-ancestors {FRAME_ANCESTORS}",
         CONNECT_ORIGINS.join(" ")
     )
@@ -108,7 +111,10 @@ mod tests {
     fn the_page_asks_the_decompiler_the_policy_allows() {
         let source = include_str!("../frontend/js/decompile.js");
         assert!(
-            source.contains(&format!("const DECOMPILER_API = '{DECOMPILER_ORIGIN}/devtools/api/dev-tools';")),
+            source.contains(&format!(
+                "const DECOMPILER_API = '{}';",
+                DECOMPILER_API.trim_end_matches('/')
+            )),
             "decompile.js and csp.rs name the same decompiler"
         );
     }
@@ -149,8 +155,16 @@ mod tests {
             "only the portal may frame the IDE: {policy}"
         );
         assert!(
-            policy.contains(" https://stellarsecurityportal.com http://localhost:* "),
-            "the decompiler, and only after the networks: {policy}"
+            policy.contains(" https://stellarsecurityportal.com/devtools/api/dev-tools/ http://localhost:* "),
+            "the decompiler's path, and only after the networks: {policy}"
+        );
+        let connect = policy
+            .split("; ")
+            .find(|directive| directive.starts_with("connect-src "))
+            .expect("a connect-src");
+        assert!(
+            !connect.split(' ').any(|source| source == "https://stellarsecurityportal.com"),
+            "not the rest of the portal's origin: {connect}"
         );
         assert!(
             policy.contains("frame-src https://www.youtube-nocookie.com;"),

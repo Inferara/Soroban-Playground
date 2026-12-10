@@ -85,7 +85,7 @@ cargo build --release
 npm --prefix docs run build; cargo build --release; ./target/release/Soroban-Playground --port 3003
 ```
 
-The hosted IDE sends a Content-Security-Policy (`src/csp.rs`): it runs only its own scripts and connects only to GitHub, the Stellar endpoints listed in `frontend/js/allowed-hosts.js` and servers on the user's computer, plus the portal's decompiler (`DECOMPILER_ORIGIN`). Only the portal's own pages may show it in a frame (`frame-ancestors`, and `X-Frame-Options: SAMEORIGIN` for older browsers). A custom network in Settings may use one of those or `localhost`; to use another RPC host, run the IDE locally and add it to both lists (a test keeps them equal).
+The hosted IDE sends a Content-Security-Policy (`src/csp.rs`): it runs only its own scripts and connects only to GitHub, the Stellar endpoints listed in `frontend/js/allowed-hosts.js` and servers on the user's computer, plus the portal's decompiler and nothing else on the portal (`DECOMPILER_API`). Only the portal's own pages may show it in a frame (`frame-ancestors`, and `X-Frame-Options: SAMEORIGIN` for older browsers). frame-ancestors takes no path, so that is any page on the portal's two origins, not only its Dev Tools page. A custom network in Settings may use one of those or `localhost`; to use another RPC host, run the IDE locally and add it to both lists (a test keeps them equal).
 
 ## Production
 

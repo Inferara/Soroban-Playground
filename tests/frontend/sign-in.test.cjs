@@ -70,13 +70,16 @@ test('in a frame, a sign-in link opens a window of its own, or a tab where windo
   openSignInWindow(link);
   assert.equal(link.href, '/auth/login?with=google&then=popup');
   assert.equal(link.target, '_blank');
+  assert.equal(link.rel, 'noopener', 'a tab opened instead has no way back to the frame either');
   const opened = [];
   let prevented = false;
-  globalThis.window = { open: (...args) => { opened.push(args); return {}; } };
+  const signInWindow = { opener: 'the frame' };
+  globalThis.window = { open: (...args) => { opened.push(args); return signInWindow; } };
   try {
     handlers.click({ preventDefault: () => { prevented = true; } });
     assert.equal(opened[0][0], '/auth/login?with=google&then=popup');
     assert.equal(prevented, true);
+    assert.equal(signInWindow.opener, null, 'the pages the sign-in passes through cannot reach the frame');
     prevented = false;
     globalThis.window.open = () => null;
     handlers.click({ preventDefault: () => { prevented = true; } });

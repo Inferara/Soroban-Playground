@@ -1,6 +1,6 @@
 // The Decompile panel: a contract's WebAssembly back into Rust-like code, by the Stellar Security
 // Portal's decompiler (its Dev Tools service, soroban-ret). The browser asks it directly; the
-// server's Content-Security-Policy allows that one origin (src/csp.rs, DECOMPILER_ORIGIN), and the
+// server's Content-Security-Policy allows that one path (src/csp.rs, DECOMPILER_API), and the
 // portal answers only the portal and this IDE.
 //
 // What it decompiles: the last build (build-test.js keeps it in lastBuiltWasm), a .wasm file, or

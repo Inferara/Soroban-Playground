@@ -141,13 +141,19 @@ function renderSignIn(slot, state, notice) {
 }
 
 // In a frame: the link opens the sign-in in a small window. Where the browser blocks that, the
-// link opens it in a new tab instead, which also ends on signed-in.html.
+// link opens it in a new tab instead, which also ends on signed-in.html. Neither keeps a way back
+// to this page (opener): the sign-in passes through other sites, and the window reports back on
+// the BroadcastChannel only.
 function openSignInWindow(link) {
   link.href += '&then=popup';
   link.target = '_blank';
+  link.rel = 'noopener';
   link.addEventListener('click', (event) => {
+    // Not the noopener feature: with it, window.open returns null even when the window opened.
     const opened = window.open(link.href, 'soropg-sign-in', 'popup,width=520,height=720');
-    if (opened) event.preventDefault();
+    if (!opened) return;
+    opened.opener = null;
+    event.preventDefault();
   });
 }
 

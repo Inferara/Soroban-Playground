@@ -27,3 +27,5 @@ The decompiled code is an aid to reading a contract, not its source: names, comm
 ## In the portal
 
 The portal's Dev Tools page has an **IDE** tab that shows this IDE in the page. There, sign-in opens in a small window of its own, because Google doesn't show its sign-in page inside another page; once you're signed in, the window closes and the IDE in the page is signed in too. **FULL SCREEN** in the header opens the IDE in a tab of its own. Use it for a browser wallet extension, which may not work inside the portal's page.
+
+Only the portal's own pages (`stellarsecurityportal.com` and `www.stellarsecurityportal.com`) may show the IDE inside them. Browsers can only limit that to whole sites, not to one page, so any page on those two sites could show it, not only Dev Tools. No other site can.
