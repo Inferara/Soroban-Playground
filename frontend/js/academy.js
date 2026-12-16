@@ -84,7 +84,6 @@ function setAcademyLessonProgress(lessonId, patch) {
       lesson_title: lesson?.title,
       completion_mode: lesson?.completionMode || 'manual',
       course_progress_percent: getAcademyCourseProgressPercent(),
-      contract_id: currentProgress.contractId || undefined,
     });
   }
   renderAcademy();

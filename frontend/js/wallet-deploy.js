@@ -286,7 +286,6 @@ document.getElementById('deploy-button').addEventListener('click', async () => {
         duration_seconds: elapsedSeconds(deployStartTime),
         wasm_size_bytes: wasmBuffer.length,
         constructor_args_count: document.getElementById('args-container')?.getElementsByClassName('arg-row').length || 0,
-        contract_id: deployedContractAddress || undefined,
         failure_reason: deployFailureReason || undefined,
       });
     }

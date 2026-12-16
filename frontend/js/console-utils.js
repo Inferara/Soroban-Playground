@@ -325,6 +325,8 @@ function elapsedSeconds(startMs) {
   return Math.max(0, Math.round((performance.now() - startMs) / 1000));
 }
 
+// The page runs no analytics script, so this sends nothing. Keep contract addresses, file names,
+// code and keys out of the parameters all the same.
 function trackAnalyticsEvent(eventName, params = {}) {
   if (typeof window.gtag !== 'function') return;
   window.gtag('event', eventName, params);

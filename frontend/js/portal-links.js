@@ -113,6 +113,29 @@ function appendPortalVulnerabilityLinks(consoleEl, report) {
   }
 }
 
+// A page of the portal that counts a visit to this one in the portal's analytics. It is another
+// origin, so its script can't read anything here: not the keys, the code or this page's address.
+const VIEW_COUNTER_URL = `${PORTAL_URL}/ide-view.html`;
+
+// Only the hosted IDE has that page (it refuses to be framed by any other address), and only the
+// full screen IDE is counted: the portal counts its own pages.
+function countsViews(pageOrigin, inFrame) {
+  return !inFrame && pageOrigin === 'https://ide.stellarsecurityportal.com';
+}
+
+// Nothing waits for the frame, and nothing is shown if it is missing or blocked.
+function countFullScreenView() {
+  const frame = document.createElement('iframe');
+  // Out of sight, but laid out: in a frame with no size the tag also reports a scroll to the end.
+  frame.style.cssText = 'position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; border: 0; opacity: 0; pointer-events: none';
+  frame.setAttribute('aria-hidden', 'true');
+  frame.tabIndex = -1;
+  frame.title = 'Counts visits';
+  frame.sandbox = 'allow-scripts allow-same-origin';
+  frame.src = VIEW_COUNTER_URL;
+  document.body.append(frame);
+}
+
 if (typeof module !== 'undefined') {
-  module.exports = { portalFindingsForScoutReport, SCOUT_LINT_FINDINGS, PORTAL_FINDINGS };
+  module.exports = { countsViews, portalFindingsForScoutReport, SCOUT_LINT_FINDINGS, PORTAL_FINDINGS };
 }
