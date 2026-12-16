@@ -3,6 +3,8 @@ academyProgress = loadAcademyProgress();
 currentTheme = getStoredTheme();
 document.body.dataset.theme = currentTheme;
 
+if (countsViews(window.location.origin, IN_FRAME)) countFullScreenView();
+
 document.getElementById('load-contract-button').addEventListener('click', async () => {
   const contractId = document.getElementById('explore-contract-id').value;
   loadContract(contractId);

@@ -59,11 +59,16 @@ const IMAGE_ORIGINS: &str = "https://stellar.creit.tech";
 /// The Academy's lesson videos: a plain embedded player, no YouTube script in the page.
 const VIDEO_ORIGIN: &str = "https://www.youtube-nocookie.com";
 
+/// The portal's page that counts a visit to the full screen IDE (frontend/js/portal-links.js), in a
+/// hidden frame. The analytics script runs there, on another origin, and not in the IDE. The whole
+/// address, so no other page of the portal can be framed here.
+pub const VIEW_COUNTER: &str = "https://stellarsecurityportal.com/ide-view.html";
+
 fn app_policy() -> String {
     format!(
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: blob: {IMAGE_ORIGINS}; font-src 'self' data:; worker-src 'self' blob:; \
-         connect-src 'self' {} {DECOMPILER_API} {LOCAL_ORIGINS}; frame-src {VIDEO_ORIGIN}; object-src 'none'; \
+         connect-src 'self' {} {DECOMPILER_API} {LOCAL_ORIGINS}; frame-src {VIDEO_ORIGIN} {VIEW_COUNTER}; object-src 'none'; \
          base-uri 'self'; form-action 'self'; frame-ancestors {FRAME_ANCESTORS}",
         CONNECT_ORIGINS.join(" ")
     )
@@ -120,6 +125,17 @@ mod tests {
     }
 
     #[test]
+    fn the_page_frames_the_view_counter_the_policy_allows() {
+        let source = include_str!("../frontend/js/portal-links.js");
+        let (portal, path) = VIEW_COUNTER.split_at("https://stellarsecurityportal.com".len());
+        assert!(
+            source.contains(&format!("const PORTAL_URL = '{portal}';"))
+                && source.contains(&format!("const VIEW_COUNTER_URL = `${{PORTAL_URL}}{path}`;")),
+            "portal-links.js and csp.rs name the same page"
+        );
+    }
+
+    #[test]
     fn the_page_and_the_policy_allow_the_same_origins() {
         let page = page_list();
         assert!(!page.is_empty());
@@ -167,8 +183,10 @@ mod tests {
             "not the rest of the portal's origin: {connect}"
         );
         assert!(
-            policy.contains("frame-src https://www.youtube-nocookie.com;"),
-            "only the lesson video player may be framed: {policy}"
+            policy.contains(
+                "frame-src https://www.youtube-nocookie.com https://stellarsecurityportal.com/ide-view.html;"
+            ),
+            "only the lesson video player and the view counter may be framed: {policy}"
         );
         assert!(!policy.contains("youtube.com/iframe_api") && !policy.contains("script-src 'self' https"));
         assert_eq!(policy_for("/js/main.js"), policy);
