@@ -46,7 +46,7 @@ Other names that start with a dot, such as `.env`, `.cargo/` or `.github/`, can'
 
 ### README, licence and other documentation
 
-Markdown files (`.md`) and licence files (`LICENSE`, `COPYING`, `NOTICE`, also with an ending like `LICENSE-MIT`) stay in the workspace and go into the ZIP and to GitHub, but they are left out of builds, tests and Scout audits. Code can't read them there.
+Markdown files (`.md`), a `README` (also `.txt` or `.rst`) and licence files (`LICENSE`, `COPYING`, `COPYING.LESSER`, `NOTICE`, also as `LICENSE-MIT` or `license.txt`) stay in the workspace and go into the ZIP and to GitHub, but they are left out of builds, tests and Scout audits. Code can't read them there.
 
 ## Replace or merge files
 

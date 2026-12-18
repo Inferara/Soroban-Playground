@@ -151,8 +151,8 @@ const FORBIDDEN_FILE_NAMES: &[&str] = &["rust-toolchain", "rust-toolchain.toml"]
 /// is the same list.
 const SKIPPED_DOTFILES: &[&str] = &[".gitignore", ".gitattributes", ".editorconfig"];
 
-/// How the name of a licence file starts (`LICENSE`, `LICENSE-MIT`, `NOTICE.txt`).
-const LICENCE_FILE_NAMES: &[&str] = &["LICENSE", "LICENCE", "COPYING", "NOTICE"];
+/// How the name of a licence file starts, in lower case (`LICENSE`, `License-MIT`, `notice.txt`).
+const LICENCE_FILE_NAMES: &[&str] = &["license", "licence", "copying", "notice"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Job {
@@ -1532,23 +1532,24 @@ fn is_skipped_dotfile(path: &str) -> bool {
         && path.rsplit_once('/').is_none_or(|(folder, _)| is_safe_relative_path(folder))
 }
 
-/// A file for people: Markdown, or a licence by its usual name. No job needs one, and its text may
-/// well have words that `is_safe_file_content` refuses. Any other text file (`.txt`, `.json`, a name
-/// without an ending) is sent, and so it is checked.
+/// A file for people: Markdown, a README, or a licence by its usual name, in capitals or not. No job
+/// needs one, and its text may well have words that `is_safe_file_content` refuses. Any other file
+/// (`notes.txt`, `data.json`, `README.toml`) is sent, and so it is checked.
 fn is_documentation(path: &str) -> bool {
     if !is_safe_relative_path(path) {
         return false;
     }
-    let name = file_name(path);
-    if name.to_ascii_lowercase().ends_with(".md") {
+    let name = file_name(path).to_ascii_lowercase();
+    if name.ends_with(".md") || name == "copying.lesser" {
         return true;
     }
-    let name = name.strip_suffix(".txt").unwrap_or(name);
-    LICENCE_FILE_NAMES.iter().filter_map(|licence| name.strip_prefix(licence)).any(|rest| {
-        // `LICENSE-APACHE-2.0` ends in a version, `LICENSE-check.rs` in what makes it something else.
-        let version_or_none = rest.rsplit_once('.').is_none_or(|(_, end)| end.chars().all(|c| c.is_ascii_digit()));
-        rest.is_empty() || (rest.starts_with('-') && version_or_none)
-    })
+    let name = [".txt", ".rst"].iter().find_map(|ending| name.strip_suffix(ending)).unwrap_or(&name);
+    name == "readme"
+        || LICENCE_FILE_NAMES.iter().filter_map(|licence| name.strip_prefix(licence)).any(|rest| {
+            // `license-apache-2.0` ends in a version, `license-check.rs` in what makes it something else.
+            let version_or_none = rest.rsplit_once('.').is_none_or(|(_, end)| end.chars().all(|c| c.is_ascii_digit()));
+            rest.is_empty() || (rest.starts_with('-') && version_or_none)
+        })
 }
 
 fn is_manifest(path: &str) -> bool {
@@ -2530,13 +2531,21 @@ Caused by: Failed to connect to crates.io API
         let documentation = [
             "README.md",
             "readme.MD",
+            "README",
+            "Readme",
+            "README.txt",
+            "docs/readme.rst",
             "CONTINUE-LOCALLY.md",
             "docs/notes.md",
             "LICENSE",
             "LICENSE-MIT",
             "LICENSE-APACHE-2.0",
             "LICENCE.txt",
+            "License",
+            "license.txt",
+            "license-mit",
             "COPYING",
+            "COPYING.LESSER",
             "contracts/token/NOTICE",
         ];
         // Left out whatever it says, so the job is the same with and without it.
@@ -2550,8 +2559,14 @@ Caused by: Failed to connect to crates.io API
             "build.rs",
             "notes.txt",
             "data.json",
-            "README",
+            "README.rs",
+            "readme.rs",
+            "README.toml",
+            "README.json",
             "README.md.rs",
+            "README.txt.rs",
+            "README-build",
+            "notes.rst",
             "md",
             "src/md.rs",
             "LICENSE.rs",
@@ -2559,6 +2574,9 @@ Caused by: Failed to connect to crates.io API
             "LICENSES",
             "LICENSE.toml",
             "license.rs",
+            "license-mit.rs",
+            "LICENSE-MIT.toml",
+            "COPYING.LESSER.rs",
         ] {
             let error = prepare_with(&[path], text).expect_err(path);
             assert!(error.contains(&format!("Change or remove {path} and try again.")), "{error}");
