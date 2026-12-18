@@ -28,7 +28,8 @@ const KEPT_DOTFILES = ['.gitignore', '.gitattributes', '.editorconfig'];
 // dot, so `a/.git/config` gives `a/.git/`. '' for a path that may come in. The path is the one in
 // the workspace, after a common top folder was removed.
 function leftOutPart(path) {
-  const parts = String(path || '').split('/');
+  // A workspace trims its paths, so " .env" would come in as .env.
+  const parts = String(path || '').trim().split('/');
   const at = parts.findIndex((part) => part.startsWith('.'));
   if (at === -1) return '';
   const isFile = at === parts.length - 1;
@@ -42,6 +43,13 @@ function leftOutMessage(leftOut) {
   if (!names.length) return '';
   return `Left out: ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}.`
     + ` Of the names that start with a dot, only ${KEPT_DOTFILES.slice(0, -1).join(', ')} and ${KEPT_DOTFILES.at(-1)} can be used here.`;
+}
+
+// The path of a file in a folder the user chose or dropped, with a name for that folder that any
+// path may have. The folder itself is stripped from the paths later, so "My project" is fine.
+function pathInChosenFolder(path) {
+  const [folder, ...rest] = path.split('/');
+  return [folder.replace(/[^A-Za-z0-9._-]/g, '-'), ...rest].join('/');
 }
 
 // The files of a ZIP (path -> bytes, as fflate gives them) as a workspace, without a common top
@@ -64,7 +72,7 @@ function workspaceFilesFromZip(unzipped) {
   const leftOut = [];
   entries.forEach(({ path, content }) => {
     const inside = path.startsWith(root);
-    const inner = inside ? path.slice(root.length) : path;
+    const inner = (inside ? path.slice(root.length) : path).trim();
     const part = leftOutPart(inner);
     if (part) leftOut.push(part);
     else if (content === null) notText.push(path);
@@ -134,6 +142,6 @@ function projectFromImportedFiles(imported, template, mainPath) {
 
 if (typeof module !== 'undefined') {
   module.exports = {
-    textFromBytes, skippedFilesMessage, KEPT_DOTFILES, leftOutPart, leftOutMessage, workspaceFilesFromZip, nameForImportedPath, nameForImportedUrl, modulesOfRustFile, projectFromImportedFiles,
+    textFromBytes, skippedFilesMessage, KEPT_DOTFILES, leftOutPart, leftOutMessage, pathInChosenFolder, workspaceFilesFromZip, nameForImportedPath, nameForImportedUrl, modulesOfRustFile, projectFromImportedFiles,
   };
 }
