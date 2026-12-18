@@ -145,6 +145,12 @@ const DEPENDENCY_TABLES: &[&str] = &[
 /// File names a project may not contain: they would choose the toolchain the sandbox runs.
 const FORBIDDEN_FILE_NAMES: &[&str] = &["rust-toolchain", "rust-toolchain.toml"];
 
+/// Dotfiles that projects commonly have and no job reads: they are left out of the job instead
+/// of failing it. Any other name that starts with a dot is refused, since such files can change
+/// what a tool does (`.cargo/config.toml`). `KEPT_DOTFILES` in frontend/js/workspace-import.js
+/// is the same list.
+const SKIPPED_DOTFILES: &[&str] = &[".gitignore", ".gitattributes", ".editorconfig"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Job {
     Build,
@@ -715,18 +721,25 @@ impl Project {
             if filename == "Cargo.toml" || filename == "Cargo.lock" || filename.ends_with("/Cargo.lock") {
                 continue;
             }
-            let content = &files_map[&filename];
-            if !is_safe_file_content(content) {
-                return Err(format!("Unsafe content detected in file: {}", filename));
+            if is_skipped_dotfile(&filename) {
+                continue;
             }
             let target_path = legacy_workspace_path(&filename, &files_map);
             if !is_safe_relative_path(&target_path) {
-                return Err(format!("Invalid filename: {}", target_path));
+                return Err(format!(
+                    "Invalid filename: {target_path}\nRemove {target_path} from the workspace and try again."
+                ));
             }
             if is_forbidden_file(&target_path) {
                 return Err(format!(
-                    "{} is not supported here: the playground always uses its own Rust toolchain.",
-                    target_path
+                    "{target_path} is not supported here: the playground always uses its own Rust toolchain.\n\
+                     Remove {target_path} from the workspace and try again."
+                ));
+            }
+            let content = &files_map[&filename];
+            if !is_safe_file_content(content) {
+                return Err(format!(
+                    "Unsafe content detected in file: {filename}\nChange or remove {filename} and try again."
                 ));
             }
             if is_manifest(&target_path) {
@@ -1507,6 +1520,12 @@ fn file_name(path: &str) -> &str {
 
 fn is_forbidden_file(path: &str) -> bool {
     FORBIDDEN_FILE_NAMES.contains(&file_name(path))
+}
+
+/// One of SKIPPED_DOTFILES, at the top or in a folder that a project may have.
+fn is_skipped_dotfile(path: &str) -> bool {
+    SKIPPED_DOTFILES.contains(&file_name(path))
+        && path.rsplit_once('/').is_none_or(|(folder, _)| is_safe_relative_path(folder))
 }
 
 fn is_manifest(path: &str) -> bool {
@@ -2407,6 +2426,80 @@ Caused by: Failed to connect to crates.io API
         for good in ["src/lib.rs", "Cargo.toml", "member/Cargo.toml", "src/a_b-c.rs"] {
             assert!(is_safe_relative_path(good), "{good} is fine");
         }
+    }
+
+    /// The template with `extra` files, prepared as the routes and MCP do it.
+    fn prepare_with(extra: &[&str], content: &str) -> Result<Project, String> {
+        let lib = include_str!("../frontend/templates/lib.rs");
+        let mut files = project_files(include_str!("../frontend/templates/Cargo.toml"));
+        files.insert("src/lib.rs".to_string(), lib.to_string());
+        for path in extra {
+            files.insert(path.to_string(), content.to_string());
+        }
+        Project::prepare(lib, Some(files))
+    }
+
+    #[test]
+    fn git_and_editor_files_are_left_out_of_a_job() {
+        let names = |project: &Project| {
+            [project.tar().unwrap(), project.manifests_tar().unwrap()]
+                .iter()
+                .map(|tar| tar_entries(tar).into_iter().map(|(name, _, _)| name).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let plain = prepare_with(&[], "").unwrap();
+        let extra = [
+            ".gitignore",
+            ".gitattributes",
+            ".editorconfig",
+            "src/.gitignore",
+            "contracts/token/.gitattributes",
+            "contracts/token/.editorconfig",
+        ];
+        // "/bin/" is a usual line in a .gitignore, and no other file may contain it.
+        let project = prepare_with(&extra, "/target\n/bin/\n").expect("the project is accepted");
+        assert_eq!(project.files, plain.files);
+        assert_eq!(names(&project), names(&plain));
+        // What the server sends to the gate passes there; the gate itself takes no dotfile.
+        Project::from_gate_request(project.files.clone(), "ExampleContract").expect("the gate accepts it");
+        for path in extra {
+            let mut files = project.files.clone();
+            files.push((path.to_string(), "/target\n".to_string()));
+            assert!(Project::from_gate_request(files, "ExampleContract").is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn other_dotfiles_are_refused_by_name_with_what_to_do() {
+        for path in [
+            ".env",
+            ".gitmodules",
+            ".gitignore.bak",
+            ".GITIGNORE",
+            ".cargo/config.toml",
+            "a/.cargo/config.toml",
+            ".git/config",
+            "a/.git/config",
+            ".gitignore/config.toml",
+            // Not a way into a folder that is refused.
+            ".cargo/.gitignore",
+            "a/.cargo/.gitignore",
+            "../.gitignore",
+            "/.gitignore",
+            "src//.gitignore",
+            "src/../.gitignore",
+            "src\\.gitignore",
+        ] {
+            // Whatever is in the file, the name is what's wrong with it.
+            for content in ["x", "/bin/sh"] {
+                let error = prepare_with(&[path], content).expect_err(path);
+                assert!(error.contains(&format!("Remove {path} from the workspace and try again.")), "{error}");
+            }
+        }
+        let error = prepare_with(&["rust-toolchain.toml"], "x").unwrap_err();
+        assert!(error.contains("Remove rust-toolchain.toml from the workspace"), "{error}");
+        let error = prepare_with(&["notes.md"], "/bin/sh").unwrap_err();
+        assert!(error.contains("Change or remove notes.md and try again."), "{error}");
     }
 
     #[test]

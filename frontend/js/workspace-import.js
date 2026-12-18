@@ -19,6 +19,61 @@ function skippedFilesMessage(paths) {
     : `${paths.length} files aren't text files, so they weren't added: ${paths.slice(0, 3).join(', ')}${paths.length > 3 ? '…' : ''}.${hint}`;
 }
 
+// Dotfiles a project keeps in its workspace, for export and publishing. The server leaves them out
+// of its jobs and refuses a job with any other name that starts with a dot, so those don't come
+// into a workspace. SKIPPED_DOTFILES in src/docker.rs is the same list.
+const KEPT_DOTFILES = ['.gitignore', '.gitattributes', '.editorconfig'];
+
+// What keeps `path` out of a workspace: its first file or folder with a name that starts with a
+// dot, so `a/.git/config` gives `a/.git/`. '' for a path that may come in. The path is the one in
+// the workspace, after a common top folder was removed.
+function leftOutPart(path) {
+  const parts = String(path || '').split('/');
+  const at = parts.findIndex((part) => part.startsWith('.'));
+  if (at === -1) return '';
+  const isFile = at === parts.length - 1;
+  if (isFile && KEPT_DOTFILES.includes(parts[at])) return '';
+  return `${parts.slice(0, at + 1).join('/')}${isFile ? '' : '/'}`;
+}
+
+// What to tell the user about them. Nobody misses a .DS_Store.
+function leftOutMessage(leftOut) {
+  const names = [...new Set(leftOut)].filter((name) => name && !/(^|\/)\.DS_Store$/.test(name)).sort();
+  if (!names.length) return '';
+  return `Left out: ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}.`
+    + ` Of the names that start with a dot, only ${KEPT_DOTFILES.slice(0, -1).join(', ')} and ${KEPT_DOTFILES.at(-1)} can be used here.`;
+}
+
+// The files of a ZIP (path -> bytes, as fflate gives them) as a workspace, without a common top
+// folder. `notText` and `leftOut` are what didn't come along.
+function workspaceFilesFromZip(unzipped) {
+  const entries = Object.entries(unzipped)
+    .map(([path, bytes]) => ({ path: path.replace(/\\/g, '/'), bytes }))
+    .filter(({ path }) => path && !path.endsWith('/') && !path.startsWith('__MACOSX') && !/(^|\/)Cargo\.lock$/.test(path))
+    .map(({ path, bytes }) => ({ path, content: textFromBytes(bytes) }));
+
+  // A dotfile beside the project's folder doesn't make that folder any less the top one.
+  const texts = entries.filter(({ content }) => content !== null).map(({ path }) => path);
+  const visible = texts.filter((path) => !path.startsWith('.'));
+  const candidates = visible.length ? visible : texts;
+  const top = `${(candidates[0] || '').split('/')[0]}/`;
+  const root = candidates.length && candidates.every((path) => path.startsWith(top)) ? top : '';
+
+  const files = {};
+  const notText = [];
+  const leftOut = [];
+  entries.forEach(({ path, content }) => {
+    const inside = path.startsWith(root);
+    const inner = inside ? path.slice(root.length) : path;
+    const part = leftOutPart(inner);
+    if (part) leftOut.push(part);
+    else if (content === null) notText.push(path);
+    // The project's own file wins over one of the same name beside its folder.
+    else if (inside || files[inner] === undefined) files[inner] = content;
+  });
+  return { files, notText, leftOut };
+}
+
 // A workspace name for a file or folder: `increment/src/lib.rs` is "increment".
 function nameForImportedPath(path) {
   const parts = String(path || '').split('/').filter(Boolean);
@@ -79,6 +134,6 @@ function projectFromImportedFiles(imported, template, mainPath) {
 
 if (typeof module !== 'undefined') {
   module.exports = {
-    textFromBytes, skippedFilesMessage, nameForImportedPath, nameForImportedUrl, modulesOfRustFile, projectFromImportedFiles,
+    textFromBytes, skippedFilesMessage, KEPT_DOTFILES, leftOutPart, leftOutMessage, workspaceFilesFromZip, nameForImportedPath, nameForImportedUrl, modulesOfRustFile, projectFromImportedFiles,
   };
 }

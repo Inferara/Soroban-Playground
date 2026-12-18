@@ -38,6 +38,12 @@ The file panel supports:
 
 File paths are normalized to use `/`. Paths cannot be empty, cannot include `.` or `..` segments, and must use supported filename characters.
 
+### Files that start with a dot
+
+A workspace can have a `.gitignore`, `.gitattributes` and `.editorconfig`, at the top or in a folder. They stay in the workspace, so a ZIP export and a publish to GitHub keep them, and they are left out of builds, tests and Scout audits, which don't use them.
+
+Other names that start with a dot, such as `.env`, `.cargo/` or `.github/`, can't be used here. An import leaves them out and says so, whether it is a ZIP, a folder, single files or a GitHub repository. If a workspace has one anyway, builds, tests and audits stop and name it: remove it and try again.
+
 ## Replace or merge files
 
 Uploading files, folders, GitHub paths, or ZIPs can merge files into the active workspace or create a new workspace depending on the flow you choose. Check the file tree after import to make sure `Cargo.toml` and `src/lib.rs` are at the expected level.

@@ -209,6 +209,48 @@ test("an existing repository's own .gitignore is never replaced by ours", async 
   assert.deepEqual(tree.map((e) => e.path), ['src/lib.rs']);
 });
 
+test("after an export and an import, our files still don't replace an existing repository's", async () => {
+  const existing = { mode: 'existing', fullName: 'acme/vault' };
+  const imported = exportedProjectFiles(files, { withNote: true });
+  assert.deepEqual(planGithubPublish(imported, existing).paths, ['Cargo.toml', 'src/lib.rs']);
+  const withCrlf = Object.fromEntries(Object.entries(imported).map(([path, text]) => [path, text.replace(/\n/g, '\r\n')]));
+  assert.deepEqual(planGithubPublish(withCrlf, existing).paths, ['Cargo.toml', 'src/lib.rs']);
+  // A new repository gets the same as without the round trip, with one .gitignore.
+  assert.deepEqual(planGithubPublish(imported, { mode: 'new', name: 'v' }), planGithubPublish(files, { mode: 'new', name: 'v' }));
+
+  // One changed line makes them the person's own, and they are sent as they are.
+  const changed = {
+    ...imported,
+    '.gitignore': `${imported['.gitignore']}/notes\n`,
+    'CONTINUE-LOCALLY.md': `${imported['CONTINUE-LOCALLY.md']}Mine.\n`,
+  };
+  for (const target of [existing, { mode: 'new', name: 'v' }]) {
+    const plan = planGithubPublish(changed, target);
+    assert.deepEqual(plan.paths, ['.gitignore', 'CONTINUE-LOCALLY.md', 'Cargo.toml', 'src/lib.rs']);
+    assert.equal(plan.files['.gitignore'], changed['.gitignore']);
+  }
+  // The same file in a folder is nobody's export.
+  assert.ok(planGithubPublish({ ...files, 'a/.gitignore': imported['.gitignore'] }, existing).paths.includes('a/.gitignore'));
+  // A second ZIP has the person's own files, or ours once.
+  assert.equal(exportedProjectFiles(changed, { withNote: true })['.gitignore'], changed['.gitignore']);
+  assert.deepEqual(exportedProjectFiles(imported, { withNote: true }), imported);
+});
+
+test("a publish never deletes or moves what the workspace doesn't have", async () => {
+  // An import leaves out .github/, .env.example and the like, so the workspace lacks them.
+  const github = fakeGithub();
+  await publishWorkspaceToGithub({
+    token: TOKEN, files, target: { mode: 'existing', fullName: 'acme/vault' }, fetchImpl: github.fetchImpl,
+  });
+  const { body } = github.calls.find((c) => c.url.endsWith('/git/trees'));
+  // On top of the repository's own tree, every entry adds or changes a file (a null sha deletes one).
+  assert.equal(body.base_tree, 'base-tree');
+  assert.deepEqual(body.tree.map((entry) => entry.path), Object.keys(files));
+  assert.ok(body.tree.every((entry) => /^blob-/.test(entry.sha)));
+  const commit = github.calls.find((c) => c.method === 'POST' && c.url.endsWith('/git/commits')).body;
+  assert.deepEqual(commit.parents, ['parent-sha']);
+});
+
 test('.github/ is held back unless the user asked for it, and the plan is what gets sent', async () => {
   const withWorkflow = { ...files, '.github/workflows/ci.yml': 'on: push\n', '.githubish': 'x' };
   const plan = planGithubPublish(withWorkflow, { mode: 'existing', fullName: 'acme/vault' });

@@ -9,6 +9,10 @@ Make sure your workspace contains `src/lib.rs` or `lib.rs`. SoroPG uses those pa
 
 If you imported from GitHub or ZIP, check whether the project was nested inside an extra folder.
 
+## "Invalid filename"
+
+Builds, tests and Scout audits don't accept files and folders that start with a dot, except `.gitignore`, `.gitattributes` and `.editorconfig`, which they leave out. Names can have letters, digits, `.`, `_` and `-`, and can't start with `-`. Remove or rename the file the message names and try again.
+
 ## Build or test takes a long time
 
 The sandbox may be compiling Rust dependencies. Wait for the console output to finish. Repeated builds are usually faster because the server uses a shared Cargo cache volume.

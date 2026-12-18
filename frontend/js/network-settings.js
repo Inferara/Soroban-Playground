@@ -460,6 +460,7 @@ function fileEntriesToWorkspaceFiles(fileEntries) {
 }
 
 function shouldImportWorkspaceFile(path) {
+  if (leftOutPart(path)) return false;
   const normalizedPath = normalizeFilePath(path);
   return normalizedPath !== 'Cargo.lock' && !normalizedPath.endsWith('/Cargo.lock');
 }
@@ -494,9 +495,15 @@ async function readFileSelection(fileList) {
   const entries = [];
   for (const file of Array.from(fileList || [])) {
     if (!file) continue;
-    const filePath = normalizeFilePath(file.webkitRelativePath || file.name);
+    const path = file.webkitRelativePath || file.name;
+    // A file that won't be imported isn't read: a .git folder can be large. The chosen folder's own
+    // name doesn't count, it isn't part of the project.
+    if (leftOutPart(file.webkitRelativePath ? path.split('/').slice(1).join('/') : path)) {
+      entries.push({ path, content: null, leftOut: true });
+      continue;
+    }
     entries.push({
-      path: filePath,
+      path: normalizeFilePath(path),
       content: await readTextFile(file),
     });
   }
@@ -526,7 +533,13 @@ function readAllDirectoryEntries(reader) {
   });
 }
 
-async function readDroppedEntry(entry, prefix = '') {
+async function readDroppedEntry(entry, prefix = '', isProjectFolder = false) {
+  // As in readFileSelection, what won't be imported isn't read.
+  const name = entry.isDirectory ? `${entry.name}/` : entry.name;
+  if (!isProjectFolder && leftOutPart(name)) {
+    return [{ path: `${prefix}${name}`, content: null, leftOut: true }];
+  }
+
   if (entry.isFile) {
     const file = await readEntryFile(entry);
     return [{
@@ -556,7 +569,8 @@ async function collectDroppedWorkspaceFiles(dataTransfer) {
   if (itemEntries.length) {
     let collected = [];
     for (const entry of itemEntries) {
-      collected = collected.concat(await readDroppedEntry(entry));
+      const isProjectFolder = itemEntries.length === 1 && entry.isDirectory;
+      collected = collected.concat(await readDroppedEntry(entry, '', isProjectFolder));
     }
     return stripCommonLeadingDirectory(collected);
   }
@@ -566,7 +580,10 @@ async function collectDroppedWorkspaceFiles(dataTransfer) {
 
 async function importFileEntriesIntoActiveWorkspace(fileEntries) {
   const entries = stripCommonLeadingDirectory(fileEntries);
-  const skipped = skippedFilesMessage(entries.filter((entry) => entry.content === null).map((entry) => entry.path));
+  const skipped = [
+    skippedFilesMessage(entries.filter((entry) => entry.content === null && !entry.leftOut).map((entry) => entry.path)),
+    leftOutMessage(entries.filter((entry) => entry.leftOut).map((entry) => leftOutPart(entry.path) || entry.path)),
+  ].filter(Boolean).join(' ');
   const workspaceFiles = fileEntriesToWorkspaceFiles(entries);
   if (skipped && !Object.keys(workspaceFiles).length) {
     throw new Error(skipped);
@@ -616,43 +633,16 @@ async function uploadWorkspaceZip(file) {
   const buffer = await file.arrayBuffer();
   const unzipped = window.fflate.unzipSync(new Uint8Array(buffer));
 
-  const importedFiles = {};
-  const skipped = [];
-  Object.entries(unzipped).forEach(([path, data]) => {
-    // Skip directories (empty entries ending with /) and hidden/system files
-    if (path.endsWith('/') || path.startsWith('__MACOSX') || path.startsWith('.')) return;
-    if (!shouldImportWorkspaceFile(path)) return;
-
-    // Strip a single common root directory prefix if every entry shares one
-    let cleanPath = path;
-    const content = textFromBytes(data);
-    if (content === null) {
-      skipped.push(path);
-      return;
-    }
-    importedFiles[cleanPath] = content;
-  });
+  const { files: importedFiles, notText, leftOut } = workspaceFilesFromZip(unzipped);
+  const skipped = [skippedFilesMessage(notText), leftOutMessage(leftOut)].filter(Boolean).join(' ');
 
   if (!Object.keys(importedFiles).length) {
-    throw new Error('The ZIP file contained no usable files.');
+    throw new Error(`The ZIP file contained no usable files. ${skipped}`.trim());
   }
 
-  // Strip common root folder prefix if all files share one
-  const paths = Object.keys(importedFiles);
-  const firstSegments = paths.map((p) => p.split('/')[0]);
-  const commonRoot = firstSegments.every((s) => s === firstSegments[0]) && paths.every((p) => p.includes('/'))
-    ? firstSegments[0] + '/'
-    : null;
-
-  const finalFiles = {};
-  paths.forEach((p) => {
-    const key = commonRoot ? p.slice(commonRoot.length) : p;
-    if (key) finalFiles[key] = importedFiles[p];
-  });
-
   const name = file.name.replace(/\.zip$/i, '') || 'Imported Workspace';
-  await createWorkspace(name, finalFiles, { type: 'zip' });
-  setWorkspaceStatus(`Imported "${name}" from ZIP (${Object.keys(finalFiles).length} files). ${skippedFilesMessage(skipped)}`.trim());
+  await createWorkspace(name, importedFiles, { type: 'zip' });
+  setWorkspaceStatus(`Imported "${name}" from ZIP (${Object.keys(importedFiles).length} files). ${skipped}`.trim());
 }
 
 function encodeGithubContentPath(path) {
@@ -709,7 +699,8 @@ function parseGithubWorkspaceUrl(url) {
   }
 }
 
-async function fetchGithubWorkspaceFiles(owner, repo, ref, rootPath = '') {
+// What isn't imported because of its name goes into `leftOut`.
+async function fetchGithubWorkspaceFiles(owner, repo, ref, rootPath = '', leftOut = []) {
   const workspaceFiles = {};
 
   async function walk(currentPath) {
@@ -718,10 +709,13 @@ async function fetchGithubWorkspaceFiles(owner, repo, ref, rootPath = '') {
 
     if (Array.isArray(payload)) {
       for (const item of payload) {
-        if (item.type === 'dir') {
+        const relativePath = rootPath ? item.path.slice(rootPath.length).replace(/^\/+/, '') : item.path;
+        const leftOutItem = leftOutPart(item.type === 'dir' ? `${relativePath}/` : relativePath);
+        if (leftOutItem) {
+          leftOut.push(leftOutItem);
+        } else if (item.type === 'dir') {
           await walk(item.path);
         } else if (item.type === 'file' && item.download_url) {
-          const relativePath = rootPath ? item.path.slice(rootPath.length).replace(/^\/+/, '') : item.path;
           if (!shouldImportWorkspaceFile(relativePath || item.name)) continue;
           const content = await fetchGithubFileText(item.download_url);
           if (content !== null) workspaceFiles[normalizeFilePath(relativePath || item.name)] = content;
@@ -734,6 +728,7 @@ async function fetchGithubWorkspaceFiles(owner, repo, ref, rootPath = '') {
       const relativePath = rootPath
         ? currentPath.slice(rootPath.length).replace(/^\/+/, '')
         : currentPath || payload.name;
+      if (leftOutPart(relativePath || payload.name)) leftOut.push(relativePath || payload.name);
       if (!shouldImportWorkspaceFile(relativePath || payload.name)) return;
       const content = await fetchGithubFileText(payload.download_url);
       if (content === null) return;
@@ -773,7 +768,8 @@ async function loadWorkspaceFromGithub(url, options = {}) {
   const repoInfo = await fetchGithubApiJson(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`);
   const ref = parsed.ref || repoInfo.default_branch;
   const workspaceName = deriveWorkspaceNameFromPath(parsed.path || repoInfo.name, repoInfo.name);
-  let importedFiles = await fetchGithubWorkspaceFiles(parsed.owner, parsed.repo, ref, parsed.path || '');
+  const leftOut = [];
+  let importedFiles = await fetchGithubWorkspaceFiles(parsed.owner, parsed.repo, ref, parsed.path || '', leftOut);
   const source = {
     type: 'github',
     url,
@@ -784,7 +780,7 @@ async function loadWorkspaceFromGithub(url, options = {}) {
   };
 
   if (!Object.keys(importedFiles).length) {
-    throw new Error('No files were found in that GitHub location.');
+    throw new Error(`No files were found in that GitHub location. ${leftOutMessage(leftOut)}`.trim());
   }
 
   if (!importedFiles['Cargo.toml']) {
@@ -806,7 +802,7 @@ async function loadWorkspaceFromGithub(url, options = {}) {
     await createWorkspace(workspaceName, importedFiles, source);
   }
 
-  setWorkspaceStatus(`Imported ${Object.keys(importedFiles).length} file(s) from GitHub.`);
+  setWorkspaceStatus(`Imported ${Object.keys(importedFiles).length} file(s) from GitHub. ${leftOutMessage(leftOut)}`.trim());
 }
 
 async function loadWorkspaceFromUrl(url, options = {}) {

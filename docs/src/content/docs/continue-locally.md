@@ -18,8 +18,8 @@ You have two ways, both in the **Files** panel of a workspace:
   existing one. Before anything is sent, it lists the files and where they go, and you confirm.
   Files the workspace doesn't have stay as they are in an existing repository, and nothing is
   force-pushed. A new repository also gets a `.gitignore` for build output; an existing
-  repository keeps its own. Files under `.github/` (such as GitHub Actions workflows) are left
-  out unless you tick them separately.
+  repository keeps its own, unless your workspace has one you wrote or changed. Files under
+  `.github/` (such as GitHub Actions workflows) are left out unless you tick them separately.
 
 ### The GitHub token
 
