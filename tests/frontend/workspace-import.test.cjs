@@ -38,6 +38,7 @@ test('of the dotfiles, only the ones the server knows come in', () => {
   assert.equal(leftOutPart('.git/'), '.git/');
   assert.equal(leftOutPart('.cargo/.gitignore'), '.cargo/');
   assert.equal(leftOutPart('.gitignore/x'), '.gitignore/');
+  assert.equal(leftOutPart(' .env'), '.env', 'a workspace trims its paths');
 });
 
 test('what was left out is said once', () => {

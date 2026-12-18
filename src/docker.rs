@@ -151,6 +151,9 @@ const FORBIDDEN_FILE_NAMES: &[&str] = &["rust-toolchain", "rust-toolchain.toml"]
 /// is the same list.
 const SKIPPED_DOTFILES: &[&str] = &[".gitignore", ".gitattributes", ".editorconfig"];
 
+/// How the name of a licence file starts (`LICENSE`, `LICENSE-MIT`, `NOTICE.txt`).
+const LICENCE_FILE_NAMES: &[&str] = &["LICENSE", "LICENCE", "COPYING", "NOTICE"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Job {
     Build,
@@ -721,7 +724,8 @@ impl Project {
             if filename == "Cargo.toml" || filename == "Cargo.lock" || filename.ends_with("/Cargo.lock") {
                 continue;
             }
-            if is_skipped_dotfile(&filename) {
+            // What isn't checked isn't sent: these stay out of the job, not just out of the checks.
+            if is_skipped_dotfile(&filename) || is_documentation(&filename) {
                 continue;
             }
             let target_path = legacy_workspace_path(&filename, &files_map);
@@ -1526,6 +1530,25 @@ fn is_forbidden_file(path: &str) -> bool {
 fn is_skipped_dotfile(path: &str) -> bool {
     SKIPPED_DOTFILES.contains(&file_name(path))
         && path.rsplit_once('/').is_none_or(|(folder, _)| is_safe_relative_path(folder))
+}
+
+/// A file for people: Markdown, or a licence by its usual name. No job needs one, and its text may
+/// well have words that `is_safe_file_content` refuses. Any other text file (`.txt`, `.json`, a name
+/// without an ending) is sent, and so it is checked.
+fn is_documentation(path: &str) -> bool {
+    if !is_safe_relative_path(path) {
+        return false;
+    }
+    let name = file_name(path);
+    if name.to_ascii_lowercase().ends_with(".md") {
+        return true;
+    }
+    let name = name.strip_suffix(".txt").unwrap_or(name);
+    LICENCE_FILE_NAMES.iter().filter_map(|licence| name.strip_prefix(licence)).any(|rest| {
+        // `LICENSE-APACHE-2.0` ends in a version, `LICENSE-check.rs` in what makes it something else.
+        let version_or_none = rest.rsplit_once('.').is_none_or(|(_, end)| end.chars().all(|c| c.is_ascii_digit()));
+        rest.is_empty() || (rest.starts_with('-') && version_or_none)
+    })
 }
 
 fn is_manifest(path: &str) -> bool {
@@ -2498,8 +2521,57 @@ Caused by: Failed to connect to crates.io API
         }
         let error = prepare_with(&["rust-toolchain.toml"], "x").unwrap_err();
         assert!(error.contains("Remove rust-toolchain.toml from the workspace"), "{error}");
-        let error = prepare_with(&["notes.md"], "/bin/sh").unwrap_err();
-        assert!(error.contains("Change or remove notes.md and try again."), "{error}");
+    }
+
+    #[test]
+    fn documentation_is_left_out_of_a_job_and_everything_else_is_checked() {
+        let text = "Without this flag the math is unsafe.\n";
+        let plain = prepare_with(&[], "").unwrap();
+        let documentation = [
+            "README.md",
+            "readme.MD",
+            "CONTINUE-LOCALLY.md",
+            "docs/notes.md",
+            "LICENSE",
+            "LICENSE-MIT",
+            "LICENSE-APACHE-2.0",
+            "LICENCE.txt",
+            "COPYING",
+            "contracts/token/NOTICE",
+        ];
+        // Left out whatever it says, so the job is the same with and without it.
+        for content in [text, "harmless"] {
+            let project = prepare_with(&documentation, content).expect("the project is accepted");
+            assert_eq!(project.files, plain.files);
+        }
+
+        for path in [
+            "src/extra.rs",
+            "build.rs",
+            "notes.txt",
+            "data.json",
+            "README",
+            "README.md.rs",
+            "md",
+            "src/md.rs",
+            "LICENSE.rs",
+            "LICENSE-check.rs",
+            "LICENSES",
+            "LICENSE.toml",
+            "license.rs",
+        ] {
+            let error = prepare_with(&[path], text).expect_err(path);
+            assert!(error.contains(&format!("Change or remove {path} and try again.")), "{error}");
+            let sent = prepare_with(&[path], "harmless").expect(path);
+            assert!(sent.files.iter().any(|(sent, _)| sent == path), "{path} is checked, so it is sent");
+        }
+        let member = format!("# {text}[package]\nname = \"member\"\n");
+        assert!(prepare_with(&["member/Cargo.toml"], &member).is_err());
+        // Not a way around the rule for names.
+        for path in [".cargo/README.md", "a/.git/LICENSE", ".notes.md", ".md", "../README.md", "a//README.md"] {
+            let error = prepare_with(&[path], text).expect_err(path);
+            assert!(error.contains(&format!("Remove {path} from the workspace")), "{error}");
+        }
     }
 
     #[test]
