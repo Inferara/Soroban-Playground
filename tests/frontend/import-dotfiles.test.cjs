@@ -12,7 +12,7 @@ const PROJECT = {
   'Cargo.toml': '[package]\n', 'src/lib.rs': 'x', '.gitignore': '/target\n/bin/\n', '.gitattributes': '* text=auto\n',
   '.editorconfig': 'root = true\n', 'src/.gitignore': '*.bk\n', '.env': 'SECRET=1\n', '.env.example': 'SECRET=\n',
   '.cargo/config.toml': '[build]\n', 'a/.cargo/config.toml': '[build]\n', '.github/workflows/ci.yml': 'on: push\n',
-  '.git/refs/heads/a branch': 'ref\n', '.DS_Store': 'x',
+  '.git/refs/heads/a branch': 'ref\n', '.DS_Store': 'x', ' .netrc': 'SECRET=1\n',
 };
 const WORKSPACE = ['Cargo.toml', 'src/lib.rs', '.gitignore', '.gitattributes', '.editorconfig', 'src/.gitignore'].sort();
 
@@ -65,7 +65,7 @@ function check(result) {
 }
 
 test('a chosen folder', async () => {
-  for (const folder of ['project', '.project']) {
+  for (const folder of ['project', '.project', 'My project (1)', 'проект']) {
     read.length = 0;
     const { context, result } = page();
     await context.importFileEntriesIntoActiveWorkspace(await context.readFileSelection(picked(folder)));
@@ -75,8 +75,8 @@ test('a chosen folder', async () => {
 });
 
 test('a dropped folder, or what is in it', async () => {
-  const inFolder = Object.fromEntries(Object.entries(PROJECT).map(([name, content]) => [`project/${name}`, content]));
-  for (const entries of [dropped(inFolder), dropped(PROJECT)]) {
+  const inFolder = (folder) => Object.fromEntries(Object.entries(PROJECT).map(([name, content]) => [`${folder}/${name}`, content]));
+  for (const entries of [dropped(inFolder('project')), dropped(inFolder('My project (1)')), dropped(PROJECT)]) {
     const { context, result } = page();
     await context.importFileEntriesIntoActiveWorkspace(await context.collectDroppedWorkspaceFiles(drop(entries)));
     check(result);

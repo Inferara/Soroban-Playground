@@ -44,6 +44,10 @@ A workspace can have a `.gitignore`, `.gitattributes` and `.editorconfig`, at th
 
 Other names that start with a dot, such as `.env`, `.cargo/` or `.github/`, can't be used here. An import leaves them out and says so, whether it is a ZIP, a folder, single files or a GitHub repository. If a workspace has one anyway, builds, tests and audits stop and name it: remove it and try again.
 
+### README, licence and other documentation
+
+Markdown files (`.md`), a `README` (also `.txt` or `.rst`) and licence files (`LICENSE`, `COPYING`, `COPYING.LESSER`, `NOTICE`, also as `LICENSE-MIT` or `license.txt`) stay in the workspace and go into the ZIP and to GitHub, but they are left out of builds, tests and Scout audits. Code can't read them there.
+
 ## Replace or merge files
 
 Uploading files, folders, GitHub paths, or ZIPs can merge files into the active workspace or create a new workspace depending on the flow you choose. Check the file tree after import to make sure `Cargo.toml` and `src/lib.rs` are at the expected level.

@@ -196,14 +196,17 @@ async fn sandbox_builds_tests_and_audits_both_templates() {
     cleanup(&config).await;
 }
 
-/// A project exported from the IDE and imported again has a .gitignore, and the note the ZIP adds.
-/// Prepared as the server does it, every job runs on it as it does without them.
+/// A project exported from the IDE and imported again has a .gitignore, and the note the ZIP adds;
+/// one from GitHub has a README and a licence, which its Cargo.toml may name. The server leaves them
+/// out, and every job runs as it does without them.
 #[tokio::test]
 #[ignore = "needs Docker and the sandbox image"]
-async fn sandbox_a_project_with_git_and_editor_files_runs_every_job() {
+async fn sandbox_a_project_with_git_editor_and_documentation_files_runs_every_job() {
     let config = config();
+    let cargo = TEMPLATE_CARGO.replace("[package]", "[package]\nreadme = \"README.md\"\nlicense-file = \"LICENSE\"");
+    assert_ne!(cargo, TEMPLATE_CARGO);
     let files = [
-        ("Cargo.toml", TEMPLATE_CARGO),
+        ("Cargo.toml", cargo.as_str()),
         ("src/lib.rs", TEMPLATE_LIB),
         ("src/test.rs", TEMPLATE_TEST),
         (".gitignore", "/target\n/bin/\n*.wasm\n"),
@@ -211,12 +214,17 @@ async fn sandbox_a_project_with_git_and_editor_files_runs_every_job() {
         (".editorconfig", "root = true\n"),
         ("src/.gitignore", "*.bk\n"),
         ("CONTINUE-LOCALLY.md", "# Continuing this project on your own machine\n"),
+        ("README.md", "Without this flag the math is unsafe.\n"),
+        ("LICENSE", "Installs to /bin/ at your own risk.\n"),
+        ("docs/notes.md", "unsafe\n"),
     ];
     let files = files.iter().map(|(path, content)| (path.to_string(), content.to_string())).collect::<HashMap<_, _>>();
     let project = Project::prepare(TEMPLATE_LIB, Some(files)).expect("the project is accepted");
     let build = timed(&config, Job::Build, &project, "build with a .gitignore").await.expect("it builds");
     assert!(build.wasm.expect("wasm returned").starts_with(b"\0asm"), "not a wasm module");
-    timed(&config, Job::Test, &project, "test with a .gitignore").await.expect("its tests pass");
+    let test = timed(&config, Job::Test, &project, "test with a .gitignore").await.expect("its tests pass");
+    let output = String::from_utf8_lossy(&test.output);
+    assert!(output.contains("test result: ok"), "the tests ran:\n{output}");
     timed(&config, Job::Scout, &project, "scout with a .gitignore").await.expect("Scout finishes");
     cleanup(&config).await;
 }

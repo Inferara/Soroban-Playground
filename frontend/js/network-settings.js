@@ -495,7 +495,7 @@ async function readFileSelection(fileList) {
   const entries = [];
   for (const file of Array.from(fileList || [])) {
     if (!file) continue;
-    const path = file.webkitRelativePath || file.name;
+    const path = file.webkitRelativePath ? pathInChosenFolder(file.webkitRelativePath) : file.name;
     // A file that won't be imported isn't read: a .git folder can be large. The chosen folder's own
     // name doesn't count, it isn't part of the project.
     if (leftOutPart(file.webkitRelativePath ? path.split('/').slice(1).join('/') : path)) {
@@ -551,7 +551,7 @@ async function readDroppedEntry(entry, prefix = '', isProjectFolder = false) {
   if (entry.isDirectory) {
     const children = await readAllDirectoryEntries(entry.createReader());
     let collected = [];
-    const nextPrefix = `${prefix}${entry.name}/`;
+    const nextPrefix = isProjectFolder ? pathInChosenFolder(`${entry.name}/`) : `${prefix}${entry.name}/`;
     for (const child of children) {
       collected = collected.concat(await readDroppedEntry(child, nextPrefix));
     }
