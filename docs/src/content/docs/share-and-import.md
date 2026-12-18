@@ -17,6 +17,8 @@ https://github.com/stellar/soroban-examples/tree/main/auth
 
 GitHub import works best when the selected path contains a complete contract project or a folder with `Cargo.toml` and `src/lib.rs`.
 
+Files and folders that start with a dot are left out, except `.gitignore`, `.gitattributes` and `.editorconfig` (see [Workspaces](/docs/workspaces/#files-that-start-with-a-dot)). If you publish the workspace back to the same repository, the files that were left out stay there as they are.
+
 ## Shared links
 
 The Settings panel can create a share link from a GitHub or Gist URL. The link can be opened in SoroPG to import code into a workspace.

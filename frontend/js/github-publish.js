@@ -31,6 +31,15 @@ function exportedProjectFiles(files, { withNote = false } = {}) {
   return out;
 }
 
+// The workspace's files without the ones an export added, which are in the workspace after the
+// project was exported and imported again. They are known by their exact text (git may have changed
+// its line ends): once changed, they are the person's own.
+function withoutExportExtras(files) {
+  const added = { '.gitignore': EXPORT_GITIGNORE, 'CONTINUE-LOCALLY.md': CONTINUE_LOCALLY_NOTE };
+  return Object.fromEntries(Object.entries(files)
+    .filter(([path, content]) => !Object.hasOwn(added, path) || String(content).replace(/\r\n/g, '\n') !== added[path]));
+}
+
 const GITHUB_REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 const GITHUB_FULL_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
 
@@ -91,11 +100,13 @@ const isGithubDirPath = (path) => path === '.github' || path.startsWith('.github
 // out, and the publish sends exactly that:
 // - only clean relative paths;
 // - a new repository also gets a .gitignore for build output, unless the workspace has one; an
-//   existing repository's own .gitignore is never replaced by ours;
+//   existing repository's own .gitignore is never replaced by ours, also when ours is in the
+//   workspace from an earlier export;
 // - files under .github/ (GitHub Actions workflows and the like) are held back unless the user
 //   asked for them separately.
 function planGithubPublish(files, target, { includeGithubDir = false } = {}) {
-  const source = target?.mode === 'new' ? exportedProjectFiles(files) : { ...files };
+  const own = withoutExportExtras(files);
+  const source = target?.mode === 'new' ? exportedProjectFiles(own) : own;
   const send = {};
   const heldBack = [];
   for (const [path, content] of Object.entries(source)) {
