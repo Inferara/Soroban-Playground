@@ -480,7 +480,7 @@ spec:
             - name: EGRESS_SERVER_ALLOW_HOSTS
               value: api.kimi.com,stellarsecurityportal.com
             - name: EGRESS_DENY
-              value: 88.201.225.137/32,95.182.119.3/32,192.168.0.0/16,10.42.0.0/16,10.43.0.0/16
+              value: 88.201.225.137/32,95.182.119.3/32,192.0.2.2/32,192.168.0.0/16,10.42.0.0/16,10.43.0.0/16
             - name: RUST_LOG
               value: info
           securityContext:
