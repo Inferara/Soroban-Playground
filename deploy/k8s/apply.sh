@@ -113,13 +113,15 @@ kubectl -n "$ns" get persistentvolumeclaim soropg-stats -o name >/dev/null || st
 # --- The policies with the build machine's address in them.
 address=$(build_machine_address "$ns") || stop "the Secret stellar-ide-build-tunnel has no public IPv4 address as its host"
 [ "$(grep -cF "cidr: $address_placeholder" "$policies")" -eq 1 ] || stop "$policies doesn't have the placeholder for the build machine's address exactly once"
-ready_policies=$(sed "s|cidr: $address_placeholder|cidr: $address/32|" "$policies")
+extra=$(extra_denied_address "$ns") || stop "the Secret stellar-ide-extra-deny doesn't hold one public IPv4 address"
+ready_policies=$(sed "s|cidr: $address_placeholder|cidr: $address/32|" "$policies" | with_extra_denied "$extra")
+ready_manifest=$(with_extra_denied "$extra" < "$manifest")
 
 # --- A server-side dry run first; apply only if it passes.
-printf '%s\n' "$ready_policies" | kubectl -n "$ns" apply --dry-run=server -f - -f "$manifest" || stop "the server-side dry run failed; nothing applied"
+printf '%s\n---\n%s\n' "$ready_policies" "$ready_manifest" | kubectl -n "$ns" apply --dry-run=server -f - || stop "the server-side dry run failed; nothing applied"
 if [ "$mode" != apply ]; then
     echo "dry run passed against $server; nothing applied"
     exit 0
 fi
-printf '%s\n' "$ready_policies" | kubectl -n "$ns" apply -f - -f "$manifest"
+printf '%s\n---\n%s\n' "$ready_policies" "$ready_manifest" | kubectl -n "$ns" apply -f -
 echo "applied to $server; now run deploy/k8s/verify.sh"

@@ -25,6 +25,13 @@ if [ -n "${2:-}" ]; then
 fi
 [ -s /etc/ide-gate-token.env ] || { echo "the gate has no token yet: give its file as well" >&2; exit 1; }
 
+# One more address the egress proxy must refuse, if /etc/ide-extra-deny holds one (see README.md).
+extra=
+if [ -s /etc/ide-extra-deny ]; then
+    extra=$(tr -d '[:space:]' < /etc/ide-extra-deny)
+    [[ "$extra" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "/etc/ide-extra-deny must hold one IPv4 address" >&2; exit 1; }
+fi
+
 # The gate's user, and the tunnel's. Neither can log in or use Docker.
 getent passwd ide-gate >/dev/null || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ide-gate
 getent passwd ide-tunnel >/dev/null || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ide-tunnel
@@ -71,7 +78,7 @@ IDE_SANDBOX_IMAGE=$sandbox_image
 IDE_REGISTRY_VOLUME=soropg-registry-${digest:0:12}
 IDE_GATE_USER=$(id -u ide-gate):$(id -g ide-gate)
 IDE_DOCKER_GROUP=$(getent group docker | cut -d: -f3)
-IDE_EGRESS_DENY=88.201.225.137/32,95.182.119.3/32
+IDE_EGRESS_DENY=88.201.225.137/32,95.182.119.3/32${extra:+,$extra/32}
 EOF
 systemctl enable -q ide-egress-proxy.service ide-gate.service ide-gate-port.socket
 systemctl restart ide-egress-proxy.service ide-gate.service ide-gate-port.socket

@@ -208,7 +208,7 @@ spec:
             # The cluster's pod and service ranges and our other public addresses. Not the node's
             # own address: the portal is there, and sign-in needs it.
             - name: EGRESS_DENY
-              value: 88.201.225.137/32,95.182.119.3/32,192.168.0.0/16,10.42.0.0/16,10.43.0.0/16
+              value: 88.201.225.137/32,95.182.119.3/32,192.0.2.2/32,192.168.0.0/16,10.42.0.0/16,10.43.0.0/16
             - name: RUST_LOG
               value: info
           securityContext:

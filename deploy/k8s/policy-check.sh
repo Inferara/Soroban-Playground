@@ -52,7 +52,7 @@ JSON
            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
   {"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-           "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8", "88.201.225.137/32", "95.182.119.3/32"]}}],
+           "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8", "88.201.225.137/32", "95.182.119.3/32", "192.0.2.2/32"]}}],
    "ports": [{"protocol": "TCP", "port": 443}]},
   {"to": [{"ipBlock": {"cidr": "10.42.0.1/32"}}],
    "ports": [{"protocol": "TCP", "port": 32768, "endPort": 60999}]}]}
@@ -92,6 +92,13 @@ check_live_policies() {
         live=$(jq --arg placeholder "$address_placeholder" '."build-tunnel-egress".egress[0].to[0].ipBlock.cidr = $placeholder' <<<"$live")
     else
         fail "build-tunnel-egress doesn't have the build machine's address"
+    fi
+    # The same for the extra address to refuse, if one is set.
+    if ! address=$(extra_denied_address "$ns"); then
+        fail "couldn't read the Secret stellar-ide-extra-deny"
+    elif [ -n "$address" ]; then
+        live=$(jq --arg extra "$address/32" --arg placeholder "$extra_placeholder" \
+            '."egress-proxy-egress".egress[1].to[0].ipBlock.except |= map(if . == $extra then $placeholder else . end)' <<<"$live")
     fi
     names=$(jq -r 'keys | join(" ")' <<<"$live")
     if [ "$names" = "$policy_names" ]; then
