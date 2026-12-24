@@ -8,6 +8,9 @@
 // own, since Google won't show its page inside a frame. That window ends on signed-in.html, which
 // tells this page on SIGN_IN_CHANNEL and closes; the portal and the IDE are one site, so the
 // session cookie it got is this frame's too.
+//
+// Where the server has it on, somebody who is signed in to the portal needs none of this: see
+// portal-sign-in.js. The buttons stay for when that doesn't work.
 
 const SIGN_IN_PROVIDERS = [
   { id: 'google', label: 'Google' },
@@ -40,10 +43,12 @@ const SIGN_IN_CHECK_MS = 5 * 60 * 1000;
 let signInState = { signInRequired: false, signedIn: false, name: null };
 // Set once a sign-in ended while the page was open.
 let signInEnded = false;
+// Follows the portal's own sign-in (portal-sign-in.js), where the server has that on.
+let portalSignIn = null;
 
 // Takes a new sign-in state, and shows it if it changed.
 function setSignInState(state) {
-  const changed = ['signInRequired', 'signedIn', 'name'].some((key) => state[key] !== signInState[key]);
+  const changed = ['signInRequired', 'signedIn', 'name', 'id'].some((key) => state[key] !== signInState[key]);
   if (state.signedIn) signInEnded = false;
   else if (signInState.signedIn) signInEnded = true;
   signInState = state;
@@ -109,6 +114,7 @@ function renderSignIn(slot, state, notice) {
     signOut.textContent = 'Sign out';
     signOut.addEventListener('click', async () => {
       signOut.disabled = true;
+      portalSignIn?.signingOutHere();
       try {
         await fetch('/auth/logout', { method: 'POST' });
       } finally {
@@ -191,6 +197,31 @@ async function fetchSignInState() {
   return null;
 }
 
+// Signs out without reloading the page, for when the portal's sign-in is gone. Says whether it worked.
+async function signOutInPlace() {
+  try {
+    const response = await fetch('/auth/logout', { method: 'POST' });
+    if (!response.ok) return false;
+  } catch (error) {
+    return false; // The server ends such a session by itself within the hour.
+  }
+  setSignInState({ signInRequired: true, signedIn: false, name: null, id: null });
+  return true;
+}
+
+function showSignInProgress(slot, busy) {
+  if (!slot || signInState.signedIn) return;
+  if (!busy) {
+    renderSignIn(slot, signInState, null);
+    return;
+  }
+  const label = document.createElement('span');
+  label.className = 'sign-in-label';
+  label.setAttribute('role', 'status');
+  label.textContent = 'Signing in…';
+  slot.replaceChildren(label);
+}
+
 async function checkSignIn() {
   if (!signInState.signInRequired || document.visibilityState !== 'visible') return;
   const state = await fetchSignInState();
@@ -202,6 +233,17 @@ async function initSignIn() {
   const notice = takeSignInResult(window.location, window.history);
   signInState = (await fetchSignInState()) || signInState;
   if (slot) renderSignIn(slot, signInState, notice);
+  if (signInState.portalPage) {
+    portalSignIn = startPortalSignIn(signInState.portalPage, {
+      getState: () => signInState,
+      refresh: async () => {
+        const state = await fetchSignInState();
+        if (state) setSignInState(state);
+      },
+      signOut: signOutInPlace,
+      showProgress: (busy) => showSignInProgress(slot, busy),
+    });
+  }
   setInterval(checkSignIn, SIGN_IN_CHECK_MS);
   // Back to this tab: it may have been signed in or out in another one meanwhile.
   document.addEventListener('visibilitychange', checkSignIn);
@@ -220,6 +262,6 @@ async function initSignIn() {
 if (typeof module !== 'undefined') {
   module.exports = {
     signInRefusalMessage, describeFailedResponse, setSignInState, takeSignInResult, SIGN_IN_ENDED, SIGN_IN_RESULT_MESSAGES,
-    openSignInWindow,
+    openSignInWindow, signOutInPlace, showSignInProgress,
   };
 }

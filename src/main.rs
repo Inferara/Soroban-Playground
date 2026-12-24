@@ -159,6 +159,8 @@ async fn main() -> std::io::Result<()> {
             .service(auth::callback)
             .service(auth::me)
             .service(auth::logout)
+            .service(auth::portal_start)
+            .service(auth::portal_finish)
             .service(routes::compile::compile)
             .service(routes::test::test)
             .service(routes::scout_audit::scout_audit)

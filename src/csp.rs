@@ -64,11 +64,14 @@ const VIDEO_ORIGIN: &str = "https://www.youtube-nocookie.com";
 /// address, so no other page of the portal can be framed here.
 pub const VIEW_COUNTER: &str = "https://stellarsecurityportal.com/ide-view.html";
 
-fn app_policy() -> String {
+/// `portal_page` is the portal's page that says who is signed in there (auth.rs), when signing in
+/// from the portal is on: one more address that may be framed here, and no other page of the portal.
+fn app_policy(portal_page: Option<&str>) -> String {
+    let portal_page = portal_page.map(|page| format!(" {page}")).unwrap_or_default();
     format!(
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: blob: {IMAGE_ORIGINS}; font-src 'self' data:; worker-src 'self' blob:; \
-         connect-src 'self' {} {DECOMPILER_API} {LOCAL_ORIGINS}; frame-src {VIDEO_ORIGIN} {VIEW_COUNTER}; object-src 'none'; \
+         connect-src 'self' {} {DECOMPILER_API} {LOCAL_ORIGINS}; frame-src {VIDEO_ORIGIN} {VIEW_COUNTER}{portal_page}; object-src 'none'; \
          base-uri 'self'; form-action 'self'; frame-ancestors {FRAME_ANCESTORS}",
         CONNECT_ORIGINS.join(" ")
     )
@@ -82,7 +85,11 @@ fn docs_policy() -> String {
     )
 }
 
-static APP_POLICY: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(app_policy);
+static APP_POLICY: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(|| {
+    // main.rs doesn't start the server with settings that don't fit, so an error can't get here.
+    let page = crate::auth::AuthConfig::from_env().ok().flatten().and_then(|config| config.portal_page());
+    app_policy(page.as_deref())
+});
 static DOCS_POLICY: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(docs_policy);
 
 /// The policy for a response to `path`.
@@ -133,6 +140,17 @@ mod tests {
                 && source.contains(&format!("const VIEW_COUNTER_URL = `${{PORTAL_URL}}{path}`;")),
             "portal-links.js and csp.rs name the same page"
         );
+    }
+
+    #[test]
+    fn only_the_portals_sign_in_page_is_added_and_only_when_it_is_on() {
+        let sources = |policy: String| {
+            policy.split("; ").find_map(|part| part.strip_prefix("frame-src ")).unwrap().to_string()
+        };
+        let off = sources(app_policy(None));
+        assert_eq!(off, format!("{VIDEO_ORIGIN} {VIEW_COUNTER}"));
+        let page = "https://portal.example/ide-signin.html";
+        assert_eq!(sources(app_policy(Some(page))), format!("{off} {page}"));
     }
 
     #[test]
