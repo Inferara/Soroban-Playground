@@ -73,6 +73,15 @@ file_specs() {
         | jq -s 'map(if .kind == "List" then .items[] else . end) | map({(.metadata.name): .spec}) | add'
 }
 
+# with_extra_placeholder "ADDRESS ...": the {name: spec} on standard input with the file's
+# placeholder in the addresses' place. It stays as it is if they aren't all there, in that order.
+with_extra_placeholder() {
+    jq --arg extra "$1" --arg placeholder "$extra_placeholder" '
+        ($extra | split(" ") | map(. + "/32")) as $extra
+        | ."egress-proxy-egress".egress[1].to[0].ipBlock.except |=
+            (indices($extra)[0] as $at | if $at == null then . else .[:$at] + [$placeholder] + .[$at + ($extra | length):] end)'
+}
+
 # Checks the live policies in namespace $1, reporting with the caller's pass and fail.
 check_live_policies() {
     local ns=$1 live specs names name address
@@ -93,12 +102,12 @@ check_live_policies() {
     else
         fail "build-tunnel-egress doesn't have the build machine's address"
     fi
-    # The same for the extra address to refuse, if one is set.
-    if ! address=$(extra_denied_address "$ns"); then
+    # The same for the extra addresses to refuse, if any are set: all of them, where the file has its
+    # placeholder.
+    if ! address=$(extra_denied_addresses "$ns"); then
         fail "couldn't read the Secret stellar-ide-extra-deny"
     elif [ -n "$address" ]; then
-        live=$(jq --arg extra "$address/32" --arg placeholder "$extra_placeholder" \
-            '."egress-proxy-egress".egress[1].to[0].ipBlock.except |= map(if . == $extra then $placeholder else . end)' <<<"$live")
+        live=$(with_extra_placeholder "$address" <<<"$live")
     fi
     names=$(jq -r 'keys | join(" ")' <<<"$live")
     if [ "$names" = "$policy_names" ]; then
@@ -141,6 +150,24 @@ self_test() {
         is_public_address "$address" && verdict=taken || verdict=refused
         check "$verdict" refused "\"$address\" isn't an address for the build machine"
     done
+    # The extra addresses to refuse: one or several, in the policy and in EGRESS_DENY.
+    for address in 8.8.8.8 "8.8.8.8,9.9.9.9" "8.8.8.8, 9.9.9.9" $'8.8.8.8\r\n9.9.9.9\n'; do
+        address_list "$address" >/dev/null && verdict=taken || verdict=refused
+        check "$verdict" taken "$(printf %q "$address") is a list of addresses to refuse"
+    done
+    for address in "" " " "," 10.1.2.3 "8.8.8.8 10.1.2.3" "8.8.8.8/32" "8.8.8.8;9.9.9.9" "8.8.8.8 *"; do
+        address_list "$address" >/dev/null && verdict=taken || verdict=refused
+        check "$verdict" refused "\"$address\" isn't a list of addresses to refuse"
+    done
+    check "$(printf '  - 192.0.2.2/32\n  value: 1.1.1.1/32,192.0.2.2/32,10.0.0.0/8\n' | with_extra_denied "8.8.8.8 9.9.9.9")" \
+        "$(printf '  - 8.8.8.8/32\n  - 9.9.9.9/32\n  value: 1.1.1.1/32,8.8.8.8/32,9.9.9.9/32,10.0.0.0/8')" "several addresses go in the placeholder's place"
+    check "$(printf '  - 192.0.2.2/32\n  value: 192.0.2.2/32\n' | with_extra_denied 8.8.8.8)" "$(printf '  - 8.8.8.8/32\n  value: 8.8.8.8/32')" "one address does too"
+    check "$(printf '  - 192.0.2.2/32\n' | with_extra_denied "")" "  - 192.0.2.2/32" "without any the placeholder stays"
+    spec=$(jq -c '."egress-proxy-egress".egress[1].to[0].ipBlock.except |= (.[:-1] + ["8.8.8.8/32", "9.9.9.9/32"])' <<<"$specs")
+    [ "$(with_extra_placeholder "8.8.8.8 9.9.9.9" <<<"$spec" | jq -cS .)" = "$(jq -cS . <<<"$specs")" ] && verdict=same || verdict=different
+    check "$verdict" same "a live policy with all the extra addresses is as in the file"
+    [ "$(with_extra_placeholder "8.8.8.8 9.9.9.9 7.7.7.7" <<<"$spec" | jq -cS .)" = "$(jq -cS . <<<"$specs")" ] && verdict=same || verdict=different
+    check "$verdict" different "a live policy that lacks one of them is caught"
     # Each change widens (or loosens) the policy, and each must be caught.
     spec=$(jq -c '."soropg-egress"' <<<"$specs")
     while IFS='|' read -r label change; do

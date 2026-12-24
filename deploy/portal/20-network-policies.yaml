@@ -166,7 +166,7 @@ spec:
               - 127.0.0.0/8
               - 88.201.225.137/32
               - 95.182.119.3/32
-              # A placeholder: apply.sh puts the address in the Secret stellar-ide-extra-deny here.
+              # A placeholder: apply.sh puts the addresses in the Secret stellar-ide-extra-deny here.
               - 192.0.2.2/32
       ports:
         - protocol: TCP

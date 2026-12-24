@@ -27,23 +27,38 @@ build_machine_address() {
     printf '%s\n' "$address"
 }
 
-# One more address the egress proxy must refuse can be set in the Secret stellar-ide-extra-deny, key
-# `address`. It is optional. The manifests have a placeholder in its place, which apply.sh fills in;
-# without the Secret the placeholder stays, and that is never anyone's address either.
+# More addresses the egress proxy must refuse can be set in the Secret stellar-ide-extra-deny, key
+# `address`: one, or several separated by commas or spaces. It is optional. The manifests have a
+# placeholder in their place, which apply.sh fills in; without the Secret the placeholder stays, and
+# that is never anyone's address either.
 extra_placeholder=192.0.2.2/32
 
-# extra_denied_address NAMESPACE prints it, or nothing if there is none. Fails if it isn't a plain
-# public address, or can't be read.
-extra_denied_address() {
-    local encoded address
-    encoded=$(kubectl -n "$1" get secret stellar-ide-extra-deny --ignore-not-found -o jsonpath='{.data.address}') || return 1
-    [ -n "$encoded" ] || return 0
-    address=$(printf '%s' "$encoded" | base64 -d) || return 1
-    is_public_address "$address" || return 1
-    printf '%s\n' "$address"
+# address_list TEXT prints the addresses in it with a space between them. Fails if there is none, or
+# if one isn't a plain public address.
+address_list() {
+    local addresses address
+    read -r -a addresses <<<"$(tr -s ', \t\r\n' ' ' <<<"$1")"
+    [ "${#addresses[@]}" -gt 0 ] || return 1
+    for address in "${addresses[@]}"; do is_public_address "$address" || return 1; done
+    printf '%s\n' "${addresses[*]}"
 }
 
-# with_extra_denied ADDRESS: standard input with the address in the placeholder's place.
+# extra_denied_addresses NAMESPACE prints them, or nothing if there is no Secret. Fails if one isn't
+# a plain public address, or if they can't be read.
+extra_denied_addresses() {
+    local encoded text
+    encoded=$(kubectl -n "$1" get secret stellar-ide-extra-deny --ignore-not-found -o jsonpath='{.data.address}') || return 1
+    [ -n "$encoded" ] || return 0
+    text=$(printf '%s' "$encoded" | base64 -d) || return 1
+    address_list "$text"
+}
+
+# with_extra_denied "ADDRESS ...": standard input with the addresses in the placeholder's place. A
+# list item gets a line for each; in a value they are separated by commas.
 with_extra_denied() {
-    if [ -n "$1" ]; then sed "s|${extra_placeholder//./\\.}|$1/32|g"; else cat; fi
+    if [ -z "$1" ]; then cat; return; fi
+    local address items=
+    for address in $1; do items+="${items:+\\n}\\1$address/32"; done
+    sed -E -e "s|^( *- )${extra_placeholder//./\\.}(\r?)\$|$items\2|" \
+        -e "s|${extra_placeholder//./\\.}|${1// //32,}/32|g"
 }

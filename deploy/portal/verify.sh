@@ -54,7 +54,7 @@ done
 if ! address=$(build_machine_address "$ns"); then
     fail "couldn't read the build machine's address from its Secret"
 else
-    extra=$(extra_denied_address "$ns") || fail "couldn't read the Secret stellar-ide-extra-deny"
+    extra=$(extra_denied_addresses "$ns") || fail "couldn't read the Secret stellar-ide-extra-deny"
     file=$(sed "s|cidr: $address_placeholder|cidr: $address/32|" "$here/20-network-policies.yaml" | with_extra_denied "$extra" \
         | kubectl patch --local -f - --type merge -p '{}' -o json \
         | jq -cS -s 'map(if .kind == "List" then .items[] else . end) | map({(.metadata.name): .spec}) | add')
