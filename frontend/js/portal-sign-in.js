@@ -43,16 +43,16 @@ function createPortalSignIn({ send, getState, refresh, signOut, post, showProgre
   }
 
   async function signInAs(id) {
-    const renewal = getState().signedIn;
+    const { signedIn: renewal, followsPortal } = getState();
     if (!renewal) showProgress(true);
     try {
       const signal = AbortSignal.timeout(limitMs);
       const started = await post('/auth/portal/start', {}, signal);
       const answer = await askForCode(started.challenge, signal);
       if (typeof answer.code !== 'string') throw new Error('no code');
-      await post('/auth/portal/finish', { state: started.state, code: answer.code }, signal);
+      await post('/auth/portal/finish', { state: started.state, code: answer.code, renew: renewal }, signal);
     } catch (error) {
-      if (!renewal) failedFor = id;
+      if (!followsPortal) failedFor = id;
     } finally {
       waiting = null;
       renewAt = now() + PORTAL_RENEW_MS;
@@ -70,13 +70,20 @@ function createPortalSignIn({ send, getState, refresh, signOut, post, showProgre
       if (state.signedIn && (state.followsPortal || before)) await signOut();
       return;
     }
+    const off = storage.getItem(PORTAL_SIGN_IN_OFF_KEY);
+    if (off === id) {
+      // They signed out here, perhaps in another tab, which this one hasn't heard of.
+      if (state.signedIn && state.id === id) {
+        await refresh();
+        state = getState();
+      }
+      // Only a sign-in with the buttons as the same person takes that back.
+      if (!state.signedIn || state.id !== id || state.followsPortal) return;
+    }
     if (state.signedIn && state.id === id && state.followsPortal) {
       if (now() >= renewAt) await signInAs(id);
       return;
     }
-    const off = storage.getItem(PORTAL_SIGN_IN_OFF_KEY);
-    // They signed out here, and perhaps in again with another account: leave it at that.
-    if (off === id && !(state.signedIn && state.id === id)) return;
     if (off) storage.removeItem(PORTAL_SIGN_IN_OFF_KEY);
     if (state.signedIn && state.id !== id) {
       // Somebody else: the old session is gone before the new one is asked for.

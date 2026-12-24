@@ -777,6 +777,10 @@ pub async fn portal_start(req: HttpRequest, state: web::Data<AuthState>) -> Http
 pub struct PortalFinish {
     state: String,
     code: String,
+    /// The page is confirming a session it has. If that has ended meanwhile (they signed out in
+    /// another tab, say), it stays ended.
+    #[serde(default)]
+    renew: bool,
 }
 
 /// Trades the portal's one-time code for who is signed in there.
@@ -836,6 +840,7 @@ pub async fn portal_finish(req: HttpRequest, state: web::Data<AuthState>, body: 
     match state.confirm_from_portal(&req, &user, now) {
         // The same person: the session keeps its id, so nothing under way in another tab is cut off.
         Some(tokens) => end_on_portal(config, tokens),
+        None if body.renew => return refused(unauthorized, "the session to confirm has ended"),
         None => {
             // Another person's session, if there is one, ends before this one starts.
             end_on_portal(config, state.end_session(&req));
@@ -1460,12 +1465,31 @@ mod tests {
         let renewal = from_ide("/auth/portal/finish")
             .cookie(login_cookie)
             .cookie(Cookie::new(SESSION_COOKIE, session.clone()))
-            .set_json(json!({"state": login_state, "code": "code-7"}))
+            .set_json(json!({"state": login_state, "code": "code-7", "renew": true}))
             .to_request();
         let response = actix_test::call_service(&app, renewal).await;
         assert_eq!(response.status(), 200);
         assert!(cookie_value(&response, SESSION_COOKIE).is_none());
         assert!(state.sessions.lock().unwrap()[&session_key(&session)].user.admin);
+
+        // A renewal only confirms: not somebody else's session, nor one that has ended, and it
+        // never starts one.
+        for (code, session) in [("code-8", Some(session.clone())), ("code-7", Some("ended".to_string())), ("code-7", None)] {
+            let (login_state, login_cookie) = start_portal_login!(app, codes);
+            codes.used.lock().unwrap().clear();
+            let mut renewal = from_ide("/auth/portal/finish")
+                .cookie(login_cookie)
+                .set_json(json!({"state": login_state, "code": code, "renew": true}));
+            if let Some(session) = session {
+                renewal = renewal.cookie(Cookie::new(SESSION_COOKIE, session));
+            }
+            let response = actix_test::call_service(&app, renewal.to_request()).await;
+            assert_eq!(response.status(), 401);
+            assert!(cookie_value(&response, SESSION_COOKIE).is_none());
+        }
+        let keys: Vec<_> = state.sessions.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys, [session_key(&session)]);
+        codes.used.lock().unwrap().clear();
 
         // Somebody else: a new session, and the old one is gone.
         let (login_state, login_cookie) = start_portal_login!(app, codes);

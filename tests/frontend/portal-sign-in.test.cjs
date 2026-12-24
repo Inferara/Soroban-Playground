@@ -29,8 +29,8 @@ function world({ session = null, code = 'c0de', finish = true, limitMs = 200 } =
     post: async (path, body) => {
       log.push(path);
       if (path.endsWith('start')) return { state: 's', challenge: 'ch' };
-      assert.deepEqual(body, { state: 's', code: 'c0de' });
-      if (!w.finish) throw new Error('HTTP 401');
+      assert.deepEqual(body, { state: 's', code: 'c0de', renew: view().signedIn });
+      if (!w.finish || (body.renew && !w.session)) throw new Error('HTTP 401');
       w.session = { id: w.portal, followsPortal: true };
       return {};
     },
@@ -126,6 +126,37 @@ test('the sign out button here keeps the automatic sign-in off until the portal 
   await again.portalSays(null);
   await again.portalSays('7');
   assert.equal(again.session.id, '7');
+});
+
+test('signing out in another tab isn\'t undone by a renewal in this one', async () => {
+  const w = world();
+  await w.portalSays('7');
+  // The other tab: its button leaves the entry, and the session ends. This tab hasn't heard.
+  w.stored.set(PORTAL_SIGN_IN_OFF_KEY, '7');
+  w.session = null;
+  w.log.length = 0;
+  w.clock += PORTAL_RENEW_MS;
+  await w.follower.tick();
+  await w.portalSays('7');
+  assert.deepEqual(w.log, ['shows nobody']);
+  assert.equal(w.session, null);
+
+  // The session ended while the renewal was on its way: the server refuses, and it's shown.
+  const late = world();
+  await late.portalSays('7');
+  late.session = null;
+  late.log.length = 0;
+  late.clock += PORTAL_RENEW_MS;
+  await late.follower.tick();
+  assert.deepEqual(late.log, [...SIGN_IN, 'shows nobody']);
+  assert.equal(late.session, null);
+});
+
+test('somebody who came in with the buttons: a failed try isn\'t repeated either', async () => {
+  const w = world({ session: { id: '7', followsPortal: false }, code: null });
+  for (let i = 0; i < 5; i += 1) await w.portalSays('7');
+  assert.equal(w.log.filter((step) => step === SIGN_IN[0]).length, 1);
+  assert.equal(w.session.id, '7');
 });
 
 test('the session is confirmed every 15 minutes, and a failure waits for the next time', async () => {
