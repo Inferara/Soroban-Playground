@@ -76,9 +76,10 @@ The response keeps the upstream status code; the body is returned as plain text.
 
 ## Sign-in
 
-- `GET /api/auth/me`: whether this server needs sign-in and who is signed in: `{ "signInRequired": true, "signedIn": true, "name": "..." }`.
+- `GET /api/auth/me`: whether this server needs sign-in and who is signed in: `{ "signInRequired": true, "signedIn": true, "name": "..." }`. On a server that signs people in from the portal it also has `id`, `portalPage` and `followsPortal`.
 - `GET /auth/login?with=google` (or `discord`): starts signing in. `404` on a server without sign-in. With `&then=popup` (the IDE in the portal's frame opens it in a window of its own), the sign-in ends on `/signed-in.html`, which tells the page in the frame and closes.
 - `POST /auth/logout`: signs out.
+- `POST /auth/portal/start` and `POST /auth/portal/finish`: used by the IDE's own page to sign in somebody who is signed in to the portal. `404` where that is off.
 
 ## GET /api/features
 

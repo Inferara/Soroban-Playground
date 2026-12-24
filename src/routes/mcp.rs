@@ -1638,6 +1638,7 @@ mod tests {
             client_id: "SorobanSecurityPortal".into(),
             public_url: "https://ide.example".into(),
             egress_proxy: None,
+            auto_sign_in: false,
         })));
         let app = actix_test::init_service(App::new().app_data(state.clone()).app_data(auth).service(browser_heartbeat)).await;
         let token = "d".repeat(40);

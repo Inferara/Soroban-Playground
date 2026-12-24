@@ -39,6 +39,22 @@ The portal must accept that exact URI. It does today; once the portal checks red
 a list, that URI (and the dev IDE's, while it runs) must be on it. Sign-in can't be tried before the
 name resolves: the portal sends the browser back to that name.
 
+## Signing in from the portal
+
+Somebody who is signed in to the portal can be signed in to the IDE as the same person without a
+click, in the Dev Tools page and in full screen. It is off by default and has two switches; both
+must be on:
+
+1. The portal's setting "Sign people in to the IDE from the portal" (Settings, Authentication).
+2. `PORTAL_AUTO_SIGN_IN` in `10-ide.yaml`: `on`, then `apply.sh`.
+
+The portal must run a version with that setting before the IDE's switch is turned on.
+
+To go back, turn the portal's setting off. Nothing has to be deployed or restarted: the IDE shows
+its sign-in buttons, and people who were signed in this way are signed out within an hour. Setting
+`PORTAL_AUTO_SIGN_IN` to `off` and applying does the same, but restarts the server, which signs
+everybody out at once.
+
 ## Steps
 
 1. Whoever runs the cluster applies `00-namespace.yaml`, and gives us a kubeconfig for the

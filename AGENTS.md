@@ -51,6 +51,7 @@
   - `contract-access.js`: works out from a contract's WASM which functions only read.
   - `contract-errors.js`: what a contract error from the network means, in plain words.
   - `confirm-dialog.js`: `askToConfirm`, `askForText` and `showMessage`, dialogs in the page's own style. Use them instead of the browser's `confirm`, `prompt` and `alert`.
+  - `portal-sign-in.js`: signs in whoever is signed in to the portal, and follows the portal when they sign out.
   - `workspace-import.js`: turns files from somewhere else into a workspace.
   - `network-settings.js`: network selection, local network settings, sharing, workspace import helpers.
   - `wallet-deploy.js`: wallet actions, signing, and deploy transaction flow.

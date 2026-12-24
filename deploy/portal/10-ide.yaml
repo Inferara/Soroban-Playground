@@ -102,6 +102,10 @@ spec:
               value: https://stellarsecurityportal.com
             - name: IDE_PUBLIC_URL
               value: https://ide.stellarsecurityportal.com
+            # "on" signs in whoever is signed in to the portal (README.md, "Signing in from the
+            # portal"). To go back to the buttons only: "off", and apply.
+            - name: PORTAL_AUTO_SIGN_IN
+              value: "off"
             - name: PORTAL_EGRESS_PROXY
               value: egress-proxy.stellar-ide.svc.cluster.local:9443
             - name: RUST_LOG

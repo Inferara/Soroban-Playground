@@ -25,6 +25,7 @@ const LEGACY_SCRIPTS = [
   './js/confirm-dialog.js?v=0.8.2',
   './js/portal-links.js?v=0.8.2',
   './js/github-publish.js?v=0.8.2',
+  './js/portal-sign-in.js?v=0.8.2',
   './js/sign-in.js?v=0.8.2',
   './js/build-test.js?v=0.8.2',
   './js/contract-access.js?v=0.8.2',

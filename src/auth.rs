@@ -25,6 +25,18 @@
 //! explorer and everything that stays in the browser work without it. The IDE offers Google and
 //! Discord only.
 //!
+//! With `PORTAL_AUTO_SIGN_IN=on`, somebody who is signed in to the portal is signed in here without
+//! a click. The IDE's page (frontend/js/portal-sign-in.js) has a hidden page of the portal
+//! (`PORTAL_PAGE`) ask the portal for a one-time code:
+//! 1. `POST /auth/portal/start` keeps a verifier and a `state` here, the state in a short cookie
+//!    too, and gives the page the state and the verifier's challenge.
+//! 2. `POST /auth/portal/finish` with the state and the code: this server trades the code and the
+//!    verifier at the portal's `/api/v1/connect/ide-identity` for who that is, and starts a session
+//!    or confirms the one there is. No portal token is involved.
+//!
+//! Such a session follows the portal's: the page renews it the same way every 15 minutes and ends
+//! it when the person signs out of the portal, and it ends an hour after it was last confirmed.
+//!
 //! Sessions live in memory (the namespace has no volume), so a restart signs everyone out.
 //! Only the login id, the name and whether the portal says the login is an admin's (for the
 //! usage page, routes/admin_stats.rs) are kept, never the email address.
@@ -81,6 +93,19 @@ const EXPIRY_MARGIN_SECS: u64 = 60;
 /// What a signed-in user's client key starts with; a connection address never does.
 pub const USER_KEY_PREFIX: &str = "user:";
 
+/// The portal's page that tells the IDE who is signed in there. The only one, besides the view
+/// counter, that the IDE's policy lets it frame (csp.rs).
+pub const PORTAL_PAGE: &str = "/ide-signin.html";
+/// This IDE's name in the portal's one-time codes.
+const PORTAL_AUDIENCE: &str = "stellar-ide";
+/// A sign-in from the portal takes a second or two, so it has a minute.
+const PORTAL_LOGIN_TTL_SECS: u64 = 60;
+/// Each one has a cookie of its own, `<this><the start of its state>`, so two tabs don't disturb
+/// each other.
+const PORTAL_LOGIN_COOKIE: &str = "__Host-soropg_portal_";
+/// How long a session that follows the portal's goes on without being confirmed.
+const PORTAL_SESSION_SECS: u64 = 60 * 60;
+
 const PROVIDERS: [&str; 2] = ["google", "discord"];
 
 fn now_unix() -> u64 {
@@ -99,6 +124,8 @@ pub struct AuthConfig {
     /// The egress proxy (`PORTAL_EGRESS_PROXY`, its Service's `name` or `name:port`): connections
     /// to the portal go to it, and it passes them on by their TLS server name.
     pub egress_proxy: Option<String>,
+    /// Sign in whoever is signed in to the portal (`PORTAL_AUTO_SIGN_IN`, `on` or `off`).
+    pub auto_sign_in: bool,
 }
 
 impl AuthConfig {
@@ -118,12 +145,23 @@ impl AuthConfig {
             "PORTAL_URL is set, so IDE_PUBLIC_URL (this IDE's own address) is needed for the sign-in".to_string()
         })?;
         let public_url = base_address("IDE_PUBLIC_URL", &public_url)?;
+        let auto_sign_in = match value("PORTAL_AUTO_SIGN_IN").as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(other) => return Err(format!("PORTAL_AUTO_SIGN_IN must be on or off, not {other:?}")),
+        };
         Ok(Some(Self {
             portal,
             client_id: value("PORTAL_CLIENT_ID").unwrap_or_else(|| "SorobanSecurityPortal".to_string()),
             public_url,
             egress_proxy: value("PORTAL_EGRESS_PROXY"),
+            auto_sign_in,
         }))
+    }
+
+    /// The address of `PORTAL_PAGE`, when signing in from the portal is on.
+    pub fn portal_page(&self) -> Option<String> {
+        self.auto_sign_in.then(|| format!("{}{PORTAL_PAGE}", self.portal))
     }
 
     fn redirect_uri(&self) -> String {
@@ -215,7 +253,8 @@ struct Tokens {
 
 struct Session {
     user: User,
-    tokens: Tokens,
+    /// The portal's tokens, or None for a session that follows the portal's own sign-in.
+    tokens: Option<Tokens>,
     created: u64,
     last_used: u64,
     /// When the portal was last asked, or will be asked again (see `RETRY_SECS`).
@@ -287,12 +326,15 @@ impl LoginAnswer {
 pub struct AuthState {
     config: Option<AuthConfig>,
     logins: Mutex<HashMap<String, PendingLogin>>,
+    /// The sign-ins from the portal under way. Apart from `logins`, so they can't use up the
+    /// places of people who sign in with the buttons.
+    portal_logins: Mutex<HashMap<String, PendingLogin>>,
     sessions: Mutex<HashMap<String, Session>>,
 }
 
 impl AuthState {
     pub fn new(config: Option<AuthConfig>) -> Self {
-        Self { config, logins: Mutex::default(), sessions: Mutex::default() }
+        Self { config, logins: Mutex::default(), portal_logins: Mutex::default(), sessions: Mutex::default() }
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -332,13 +374,21 @@ impl AuthState {
                 sessions.remove(&key);
                 return None;
             }
+            let Some(tokens) = session.tokens.clone() else {
+                if now.saturating_sub(session.confirmed) >= PORTAL_SESSION_SECS {
+                    sessions.remove(&key);
+                    return None;
+                }
+                session.last_used = now;
+                return Some(session.user.clone());
+            };
             session.last_used = now;
             let checking = session.checking_since.is_some_and(|since| now.saturating_sub(since) < CHECK_STALE_SECS);
             if checking || now.saturating_sub(session.checked) < RECHECK_SECS {
                 return Some(session.user.clone());
             }
             session.checking_since = Some(now);
-            session.tokens.clone()
+            tokens
         };
 
         let outcome = recheck(config, tokens, now).await;
@@ -346,10 +396,13 @@ impl AuthState {
         let mut sessions = self.sessions.lock().ok()?;
         let session = sessions.get_mut(&key)?; // signed out meanwhile
         session.checking_since = None;
+        if session.tokens.is_none() {
+            return Some(session.user.clone()); // It follows the portal's sign-in since then.
+        }
         match outcome {
             Ok((user, tokens)) => {
                 session.user = user;
-                session.tokens = tokens;
+                session.tokens = Some(tokens);
                 session.checked = now;
                 session.confirmed = now;
                 Some(session.user.clone())
@@ -373,8 +426,17 @@ impl AuthState {
     }
 
     fn start_login(&self, address: &str, now: u64) -> Result<(String, String), HttpResponse> {
-        let mut logins = self.logins.lock().map_err(|_| HttpResponse::InternalServerError().finish())?;
-        logins.retain(|_, pending| now.saturating_sub(pending.created) < LOGIN_TTL_SECS);
+        Self::start(&self.logins, LOGIN_TTL_SECS, address, now)
+    }
+
+    fn start(
+        logins: &Mutex<HashMap<String, PendingLogin>>,
+        ttl: u64,
+        address: &str,
+        now: u64,
+    ) -> Result<(String, String), HttpResponse> {
+        let mut logins = logins.lock().map_err(|_| HttpResponse::InternalServerError().finish())?;
+        logins.retain(|_, pending| now.saturating_sub(pending.created) < ttl);
         if logins.values().filter(|pending| pending.address == address).count() >= MAX_PENDING_LOGINS_PER_ADDRESS {
             return Err(HttpResponse::TooManyRequests()
                 .insert_header(("Cache-Control", "no-store"))
@@ -394,7 +456,34 @@ impl AuthState {
         (now.saturating_sub(pending.created) < LOGIN_TTL_SECS).then_some(pending.verifier)
     }
 
-    fn start_session(&self, user: User, tokens: Tokens, now: u64) -> Option<String> {
+    fn finish_portal_login(&self, state: &str, now: u64) -> Option<String> {
+        let pending = self.portal_logins.lock().ok()?.remove(state)?;
+        (now.saturating_sub(pending.created) < PORTAL_LOGIN_TTL_SECS).then_some(pending.verifier)
+    }
+
+    /// The portal says that `user` is signed in there. Confirms this browser's session if it is
+    /// theirs already; it then follows the portal's, and the tokens it had are given back.
+    fn confirm_from_portal(&self, req: &HttpRequest, user: &User, now: u64) -> Option<Option<Tokens>> {
+        let cookie = req.cookie(SESSION_COOKIE)?;
+        let mut sessions = self.sessions.lock().ok()?;
+        let session = sessions.get_mut(&session_key(cookie.value()))?;
+        if session.expired(now) || session.user.login_id != user.login_id {
+            return None;
+        }
+        session.user = user.clone();
+        session.last_used = now;
+        session.confirmed = now;
+        Some(session.tokens.take())
+    }
+
+    /// Whether this browser's session follows the portal's sign-in.
+    fn follows_portal(&self, req: &HttpRequest) -> bool {
+        let Some(cookie) = req.cookie(SESSION_COOKIE) else { return false };
+        let Ok(sessions) = self.sessions.lock() else { return false };
+        sessions.get(&session_key(cookie.value())).is_some_and(|session| session.tokens.is_none())
+    }
+
+    fn start_session(&self, user: User, tokens: Option<Tokens>, now: u64) -> Option<String> {
         let id = random_token();
         let mut sessions = self.sessions.lock().ok()?;
         sessions.retain(|_, session| !session.expired(now));
@@ -414,7 +503,7 @@ impl AuthState {
     fn end_session(&self, req: &HttpRequest) -> Option<Tokens> {
         let cookie = req.cookie(SESSION_COOKIE)?;
         let session = self.sessions.lock().ok()?.remove(&session_key(cookie.value()))?;
-        Some(session.tokens)
+        session.tokens
     }
 }
 
@@ -635,7 +724,7 @@ pub async fn callback(req: HttpRequest, state: web::Data<AuthState>, query: web:
     let login_id = user.login_id;
     // This browser's previous session, if any, ends with the new one.
     state.end_session(&req);
-    let Some(session) = state.start_session(user, tokens, now) else {
+    let Some(session) = state.start_session(user, Some(tokens), now) else {
         return HttpResponse::InternalServerError().finish();
     };
     stats::record(Event::SignIn, Outcome::Ok);
@@ -647,36 +736,166 @@ pub async fn callback(req: HttpRequest, state: web::Data<AuthState>, query: web:
         .finish()
 }
 
-/// Whether sign-in is on, and who is signed in, for the page.
+/// Whether the request comes from this IDE's own page. SameSite isn't enough for that: the portal
+/// and anything else under its domain are the same site.
+fn from_own_page(config: &AuthConfig, req: &HttpRequest) -> bool {
+    req.headers().get("Origin").is_some_and(|origin| origin.as_bytes() == config.public_url.as_bytes())
+}
+
+fn portal_login_cookie(login_state: &str) -> String {
+    format!("{PORTAL_LOGIN_COOKIE}{}", &login_state[..16])
+}
+
+/// The config when signing in from the portal is on and the request may use it, or the refusal.
+fn portal_sign_in<'a>(state: &'a AuthState, req: &HttpRequest) -> Result<&'a AuthConfig, HttpResponse> {
+    match state.config.as_ref().filter(|config| config.auto_sign_in) {
+        None => Err(HttpResponse::NotFound().finish()),
+        Some(config) if !from_own_page(config, req) => Err(HttpResponse::Forbidden().finish()),
+        Some(config) => Ok(config),
+    }
+}
+
+#[post("/auth/portal/start")]
+pub async fn portal_start(req: HttpRequest, state: web::Data<AuthState>) -> HttpResponse {
+    if let Err(refusal) = portal_sign_in(&state, &req) {
+        return refusal;
+    }
+    let address = crate::client_address::wide_client_key(&req);
+    let (login_state, verifier) =
+        match AuthState::start(&state.portal_logins, PORTAL_LOGIN_TTL_SECS, &address, now_unix()) {
+            Ok(started) => started,
+            Err(response) => return response,
+        };
+    let name = portal_login_cookie(&login_state);
+    HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .cookie(cookie(&name, login_state.clone(), PORTAL_LOGIN_TTL_SECS as i64))
+        .json(json!({ "state": login_state, "challenge": challenge(&verifier) }))
+}
+
+#[derive(Deserialize)]
+pub struct PortalFinish {
+    state: String,
+    code: String,
+    /// The page is confirming a session it has. If that has ended meanwhile (they signed out in
+    /// another tab, say), it stays ended.
+    #[serde(default)]
+    renew: bool,
+}
+
+/// Trades the portal's one-time code for who is signed in there.
+async fn portal_identity(config: &AuthConfig, code: &str, verifier: &str) -> Result<User, PortalError> {
+    let body = json!({ "clientId": PORTAL_AUDIENCE, "code": code, "codeVerifier": verifier }).to_string();
+    let sent = portal_client(config)
+        .await?
+        .post(format!("{}/api/v1/connect/ide-identity", config.portal))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(body)
+        .send()
+        .await;
+    let answer: LoginAnswer = portal_answer("who is signed in to the portal", sent).await?;
+    if !answer.is_enabled {
+        return Err(PortalError::Rejected("the login is disabled".to_string()));
+    }
+    Ok(answer.user())
+}
+
+#[post("/auth/portal/finish")]
+pub async fn portal_finish(req: HttpRequest, state: web::Data<AuthState>, body: web::Json<PortalFinish>) -> HttpResponse {
+    let config = match portal_sign_in(&state, &req) {
+        Ok(config) => config,
+        Err(refusal) => return refusal,
+    };
+    // As in the callback: only the browser that started this sign-in can finish it.
+    let well_formed = body.state.len() == 64 && body.state.bytes().all(|b| b.is_ascii_hexdigit());
+    let name = if well_formed { portal_login_cookie(&body.state) } else { String::new() };
+    let refused = |status: actix_web::http::StatusCode, reason: &str| {
+        tracing::info!("sign-in from the portal didn't finish: {reason}");
+        let mut response = HttpResponse::build(status);
+        response.insert_header(("Cache-Control", "no-store"));
+        if well_formed {
+            response.cookie(cookie(&name, String::new(), 0));
+        }
+        response.json(json!({ "signedIn": false }))
+    };
+    let unauthorized = actix_web::http::StatusCode::UNAUTHORIZED;
+    if !well_formed || req.cookie(&name).map(|c| c.value().to_string()).as_deref() != Some(body.state.as_str()) {
+        return refused(unauthorized, "the state isn't this browser's");
+    }
+    let Some(verifier) = state.finish_portal_login(&body.state, now_unix()) else {
+        return refused(unauthorized, "an unknown or expired sign-in");
+    };
+    let user = match portal_identity(config, &body.code, &verifier).await {
+        Ok(user) => user,
+        Err(PortalError::Rejected(reason)) => return refused(unauthorized, &reason),
+        Err(PortalError::Unavailable(reason)) => {
+            return refused(actix_web::http::StatusCode::SERVICE_UNAVAILABLE, &reason)
+        }
+    };
+    let now = now_unix();
+    let answer = json!({ "signedIn": true, "id": user.login_id.to_string() });
+    let mut response = HttpResponse::Ok();
+    response.insert_header(("Cache-Control", "no-store")).cookie(cookie(&name, String::new(), 0));
+    match state.confirm_from_portal(&req, &user, now) {
+        // The same person: the session keeps its id, so nothing under way in another tab is cut off.
+        Some(tokens) => end_on_portal(config, tokens),
+        None if body.renew => return refused(unauthorized, "the session to confirm has ended"),
+        None => {
+            // Another person's session, if there is one, ends before this one starts.
+            end_on_portal(config, state.end_session(&req));
+            let login_id = user.login_id;
+            let Some(session) = state.start_session(user, None, now) else {
+                return HttpResponse::InternalServerError().finish();
+            };
+            stats::record(Event::SignIn, Outcome::Ok);
+            stats::record_user(login_id);
+            response.cookie(cookie(SESSION_COOKIE, session, MAX_AGE_SECS as i64));
+        }
+    }
+    response.json(answer)
+}
+
+/// Whether sign-in is on, and who is signed in, for the page. `portalPage` is there when signing in
+/// from the portal is on, and `followsPortal` when this session came from there.
 #[get("/api/auth/me")]
 pub async fn me(req: HttpRequest, state: web::Data<AuthState>) -> HttpResponse {
     let user = state.current_user(&req).await;
-    HttpResponse::Ok().insert_header(("Cache-Control", "no-store")).json(json!({
+    let mut answer = json!({
         "signInRequired": state.required(),
         "signedIn": user.is_some(),
-        "name": user.map(|u| u.name),
-    }))
+        "name": user.as_ref().map(|u| &u.name),
+    });
+    if let Some(page) = state.config.as_ref().and_then(AuthConfig::portal_page) {
+        answer["portalPage"] = json!(page);
+        answer["id"] = json!(user.as_ref().map(|u| u.login_id.to_string()));
+        answer["followsPortal"] = json!(user.is_some() && state.follows_portal(&req));
+    }
+    HttpResponse::Ok().insert_header(("Cache-Control", "no-store")).json(answer)
+}
+
+/// Tells the portal that the tokens of a session that ended aren't needed any more, without waiting
+/// for its answer.
+fn end_on_portal(config: &AuthConfig, tokens: Option<Tokens>) {
+    let Some(id_token) = tokens.and_then(|tokens| tokens.id_token) else { return };
+    let config = config.clone();
+    actix_web::rt::spawn(async move {
+        if let Ok(client) = portal_client(&config).await {
+            let url =
+                format!("{}/api/v1/connect/logout?{}", config.portal, form_encode(&[("id_token_hint", id_token.as_str())]));
+            if let Err(error) = client.get(url).send().await {
+                tracing::info!("sign-out: the portal didn't answer ({})", error.without_url());
+            }
+        }
+    });
 }
 
 /// Ends the session here and, as far as it can, on the portal. A cross-site form can't do this
 /// for someone: the cookie is SameSite=Lax, so it isn't sent with another site's POST.
 #[post("/auth/logout")]
 pub async fn logout(req: HttpRequest, state: web::Data<AuthState>) -> HttpResponse {
-    if let (Some(config), Some(tokens)) = (state.config.clone(), state.end_session(&req)) {
-        if let Some(id_token) = tokens.id_token {
-            actix_web::rt::spawn(async move {
-                if let Ok(client) = portal_client(&config).await {
-                    let url = format!(
-                        "{}/api/v1/connect/logout?{}",
-                        config.portal,
-                        form_encode(&[("id_token_hint", id_token.as_str())])
-                    );
-                    if let Err(error) = client.get(url).send().await {
-                        tracing::info!("sign-out: the portal didn't answer ({})", error.without_url());
-                    }
-                }
-            });
-        }
+    if let Some(config) = state.config.as_ref() {
+        end_on_portal(config, state.end_session(&req));
     }
     HttpResponse::NoContent()
         .insert_header(("Cache-Control", "no-store"))
@@ -692,10 +911,11 @@ pub(crate) fn signed_in_as(user: User) -> (AuthState, Cookie<'static>) {
         client_id: "c".into(),
         public_url: "https://ide.example".into(),
         egress_proxy: None,
+        auto_sign_in: false,
     };
     let state = AuthState::new(Some(config));
     let tokens = Tokens { access: "a".into(), refresh: None, id_token: None, access_expires: u64::MAX };
-    let session = state.start_session(user, tokens, now_unix()).unwrap();
+    let session = state.start_session(user, Some(tokens), now_unix()).unwrap();
     (state, Cookie::new(SESSION_COOKIE, session))
 }
 
@@ -759,6 +979,7 @@ mod tests {
             client_id: "SorobanSecurityPortal".into(),
             public_url: "https://ide.example".into(),
             egress_proxy: None,
+            auto_sign_in: false,
         };
         let url = config.authorize_url("discord", "st", "ch");
         assert_eq!(
@@ -799,7 +1020,7 @@ mod tests {
 
     #[actix_web::test]
     async fn one_address_cant_use_up_the_sign_ins_under_way() {
-        let config = AuthConfig { portal: "https://portal.example".into(), client_id: "c".into(), public_url: "https://ide.example".into(), egress_proxy: None };
+        let config = AuthConfig { portal: "https://portal.example".into(), client_id: "c".into(), public_url: "https://ide.example".into(), egress_proxy: None, auto_sign_in: false };
         let state = web::Data::new(AuthState::new(Some(config)));
         let app = actix_test::init_service(App::new().app_data(state.clone()).service(login)).await;
         let from = |address: &str| {
@@ -824,7 +1045,7 @@ mod tests {
 
     #[actix_web::test]
     async fn one_ipv6_site_counts_as_one_address_for_the_sign_ins_under_way() {
-        let config = AuthConfig { portal: "https://portal.example".into(), client_id: "c".into(), public_url: "https://ide.example".into(), egress_proxy: None };
+        let config = AuthConfig { portal: "https://portal.example".into(), client_id: "c".into(), public_url: "https://ide.example".into(), egress_proxy: None, auto_sign_in: false };
         let state = web::Data::new(AuthState::new(Some(config)));
         let app = actix_test::init_service(App::new().app_data(state).service(login)).await;
         let from = |address: String| {
@@ -912,7 +1133,7 @@ mod tests {
         let portal = Arc::new(FakePortal::default());
         *portal.enabled.lock().unwrap() = true;
         let base = start_fake_portal(portal.clone()).await;
-        let config = AuthConfig { portal: base, client_id: "SorobanSecurityPortal".into(), public_url: "https://ide.example".into(), egress_proxy: None };
+        let config = AuthConfig { portal: base, client_id: "SorobanSecurityPortal".into(), public_url: "https://ide.example".into(), egress_proxy: None, auto_sign_in: false };
         let state = web::Data::new(AuthState::new(Some(config)));
         let app = actix_test::init_service(App::new().app_data(state.clone()).service(login).service(callback).service(me).service(logout).service(gated)).await;
 
@@ -991,8 +1212,8 @@ mod tests {
 
         // When it's due the tokens are refreshed, long before they run out: after that the portal
         // refuses to.
-        let expires = || state.sessions.lock().unwrap()[&session_key(&session)].tokens.access_expires;
-        state.sessions.lock().unwrap().get_mut(&session_key(&session)).unwrap().tokens.access_expires -= 15 * 60;
+        let expires = || state.sessions.lock().unwrap()[&session_key(&session)].tokens.as_ref().unwrap().access_expires;
+        state.sessions.lock().unwrap().get_mut(&session_key(&session)).unwrap().tokens.as_mut().unwrap().access_expires -= 15 * 60;
         let before = expires();
         make_due();
         let response = actix_test::call_service(&app, with_session().uri("/gated").to_request()).await;
@@ -1029,7 +1250,7 @@ mod tests {
         let portal = Arc::new(FakePortal::default());
         *portal.enabled.lock().unwrap() = true;
         let base = start_fake_portal(portal.clone()).await;
-        let config = AuthConfig { portal: base, client_id: "SorobanSecurityPortal".into(), public_url: "https://ide.example".into(), egress_proxy: None };
+        let config = AuthConfig { portal: base, client_id: "SorobanSecurityPortal".into(), public_url: "https://ide.example".into(), egress_proxy: None, auto_sign_in: false };
         let state = web::Data::new(AuthState::new(Some(config)));
         let app = actix_test::init_service(App::new().app_data(state.clone()).service(login).service(callback).service(logout).service(gated)).await;
 
@@ -1087,7 +1308,7 @@ mod tests {
         let portal = Arc::new(FakePortal::default());
         *portal.enabled.lock().unwrap() = true;
         let base = start_fake_portal(portal.clone()).await;
-        let config = AuthConfig { portal: base, client_id: "SorobanSecurityPortal".into(), public_url: "https://ide.example".into(), egress_proxy: None };
+        let config = AuthConfig { portal: base, client_id: "SorobanSecurityPortal".into(), public_url: "https://ide.example".into(), egress_proxy: None, auto_sign_in: false };
         let state = web::Data::new(AuthState::new(Some(config)));
         let app = actix_test::init_service(App::new().app_data(state.clone()).service(login).service(callback)).await;
 
@@ -1124,6 +1345,265 @@ mod tests {
         // A sign-in in the IDE's own tab clears a mark an abandoned popup left.
         let response = actix_test::call_service(&app, actix_test::TestRequest::get().uri("/auth/login?with=google").to_request()).await;
         assert_eq!(cookie_value(&response, POPUP_COOKIE).as_deref(), Some(""));
+    }
+
+    /// A stand-in for the portal's one-time codes: `code-<login id>` is taken once, by the verifier
+    /// of the challenge in `challenge`.
+    #[derive(Default)]
+    struct FakeCodes {
+        challenge: Mutex<String>,
+        used: Mutex<Vec<String>>,
+        role: Mutex<&'static str>,
+        logouts: AtomicUsize,
+    }
+
+    async fn fake_identity(codes: web::Data<Arc<FakeCodes>>, body: web::Json<HashMap<String, String>>) -> HttpResponse {
+        let code = body["code"].clone();
+        let mut used = codes.used.lock().unwrap();
+        let fits = !used.contains(&code)
+            && body["clientId"] == "stellar-ide"
+            && challenge(&body["codeVerifier"]) == *codes.challenge.lock().unwrap();
+        used.push(code.clone());
+        match code.strip_prefix("code-").and_then(|id| id.parse::<i64>().ok()) {
+            Some(id) if fits => HttpResponse::Ok()
+                .json(json!({"loginId": id, "fullName": format!("Person {id}"), "role": *codes.role.lock().unwrap(), "isEnabled": true})),
+            _ => HttpResponse::Unauthorized().json(json!({"error": "invalid_code"})),
+        }
+    }
+
+    async fn portal_state(auto_sign_in: bool) -> (web::Data<AuthState>, Arc<FakeCodes>) {
+        let codes = Arc::new(FakeCodes::default());
+        let data = web::Data::new(codes.clone());
+        let server = HttpServer::new(move || {
+            App::new()
+                .app_data(data.clone())
+                .route("/api/v1/connect/ide-identity", web::post().to(fake_identity))
+                .route(
+                    "/api/v1/connect/logout",
+                    web::get().to(|codes: web::Data<Arc<FakeCodes>>| async move {
+                        codes.logouts.fetch_add(1, Ordering::SeqCst);
+                        HttpResponse::Ok().finish()
+                    }),
+                )
+        })
+        .workers(1)
+        .bind(("127.0.0.1", 0))
+        .unwrap();
+        let portal = format!("http://127.0.0.1:{}", server.addrs()[0].port());
+        actix_web::rt::spawn(server.run());
+        let config = AuthConfig { portal, client_id: "c".into(), public_url: "https://ide.example".into(), egress_proxy: None, auto_sign_in };
+        (web::Data::new(AuthState::new(Some(config))), codes)
+    }
+
+    macro_rules! portal_app {
+        ($state:expr) => {
+            actix_test::init_service(
+                App::new().app_data($state.clone()).service(portal_start).service(portal_finish).service(me).service(logout).service(gated),
+            )
+            .await
+        };
+    }
+
+    fn from_ide(uri: &str) -> actix_test::TestRequest {
+        actix_test::TestRequest::post().uri(uri).insert_header(("Origin", "https://ide.example"))
+    }
+
+    /// Starts a sign-in: its state, and the cookie the browser got.
+    macro_rules! start_portal_login {
+        ($app:expr, $codes:expr) => {{
+            let response = actix_test::call_service(&$app, from_ide("/auth/portal/start").to_request()).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers().get("Cache-Control").unwrap(), "no-store");
+            let set = response.response().cookies().next().unwrap().into_owned();
+            assert!(set.http_only().unwrap() && set.secure().unwrap() && set.same_site() == Some(SameSite::Lax));
+            let body: serde_json::Value = actix_test::read_body_json(response).await;
+            assert!(body.get("verifier").is_none() && body.as_object().unwrap().len() == 2, "{body}");
+            *$codes.challenge.lock().unwrap() = body["challenge"].as_str().unwrap().to_string();
+            (body["state"].as_str().unwrap().to_string(), Cookie::new(set.name().to_string(), set.value().to_string()))
+        }};
+    }
+
+    #[actix_web::test]
+    async fn whoever_is_signed_in_to_the_portal_is_signed_in_here() {
+        let (state, codes) = portal_state(true).await;
+        let app = portal_app!(state);
+        *codes.role.lock().unwrap() = "User";
+        let (login_state, login_cookie) = start_portal_login!(app, codes);
+        let finish = |code: &str, session: Option<&str>| {
+            let request = from_ide("/auth/portal/finish")
+                .cookie(login_cookie.clone())
+                .set_json(json!({"state": login_state, "code": code}));
+            match session {
+                Some(session) => request.cookie(Cookie::new(SESSION_COOKIE, session.to_string())).to_request(),
+                None => request.to_request(),
+            }
+        };
+        let response = actix_test::call_service(&app, finish("code-7", None)).await;
+        assert_eq!(response.status(), 200);
+        let session = cookie_value(&response, SESSION_COOKIE).unwrap();
+        assert_eq!(cookie_value(&response, login_cookie.name()).as_deref(), Some(""));
+        let body: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(body, json!({"signedIn": true, "id": "7"}));
+
+        // The same state doesn't work twice, whatever the code.
+        let response = actix_test::call_service(&app, finish("code-8", None)).await;
+        assert_eq!(response.status(), 401);
+        assert!(cookie_value(&response, SESSION_COOKIE).is_none());
+
+        let me_now = |session: &str| {
+            actix_test::TestRequest::get().uri("/api/auth/me").cookie(Cookie::new(SESSION_COOKIE, session.to_string())).to_request()
+        };
+        let body: serde_json::Value = actix_test::call_and_read_body_json(&app, me_now(&session)).await;
+        let page = state.config.as_ref().unwrap().portal_page().unwrap();
+        assert!(page.ends_with("/ide-signin.html"));
+        assert_eq!(body, json!({"signInRequired": true, "signedIn": true, "name": "Person 7", "id": "7", "portalPage": page, "followsPortal": true}));
+
+        // Renewed for the same person: the session keeps its id, and takes a changed role.
+        *codes.role.lock().unwrap() = "Admin";
+        let (login_state, login_cookie) = start_portal_login!(app, codes);
+        codes.used.lock().unwrap().clear();
+        let renewal = from_ide("/auth/portal/finish")
+            .cookie(login_cookie)
+            .cookie(Cookie::new(SESSION_COOKIE, session.clone()))
+            .set_json(json!({"state": login_state, "code": "code-7", "renew": true}))
+            .to_request();
+        let response = actix_test::call_service(&app, renewal).await;
+        assert_eq!(response.status(), 200);
+        assert!(cookie_value(&response, SESSION_COOKIE).is_none());
+        assert!(state.sessions.lock().unwrap()[&session_key(&session)].user.admin);
+
+        // A renewal only confirms: not somebody else's session, nor one that has ended, and it
+        // never starts one.
+        for (code, session) in [("code-8", Some(session.clone())), ("code-7", Some("ended".to_string())), ("code-7", None)] {
+            let (login_state, login_cookie) = start_portal_login!(app, codes);
+            codes.used.lock().unwrap().clear();
+            let mut renewal = from_ide("/auth/portal/finish")
+                .cookie(login_cookie)
+                .set_json(json!({"state": login_state, "code": code, "renew": true}));
+            if let Some(session) = session {
+                renewal = renewal.cookie(Cookie::new(SESSION_COOKIE, session));
+            }
+            let response = actix_test::call_service(&app, renewal.to_request()).await;
+            assert_eq!(response.status(), 401);
+            assert!(cookie_value(&response, SESSION_COOKIE).is_none());
+        }
+        let keys: Vec<_> = state.sessions.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys, [session_key(&session)]);
+        codes.used.lock().unwrap().clear();
+
+        // Somebody else: a new session, and the old one is gone.
+        let (login_state, login_cookie) = start_portal_login!(app, codes);
+        let other = from_ide("/auth/portal/finish")
+            .cookie(login_cookie)
+            .cookie(Cookie::new(SESSION_COOKIE, session.clone()))
+            .set_json(json!({"state": login_state, "code": "code-8"}))
+            .to_request();
+        let response = actix_test::call_service(&app, other).await;
+        let second = cookie_value(&response, SESSION_COOKIE).unwrap();
+        assert_ne!(second, session);
+        let keys: Vec<_> = state.sessions.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys, [session_key(&second)]);
+
+        // Without being confirmed it ends after an hour, used or not.
+        let ago = |secs: u64| {
+            let mut sessions = state.sessions.lock().unwrap();
+            sessions.get_mut(&session_key(&second)).unwrap().confirmed = now_unix() - secs;
+        };
+        ago(PORTAL_SESSION_SECS - 60);
+        let body: serde_json::Value = actix_test::call_and_read_body_json(&app, me_now(&second)).await;
+        assert_eq!(body["signedIn"], true);
+        ago(PORTAL_SESSION_SECS);
+        let body: serde_json::Value = actix_test::call_and_read_body_json(&app, me_now(&second)).await;
+        assert_eq!((&body["signedIn"], &body["id"], &body["followsPortal"]), (&json!(false), &json!(null), &json!(false)));
+    }
+
+    #[actix_web::test]
+    async fn a_sign_in_from_the_portal_needs_this_browser_this_page_and_a_good_code() {
+        let (state, codes) = portal_state(true).await;
+        let app = portal_app!(state);
+        for origin in [None, Some("https://portal.example"), Some("https://ide.example.evil.example"), Some("http://ide.example"), Some("null")] {
+            for uri in ["/auth/portal/start", "/auth/portal/finish"] {
+                let mut request = actix_test::TestRequest::post().uri(uri).set_json(json!({"state": "a".repeat(64), "code": "code-7"}));
+                if let Some(origin) = origin {
+                    request = request.insert_header(("Origin", origin));
+                }
+                assert_eq!(actix_test::call_service(&app, request.to_request()).await.status(), 403, "{uri} {origin:?}");
+            }
+        }
+        assert!(state.portal_logins.lock().unwrap().is_empty());
+
+        let (login_state, login_cookie) = start_portal_login!(app, codes);
+        let finish = |login_state: &str, code: &str| from_ide("/auth/portal/finish").set_json(json!({"state": login_state, "code": code}));
+        // Another browser, a cookie that isn't the state's, and things that aren't a state.
+        assert_eq!(actix_test::call_service(&app, finish(&login_state, "code-7").to_request()).await.status(), 401);
+        let wrong = Cookie::new(login_cookie.name().to_string(), "b".repeat(64));
+        assert_eq!(actix_test::call_service(&app, finish(&login_state, "code-7").cookie(wrong).to_request()).await.status(), 401);
+        for bad in ["", "abc", &"é".repeat(32), &"g".repeat(64)] {
+            assert_eq!(actix_test::call_service(&app, finish(bad, "code-7").to_request()).await.status(), 401, "{bad}");
+        }
+        assert!(codes.used.lock().unwrap().is_empty(), "the portal wasn't asked");
+        // A code the portal refuses uses the sign-in up.
+        assert_eq!(actix_test::call_service(&app, finish(&login_state, "bad").cookie(login_cookie.clone()).to_request()).await.status(), 401);
+        assert_eq!(actix_test::call_service(&app, finish(&login_state, "code-7").cookie(login_cookie).to_request()).await.status(), 401);
+        // And a minute is all it has.
+        let (login_state, login_cookie) = start_portal_login!(app, codes);
+        state.portal_logins.lock().unwrap().get_mut(&login_state).unwrap().created -= PORTAL_LOGIN_TTL_SECS;
+        assert_eq!(actix_test::call_service(&app, finish(&login_state, "code-7").cookie(login_cookie).to_request()).await.status(), 401);
+        assert!(state.sessions.lock().unwrap().is_empty());
+    }
+
+    #[actix_web::test]
+    async fn a_session_from_the_buttons_follows_the_portal_once_it_says_the_same_person() {
+        let (state, codes) = portal_state(true).await;
+        let app = portal_app!(state);
+        let user = User { login_id: 7, name: "Ada".into(), admin: false };
+        let tokens = Tokens { access: "a".into(), refresh: None, id_token: Some("i".into()), access_expires: u64::MAX };
+        let session = state.start_session(user, Some(tokens), now_unix()).unwrap();
+        let (login_state, login_cookie) = start_portal_login!(app, codes);
+        let request = from_ide("/auth/portal/finish")
+            .cookie(login_cookie)
+            .cookie(Cookie::new(SESSION_COOKIE, session.clone()))
+            .set_json(json!({"state": login_state, "code": "code-7"}))
+            .to_request();
+        assert_eq!(actix_test::call_service(&app, request).await.status(), 200);
+        assert!(state.sessions.lock().unwrap()[&session_key(&session)].tokens.is_none());
+        for _ in 0..100 {
+            if codes.logouts.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            actix_web::rt::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(codes.logouts.load(Ordering::SeqCst), 1, "the portal hears that its tokens aren't needed");
+        // Signing out ends it here.
+        let request = from_ide("/auth/logout").cookie(Cookie::new(SESSION_COOKIE, session)).to_request();
+        assert_eq!(actix_test::call_service(&app, request).await.status(), 204);
+        assert!(state.sessions.lock().unwrap().is_empty());
+    }
+
+    #[actix_web::test]
+    async fn signing_in_from_the_portal_is_off_unless_it_is_set() {
+        let (state, _) = portal_state(false).await;
+        let app = portal_app!(state);
+        for uri in ["/auth/portal/start", "/auth/portal/finish"] {
+            let request = from_ide(uri).set_json(json!({"state": "a".repeat(64), "code": "code-7"})).to_request();
+            assert_eq!(actix_test::call_service(&app, request).await.status(), 404);
+        }
+        let request = actix_test::TestRequest::get().uri("/api/auth/me").to_request();
+        let body: serde_json::Value = actix_test::call_and_read_body_json(&app, request).await;
+        assert_eq!(body, json!({"signInRequired": true, "signedIn": false, "name": null}));
+
+        let with = |value: &'static str| {
+            AuthConfig::from_lookup(move |name| match name {
+                "PORTAL_URL" => Some("https://portal.example".to_string()),
+                "IDE_PUBLIC_URL" => Some("https://ide.example".to_string()),
+                "PORTAL_AUTO_SIGN_IN" => Some(value.to_string()),
+                _ => None,
+            })
+        };
+        assert_eq!(with("").unwrap().unwrap().portal_page(), None);
+        assert_eq!(with("off").unwrap().unwrap().portal_page(), None);
+        assert_eq!(with("on").unwrap().unwrap().portal_page().as_deref(), Some("https://portal.example/ide-signin.html"));
+        assert!(with("yes").is_err());
     }
 
     #[actix_web::test]

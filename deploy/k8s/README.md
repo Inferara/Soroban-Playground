@@ -265,6 +265,7 @@ and apply (`verify.sh` then fails its sign-in checks). `src/auth.rs` describes h
 |----------|---------|------|
 | `PORTAL_URL` | none | the portal's address (`https://...`, nothing after the host); unset = sign-in off |
 | `IDE_PUBLIC_URL` | none | this IDE's own address, for the way back from the portal; required with `PORTAL_URL` |
+| `PORTAL_AUTO_SIGN_IN` | `off` | `on` signs in whoever is signed in to the portal, without a click; needs an IDE on the portal's own domain (see `../portal/README.md`) |
 | `PORTAL_CLIENT_ID` | `SorobanSecurityPortal` | the client id the portal expects |
 | `PORTAL_EGRESS_PROXY` | none | the egress proxy's Service (`name` or `name:port`, port 443 without one); the portal's host must then be on the list behind that port |
 | `BUILD_USER_HOURLY` | 30 | builds, tests and Scout runs a signed-in user may start in any hour |
