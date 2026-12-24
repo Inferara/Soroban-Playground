@@ -113,7 +113,7 @@ kubectl -n "$ns" get persistentvolumeclaim soropg-stats -o name >/dev/null || st
 # --- The policies with the build machine's address in them.
 address=$(build_machine_address "$ns") || stop "the Secret stellar-ide-build-tunnel has no public IPv4 address as its host"
 [ "$(grep -cF "cidr: $address_placeholder" "$policies")" -eq 1 ] || stop "$policies doesn't have the placeholder for the build machine's address exactly once"
-extra=$(extra_denied_address "$ns") || stop "the Secret stellar-ide-extra-deny doesn't hold one public IPv4 address"
+extra=$(extra_denied_addresses "$ns") || stop "the Secret stellar-ide-extra-deny doesn't hold public IPv4 addresses only"
 ready_policies=$(sed "s|cidr: $address_placeholder|cidr: $address/32|" "$policies" | with_extra_denied "$extra")
 ready_manifest=$(with_extra_denied "$extra" < "$manifest")
 

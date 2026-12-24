@@ -144,11 +144,12 @@ traffic, so TLS runs end to end. `EGRESS_DENY` holds our own public addresses an
 and service ranges. The home address in it is the one the IDE's name points at. `verify.sh`
 checks that it still matches, so a change of home address shows up there.
 
-One more address to refuse can be set without putting it in this repository:
+More addresses to refuse can be set without putting them in this repository, one or several with
+commas between them:
 
-    kubectl -n stellar-ide create secret generic stellar-ide-extra-deny --from-literal=address=<IPv4 address>
+    kubectl -n stellar-ide create secret generic stellar-ide-extra-deny --from-literal=address=<IPv4 address>,<IPv4 address>
 
-`apply.sh` puts it in the proxy's `EGRESS_DENY` and in its network policy. The build machine reads the
+`apply.sh` puts them in the proxy's `EGRESS_DENY` and in its network policy. The build machine reads the
 same from the file `/etc/ide-extra-deny` when `setup.sh` runs.
 
 Only the IDE pod may connect to the proxy. The proxy's own egress policy allows DNS and HTTPS to
