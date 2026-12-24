@@ -38,7 +38,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: server
-          image: ghcr.io/inferara/soropg-server@sha256:e3c77614d2a3ca3123d9af8db14e014f447e73f376c84abcd9aeb766a6aa05ea
+          image: ghcr.io/inferara/soropg-server@sha256:69acee4586074e5ac09b6d9764200fa6360f5ffba7076bad14effb87d3f3bd24
           ports:
             - name: http
               containerPort: 8080
@@ -102,10 +102,10 @@ spec:
               value: https://stellarsecurityportal.com
             - name: IDE_PUBLIC_URL
               value: https://ide.stellarsecurityportal.com
-            # "on" signs in whoever is signed in to the portal (README.md, "Signing in from the
-            # portal"). To go back to the buttons only: "off", and apply.
+            # Signs in whoever is signed in to the portal. The portal's own setting has to be on before
+            # this is applied (README.md, "Signing in from the portal").
             - name: PORTAL_AUTO_SIGN_IN
-              value: "off"
+              value: "on"
             - name: PORTAL_EGRESS_PROXY
               value: egress-proxy.stellar-ide.svc.cluster.local:9443
             - name: RUST_LOG
@@ -197,7 +197,7 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
         - name: proxy
-          image: ghcr.io/inferara/soropg-server@sha256:e3c77614d2a3ca3123d9af8db14e014f447e73f376c84abcd9aeb766a6aa05ea
+          image: ghcr.io/inferara/soropg-server@sha256:69acee4586074e5ac09b6d9764200fa6360f5ffba7076bad14effb87d3f3bd24
           command: ["/usr/local/bin/soroban-playground", "--egress-proxy", "0.0.0.0:8443"]
           ports:
             - name: tls
@@ -336,7 +336,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: tunnel
-          image: ghcr.io/inferara/soropg-server@sha256:e3c77614d2a3ca3123d9af8db14e014f447e73f376c84abcd9aeb766a6aa05ea
+          image: ghcr.io/inferara/soropg-server@sha256:69acee4586074e5ac09b6d9764200fa6360f5ffba7076bad14effb87d3f3bd24
           # A loop rather than a container that restarts: Kubernetes waits longer after each restart.
           command:
             - bash
