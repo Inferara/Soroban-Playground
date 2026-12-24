@@ -42,22 +42,26 @@ name resolves: the portal sends the browser back to that name.
 ## Signing in from the portal
 
 Somebody who is signed in to the portal can be signed in to the IDE as the same person without a
-click, in the Dev Tools page and in full screen. It has two switches; both must be on:
+click, in the Dev Tools page and in full screen. It has two switches:
 
-1. The portal's setting "Sign people in to the IDE from the portal" (Settings, Authentication), off
-   by default. This is the one to turn it on and off with.
-2. `PORTAL_AUTO_SIGN_IN` in `10-ide.yaml`: `on` here. By itself it signs nobody in: the IDE asks the
-   portal, is refused, and shows its buttons.
+1. The portal's setting "Sign people in to the IDE from the portal" (Settings, Authentication), off by
+   default. It takes effect within about 15 seconds, without a restart.
+2. `PORTAL_AUTO_SIGN_IN` in `10-ide.yaml`. Changing it means `apply.sh`, which restarts the server and
+   signs everybody out of the IDE.
 
-When somebody signs out of the portal, or somebody else signs in there, the IDE forgets the old person
-at once, and ends their session on the server as soon as it can reach it. For that the portal's hidden
-page (`/ide-signin.html`) has to be loaded in the IDE. If it can't be, the IDE doesn't hear of the
-change, and the old session ends by itself at most an hour after it was last confirmed.
+**On: the portal's setting first, then the IDE.** With only the portal's setting on, nothing changes for
+anybody. The other way round isn't harmless: with only the IDE's switch on, nobody is signed in by it, but
+the IDE already follows the portal. Somebody who signed in to the IDE with the buttons is signed out of it
+when they are signed in to the portal as somebody else, or sign out there.
 
-To go back, turn the portal's setting off. Nothing has to be deployed or restarted: the IDE shows
-its sign-in buttons, and people who were signed in this way are signed out within an hour. Setting
-`PORTAL_AUTO_SIGN_IN` to `off` and applying does the same, but restarts the server, which signs
-everybody out at once.
+**Off: the IDE first (`off`, `apply.sh`), then the portal's setting.** If it has to stop at once, turn the
+portal's setting off first: from then on nobody is signed in from the portal, and people who were are
+signed out of the IDE within an hour. Then set the IDE's switch to `off` as well, for the reason above.
+
+When somebody signs out of the portal, or somebody else signs in there, the IDE forgets the old person at
+once, and ends their session on the server as soon as it can reach it. For that the portal's hidden page
+(`/ide-signin.html`) has to be loaded in the IDE. If it can't be, the IDE doesn't hear of the change, and
+the old session ends by itself at most an hour after it was last confirmed.
 
 ## Steps
 

@@ -102,8 +102,8 @@ spec:
               value: https://stellarsecurityportal.com
             - name: IDE_PUBLIC_URL
               value: https://ide.stellarsecurityportal.com
-            # Signs in whoever is signed in to the portal, once the portal's own setting is on too.
-            # That setting is the switch to use (README.md, "Signing in from the portal").
+            # Signs in whoever is signed in to the portal. The portal's own setting has to be on before
+            # this is applied (README.md, "Signing in from the portal").
             - name: PORTAL_AUTO_SIGN_IN
               value: "on"
             - name: PORTAL_EGRESS_PROXY
