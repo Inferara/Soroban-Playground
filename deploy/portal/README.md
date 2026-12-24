@@ -42,13 +42,17 @@ name resolves: the portal sends the browser back to that name.
 ## Signing in from the portal
 
 Somebody who is signed in to the portal can be signed in to the IDE as the same person without a
-click, in the Dev Tools page and in full screen. It is off by default and has two switches; both
-must be on:
+click, in the Dev Tools page and in full screen. It has two switches; both must be on:
 
-1. The portal's setting "Sign people in to the IDE from the portal" (Settings, Authentication).
-2. `PORTAL_AUTO_SIGN_IN` in `10-ide.yaml`: `on`, then `apply.sh`.
+1. The portal's setting "Sign people in to the IDE from the portal" (Settings, Authentication), off
+   by default. This is the one to turn it on and off with.
+2. `PORTAL_AUTO_SIGN_IN` in `10-ide.yaml`: `on` here. By itself it signs nobody in: the IDE asks the
+   portal, is refused, and shows its buttons.
 
-The portal must run a version with that setting before the IDE's switch is turned on.
+When somebody signs out of the portal, or somebody else signs in there, the IDE forgets the old person
+at once, and ends their session on the server as soon as it can reach it. For that the portal's hidden
+page (`/ide-signin.html`) has to be loaded in the IDE. If it can't be, the IDE doesn't hear of the
+change, and the old session ends by itself at most an hour after it was last confirmed.
 
 To go back, turn the portal's setting off. Nothing has to be deployed or restarted: the IDE shows
 its sign-in buttons, and people who were signed in this way are signed out within an hour. Setting
