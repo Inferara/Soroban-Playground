@@ -15,22 +15,36 @@ const PORTAL_SIGN_IN_LIMIT_MS = 8000;
 // How often the session here is confirmed. The server ends it an hour after the last time.
 const PORTAL_RENEW_MS = 15 * 60 * 1000;
 
+// How often it's checked whether there is something to do: a renewal, or a session still to be ended.
+const PORTAL_TICK_MS = 5 * 1000;
+
 // `send` posts a message to the portal's page. `getState` is the sign-in state sign-in.js keeps, and
-// `refresh` asks the server for it again. `signOut` ends the session here and says whether it did.
-// `post` posts JSON to this server and gives the answer's JSON, or throws. `showProgress` shows or
-// removes "Signing in…".
-function createPortalSignIn({ send, getState, refresh, signOut, post, showProgress, storage, now = Date.now, limitMs = PORTAL_SIGN_IN_LIMIT_MS }) {
+// `refresh` asks the server for it again. `drop(id)` makes the page forget that person at once and stop
+// using their session, `endSession(id)` ends it on the server and says whether it's gone, and
+// `release()` lets the page use the browser's session again. `post` posts JSON to this server and gives
+// the answer's JSON, or throws. `showProgress` shows or removes "Signing in…".
+function createPortalSignIn({ send, getState, refresh, drop, endSession, release, post, showProgress, storage, now = Date.now, limitMs = PORTAL_SIGN_IN_LIMIT_MS }) {
   let portalId; // Who is signed in to the portal: an id, null for nobody, undefined until it answers.
   let failedFor = null; // Not tried again for the same person until the page is opened anew.
   let renewAt = 0;
+  let dropped = null; // Whose session the page has stopped using, until the server has ended it.
   let waiting = null; // The code that was asked for: { request, resolve }.
   let requests = 0;
+  let queued = 0;
   let queue = Promise.resolve();
 
   // One thing at a time: a sign-out that arrives during a sign-in is handled after it.
   function enqueue(task) {
-    queue = queue.then(task).catch(() => {});
+    queued += 1;
+    queue = queue.then(task).catch(() => {}).then(() => { queued -= 1; });
     return queue;
+  }
+
+  // No step may hold up the queue for good, whatever its own limit: after this long it has failed.
+  function within(step) {
+    let timer;
+    const limit = new Promise((resolve) => { timer = setTimeout(resolve, limitMs + 1000, false); });
+    return Promise.race([Promise.resolve(step).catch(() => false), limit]).finally(() => clearTimeout(timer));
   }
 
   function askForCode(challenge, signal) {
@@ -42,6 +56,42 @@ function createPortalSignIn({ send, getState, refresh, signOut, post, showProgre
     });
   }
 
+  function stopUsing(id) {
+    dropped = id;
+    drop(id);
+  }
+
+  // Stops using the session here if the portal's sign-in is gone or somebody else's by now. `before` is
+  // who was signed in to the portal until this. Not for somebody who signed in with the buttons and was
+  // never signed in to the portal here, nor for one who came after the portal's person signed out here.
+  function leaveIfOver(before) {
+    const state = getState();
+    if (!state.signedIn) return;
+    const over = portalId === null
+      ? state.followsPortal || before
+      : state.id !== portalId && storage.getItem(PORTAL_SIGN_IN_OFF_KEY) !== portalId;
+    if (over) stopUsing(state.id);
+  }
+
+  // Ends the dropped session on the server. Until that has worked, nobody is signed in here.
+  async function settle() {
+    if (dropped === null) return true;
+    if (dropped === portalId) {
+      // Back to the same person before their session was ended.
+      dropped = null;
+      release();
+      await within(refresh());
+      return true;
+    }
+    const id = dropped;
+    if (!(await within(endSession(id)))) return false;
+    if (dropped === id) {
+      dropped = null;
+      release();
+    }
+    return dropped === null;
+  }
+
   async function signInAs(id) {
     const { signedIn: renewal, followsPortal } = getState();
     if (!renewal) showProgress(true);
@@ -49,32 +99,33 @@ function createPortalSignIn({ send, getState, refresh, signOut, post, showProgre
       const signal = AbortSignal.timeout(limitMs);
       const started = await post('/auth/portal/start', {}, signal);
       const answer = await askForCode(started.challenge, signal);
-      if (typeof answer.code !== 'string') throw new Error('no code');
+      // Somebody else is signed in to the portal by now, and this page hasn't heard.
+      if (answer.id != null && String(answer.id) !== id) hear({ type: 'user', id: answer.id });
+      if (typeof answer.code !== 'string' || portalId !== id) throw new Error('no code');
       await post('/auth/portal/finish', { state: started.state, code: answer.code, renew: renewal }, signal);
     } catch (error) {
       if (!followsPortal) failedFor = id;
     } finally {
       waiting = null;
       renewAt = now() + PORTAL_RENEW_MS;
-      await refresh();
+      // The portal's person changed meanwhile: this one isn't shown any more.
+      if (portalId !== id) stopUsing(id);
+      await within(refresh());
       if (!renewal) showProgress(false);
     }
   }
 
   async function follow(id, before) {
     if (id !== portalId) return; // Something newer has been heard.
+    if (id === null) storage.removeItem(PORTAL_SIGN_IN_OFF_KEY);
+    leaveIfOver(before);
+    if (!(await settle()) || id !== portalId || id === null) return;
     let state = getState();
-    if (id === null) {
-      storage.removeItem(PORTAL_SIGN_IN_OFF_KEY);
-      // Not somebody who signed in with the buttons and was never signed in to the portal here.
-      if (state.signedIn && (state.followsPortal || before)) await signOut();
-      return;
-    }
     const off = storage.getItem(PORTAL_SIGN_IN_OFF_KEY);
     if (off === id) {
       // They signed out here, perhaps in another tab, which this one hasn't heard of.
       if (state.signedIn && state.id === id) {
-        await refresh();
+        await within(refresh());
         state = getState();
       }
       // Only a sign-in with the buttons as the same person takes that back.
@@ -85,35 +136,35 @@ function createPortalSignIn({ send, getState, refresh, signOut, post, showProgre
       return;
     }
     if (off) storage.removeItem(PORTAL_SIGN_IN_OFF_KEY);
-    if (state.signedIn && state.id !== id) {
-      // Somebody else: the old session is gone before the new one is asked for.
-      if (!(await signOut())) return;
-      state = getState();
-      if (state.signedIn) return;
-    }
     if (failedFor === id) return;
     await signInAs(id);
   }
 
+  // A message from the portal's page. The caller has checked where it came from.
+  function hear(message) {
+    if (!message || typeof message !== 'object') return queue;
+    if (message.type === 'code' && waiting && message.request === waiting.request) waiting.resolve(message);
+    if (message.type !== 'user') return queue;
+    if (message.id !== null && !/^[0-9]+$/.test(String(message.id))) return queue;
+    const before = portalId;
+    portalId = message.id === null ? null : String(message.id);
+    const id = portalId;
+    leaveIfOver(before); // At once, whatever is still under way.
+    return enqueue(() => follow(id, before));
+  }
+
   return {
-    // A message from the portal's page. The caller has checked where it came from.
-    hear(message) {
-      if (!message || typeof message !== 'object') return queue;
-      if (message.type === 'code' && waiting && message.request === waiting.request) waiting.resolve(message);
-      if (message.type !== 'user') return queue;
-      if (message.id !== null && !/^[0-9]+$/.test(String(message.id))) return queue;
-      const before = portalId;
-      portalId = message.id === null ? null : String(message.id);
-      const id = portalId;
-      return enqueue(() => follow(id, before));
-    },
+    hear,
     ask() {
       send({ type: 'who' });
     },
-    // Called now and then: confirms the session when it is time to.
+    // Called now and then: tries again to end a session that is over, and confirms the one there is
+    // when it is time to.
     tick() {
+      if (queued) return queue;
       const state = getState();
-      if (portalId && state.signedIn && state.followsPortal && now() >= renewAt) return enqueue(() => follow(portalId, portalId));
+      const due = portalId && state.signedIn && state.followsPortal && now() >= renewAt;
+      if (dropped !== null || due) return enqueue(() => follow(portalId, portalId));
       return queue;
     },
     // The person is about to sign out here with the button.
@@ -151,13 +202,13 @@ async function postToServer(path, body, signal) {
   return response.json();
 }
 
-// Starts following the portal's sign-in. `hooks` are getState, refresh, signOut and showProgress.
+// Starts following the portal's sign-in. `hooks` are the ones of createPortalSignIn that sign-in.js has.
 function startPortalSignIn(portalPage, hooks) {
   let follower;
   const page = openPortalPage(portalPage, (message) => follower.hear(message));
   follower = createPortalSignIn({ ...hooks, send: page.send, post: postToServer, storage: window.localStorage });
   page.open(() => follower.ask());
-  setInterval(() => follower.tick(), 60 * 1000);
+  setInterval(() => follower.tick(), PORTAL_TICK_MS);
   // Back to this page: the portal's sign-in may have run out meanwhile, which isn't announced.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') follower.ask();

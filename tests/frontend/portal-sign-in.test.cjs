@@ -4,13 +4,15 @@ const assert = require('node:assert/strict');
 const {
   createPortalSignIn, openPortalPage, PORTAL_SIGN_IN_OFF_KEY, PORTAL_RENEW_MS,
 } = require('../../frontend/js/portal-sign-in.js');
-const { setSignInState, signOutInPlace } = require('../../frontend/js/sign-in.js');
+const {
+  setSignInState, dropSession, releaseSession, endSessionOf, fetchWithoutDropped, fetchSignInState,
+} = require('../../frontend/js/sign-in.js');
 
 // The IDE's server and the portal's page, with a record of what happened in what order.
 function world({ session = null, code = 'c0de', finish = true, limitMs = 200 } = {}) {
   const log = [];
   const stored = new Map();
-  const w = { log, stored, session, code, finish, clock: 1_000_000, portal: null, logoutWorks: true };
+  const w = { log, stored, session, code, finish, clock: 1_000_000, portal: null, end: 'works', dropped: null };
   let shown = session;
   const view = () => (shown ? { signedIn: true, ...shown } : { signedIn: false, id: null });
   w.follower = createPortalSignIn({
@@ -18,11 +20,18 @@ function world({ session = null, code = 'c0de', finish = true, limitMs = 200 } =
     now: () => w.clock,
     storage: { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v), removeItem: (k) => stored.delete(k) },
     getState: view,
-    refresh: async () => { shown = w.session; log.push(`shows ${shown ? shown.id : 'nobody'}`); },
-    signOut: async () => {
-      if (!w.logoutWorks) return false;
-      w.session = shown = null;
-      log.push('signed out');
+    refresh: async () => {
+      if (w.refreshHangs) return new Promise(() => {});
+      shown = w.session && w.session.id !== w.dropped ? w.session : null;
+      log.push(`shows ${shown ? shown.id : 'nobody'}`);
+    },
+    drop: (id) => { w.dropped = id; shown = null; log.push(`drops ${id}`); },
+    release: () => { w.dropped = null; },
+    endSession: async (id) => {
+      log.push(`ends ${id}`);
+      if (w.end === 'fails') return false;
+      if (w.end === 'hangs') return new Promise(() => {});
+      if (w.session?.id === id) w.session = null;
       return true;
     },
     showProgress: (busy) => log.push(busy ? 'busy' : 'not busy'),
@@ -31,14 +40,14 @@ function world({ session = null, code = 'c0de', finish = true, limitMs = 200 } =
       if (path.endsWith('start')) return { state: 's', challenge: 'ch' };
       assert.deepEqual(body, { state: 's', code: 'c0de', renew: view().signedIn });
       if (!w.finish || (body.renew && !w.session)) throw new Error('HTTP 401');
-      w.session = { id: w.portal, followsPortal: true };
+      w.session = { id: w.codeFor ?? w.portal, followsPortal: true };
       return {};
     },
     send: (message) => {
       if (message.type !== 'code') return;
       assert.equal(message.challenge, 'ch');
       if (w.code === 'silent') return; // No answer at all.
-      setImmediate(() => w.follower.hear({ type: 'code', request: message.request, id: w.portal, code: w.code }));
+      setImmediate(() => w.follower.hear({ type: 'code', request: message.request, id: w.codeFor ?? w.portal, code: w.code }));
     },
   });
   w.portalSays = (id) => { w.portal = id; return w.follower.hear({ type: 'user', id }); };
@@ -83,21 +92,67 @@ test('signing out of the portal signs out here, however the session began', asyn
   const w = world();
   await w.portalSays('7');
   await w.portalSays(null);
-  assert.equal(w.log.at(-1), 'signed out');
+  assert.deepEqual(w.log.slice(-2), ['drops 7', 'ends 7']);
   // Closed while they signed out of the portal: at the next opening.
   const later = world({ session: { id: '7', followsPortal: true } });
   await later.portalSays(null);
-  assert.deepEqual(later.log, ['signed out']);
+  assert.deepEqual(later.log, ['drops 7', 'ends 7']);
 });
 
 test("another person on the portal: the old session is gone before the new one is asked for", async () => {
   const w = world({ session: { id: '7', followsPortal: true } });
   await w.portalSays('8');
-  assert.deepEqual(w.log, ['signed out', 'busy', ...SIGN_IN, 'shows 8', 'not busy']);
-  const stuck = world({ session: { id: '7', followsPortal: true } });
-  stuck.logoutWorks = false;
-  await stuck.portalSays('8');
-  assert.deepEqual(stuck.log, [], "without a sign-out the new one isn't started");
+  assert.deepEqual(w.log, ['drops 7', 'ends 7', 'busy', ...SIGN_IN, 'shows 8', 'not busy']);
+});
+
+for (const end of ['fails', 'hangs']) {
+  test(`ending the old session ${end}: they are gone from the page at once, and it's tried until it works`, async () => {
+    for (const next of ['8', null]) {
+      const w = world({ session: { id: '7', followsPortal: true }, limitMs: 20 });
+      w.end = end;
+      const heard = w.portalSays(next);
+      assert.deepEqual(w.log, ['drops 7'], 'before anything is asked of the server');
+      await heard;
+      await w.follower.tick();
+      assert.deepEqual(w.log, ['drops 7', 'ends 7', 'ends 7'], 'and nobody is signed in meanwhile');
+      w.end = 'works';
+      await w.follower.tick();
+      assert.deepEqual(w.log.slice(3), next ? ['ends 7', 'busy', ...SIGN_IN, 'shows 8', 'not busy'] : ['ends 7']);
+      assert.equal(w.dropped, null);
+      const steps = w.log.length;
+      await w.follower.tick();
+      assert.equal(w.log.length, steps, 'no more tries');
+    }
+  });
+}
+
+test('back to the same person before their session was ended: it goes on, and no more tries', async () => {
+  const w = world({ session: { id: '7', followsPortal: true } });
+  w.end = 'fails';
+  await w.portalSays(null);
+  await w.portalSays('7');
+  w.log.length = 0;
+  await w.follower.tick();
+  assert.ok(!w.log.includes('ends 7'));
+  assert.deepEqual([w.session.id, w.dropped], ['7', null]);
+});
+
+test('no step holds up a later sign-out for good', async () => {
+  const w = world({ limitMs: 20 });
+  w.refreshHangs = true;
+  await w.portalSays('7');
+  w.refreshHangs = false;
+  await w.portalSays('7');
+  await w.portalSays(null);
+  assert.equal(w.session, null);
+});
+
+test('somebody else by the time the code is made: the first one is never shown', async () => {
+  const w = world();
+  w.codeFor = '8';
+  await w.portalSays('7');
+  await w.follower.hear({ type: 'user', id: '8' });
+  assert.ok(!w.log.includes('shows 7') && w.log.includes('shows 8'), w.log.join());
 });
 
 test('a sign-out during a sign-in is carried out after it', async () => {
@@ -107,7 +162,8 @@ test('a sign-out during a sign-in is carried out after it', async () => {
   await w.follower.hear({ type: 'user', id: null });
   await first;
   assert.equal(w.session, null);
-  assert.equal(w.log.at(-1), 'signed out');
+  assert.equal(w.log.at(-1), 'ends 7');
+  assert.ok(!w.log.includes('shows 7'));
 });
 
 test('the sign out button here keeps the automatic sign-in off until the portal changes', async () => {
@@ -216,13 +272,52 @@ test('losing the sign-in leaves the editor, the projects and the page alone', as
   globalThis.localStorage = watched('localStorage');
   globalThis.editor = watched('editor');
   const realFetch = globalThis.fetch;
-  globalThis.fetch = async (path) => { assert.equal(path, '/auth/logout'); return new Response(null, { status: 204 }); };
+  globalThis.fetch = async (path) => { assert.equal(path, '/auth/portal/end'); return new Response(null, { status: 204 }); };
   try {
     setSignInState({ signInRequired: true, signedIn: true, name: 'Ada', id: '7', followsPortal: true });
-    assert.equal(await signOutInPlace(), true);
+    dropSession('7');
+    assert.equal(await endSessionOf('7'), true);
+    releaseSession();
     assert.deepEqual(touched, []);
   } finally {
     globalThis.fetch = realFetch;
     for (const name of ['document', 'window', 'localStorage', 'editor']) delete globalThis[name];
+  }
+});
+
+test("a dropped session is used for nothing more, and an old answer doesn't bring it back", async () => {
+  const sent = [];
+  let answer = { signInRequired: true, signedIn: true, name: 'Ada', id: '7', followsPortal: true };
+  let hold = null;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (path, init) => {
+    sent.push([path, init?.credentials]);
+    if (path !== '/api/auth/me') return new Response(null, { status: 503 });
+    assert.ok(init.signal, 'it has a limit');
+    const body = JSON.stringify(answer);
+    if (hold) await hold;
+    return new Response(body);
+  };
+  try {
+    await fetchWithoutDropped('/compile', { method: 'POST' });
+    let go;
+    hold = new Promise((resolve) => { go = resolve; });
+    const early = fetchSignInState();
+    dropSession('7');
+    go();
+    hold = null;
+    assert.equal(await early, null, 'asked before, answered after');
+    await fetchWithoutDropped('/compile', { method: 'POST' });
+    assert.deepEqual(sent.filter(([path]) => path === '/compile').map(([, how]) => how), [undefined, 'omit']);
+    assert.deepEqual([(await fetchSignInState()).signedIn, (await fetchSignInState()).name], [false, null]);
+    assert.equal(await endSessionOf('7'), false);
+    // Somebody who signs in with the buttons meanwhile is shown.
+    answer = { ...answer, id: '9', name: 'Eve' };
+    assert.equal((await fetchSignInState()).name, 'Eve');
+    releaseSession();
+    await fetchWithoutDropped('/compile');
+    assert.equal(sent.at(-1)[1], undefined);
+  } finally {
+    globalThis.fetch = realFetch;
   }
 });

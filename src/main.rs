@@ -161,6 +161,7 @@ async fn main() -> std::io::Result<()> {
             .service(auth::logout)
             .service(auth::portal_start)
             .service(auth::portal_finish)
+            .service(auth::portal_end)
             .service(routes::compile::compile)
             .service(routes::test::test)
             .service(routes::scout_audit::scout_audit)
