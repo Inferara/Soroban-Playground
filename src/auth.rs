@@ -500,6 +500,16 @@ impl AuthState {
         Some(id)
     }
 
+    /// Ends this browser's session if it is the one of `login_id`.
+    fn end_session_of(&self, req: &HttpRequest, login_id: &str) -> Option<Tokens> {
+        let key = session_key(req.cookie(SESSION_COOKIE)?.value());
+        let mut sessions = self.sessions.lock().ok()?;
+        if sessions.get(&key)?.user.login_id.to_string() != login_id {
+            return None;
+        }
+        sessions.remove(&key)?.tokens
+    }
+
     fn end_session(&self, req: &HttpRequest) -> Option<Tokens> {
         let cookie = req.cookie(SESSION_COOKIE)?;
         let session = self.sessions.lock().ok()?.remove(&session_key(cookie.value()))?;
@@ -854,6 +864,24 @@ pub async fn portal_finish(req: HttpRequest, state: web::Data<AuthState>, body: 
         }
     }
     response.json(answer)
+}
+
+#[derive(Deserialize)]
+pub struct PortalEnd {
+    id: String,
+}
+
+/// Ends this browser's session if it is that person's, for when their portal sign-in is gone. The page
+/// tries again until this has worked, so by then the session may be the next person's: that one stays.
+/// For the same reason the cookie isn't touched; without its session it leads nowhere.
+#[post("/auth/portal/end")]
+pub async fn portal_end(req: HttpRequest, state: web::Data<AuthState>, body: web::Json<PortalEnd>) -> HttpResponse {
+    let config = match portal_sign_in(&state, &req) {
+        Ok(config) => config,
+        Err(refusal) => return refusal,
+    };
+    end_on_portal(config, state.end_session_of(&req, &body.id));
+    HttpResponse::NoContent().insert_header(("Cache-Control", "no-store")).finish()
 }
 
 /// Whether sign-in is on, and who is signed in, for the page. `portalPage` is there when signing in
@@ -1398,7 +1426,7 @@ mod tests {
     macro_rules! portal_app {
         ($state:expr) => {
             actix_test::init_service(
-                App::new().app_data($state.clone()).service(portal_start).service(portal_finish).service(me).service(logout).service(gated),
+                App::new().app_data($state.clone()).service(portal_start).service(portal_finish).service(portal_end).service(me).service(logout).service(gated),
             )
             .await
         };
@@ -1581,6 +1609,33 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn only_the_named_persons_session_is_ended_from_the_portal() {
+        let (state, _) = portal_state(true).await;
+        let app = portal_app!(state);
+        let user = User { login_id: 7, name: "Ada".into(), admin: false };
+        let session = state.start_session(user, None, now_unix()).unwrap();
+        let end = |id: &str, origin: &'static str, session: &str| {
+            actix_test::TestRequest::post()
+                .uri("/auth/portal/end")
+                .insert_header(("Origin", origin))
+                .cookie(Cookie::new(SESSION_COOKIE, session.to_string()))
+                .set_json(json!({ "id": id }))
+                .to_request()
+        };
+        // Late, when the next person is signed in, or from another page: nothing ends.
+        for (id, origin, status) in [("8", "https://ide.example", 204), ("", "https://ide.example", 204), ("7", "https://portal.example", 403)] {
+            assert_eq!(actix_test::call_service(&app, end(id, origin, &session)).await.status(), status);
+            assert_eq!(state.sessions.lock().unwrap().len(), 1);
+        }
+        let response = actix_test::call_service(&app, end("7", "https://ide.example", &session)).await;
+        assert_eq!(response.status(), 204);
+        assert!(response.response().cookies().next().is_none());
+        assert!(state.sessions.lock().unwrap().is_empty());
+        // Again, with nothing left to end.
+        assert_eq!(actix_test::call_service(&app, end("7", "https://ide.example", &session)).await.status(), 204);
+    }
+
+    #[actix_web::test]
     async fn signing_in_from_the_portal_is_off_unless_it_is_set() {
         let (state, _) = portal_state(false).await;
         let app = portal_app!(state);
@@ -1588,6 +1643,8 @@ mod tests {
             let request = from_ide(uri).set_json(json!({"state": "a".repeat(64), "code": "code-7"})).to_request();
             assert_eq!(actix_test::call_service(&app, request).await.status(), 404);
         }
+        let request = from_ide("/auth/portal/end").set_json(json!({"id": "7"})).to_request();
+        assert_eq!(actix_test::call_service(&app, request).await.status(), 404);
         let request = actix_test::TestRequest::get().uri("/api/auth/me").to_request();
         let body: serde_json::Value = actix_test::call_and_read_body_json(&app, request).await;
         assert_eq!(body, json!({"signInRequired": true, "signedIn": false, "name": null}));

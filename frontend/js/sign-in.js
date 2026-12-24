@@ -45,6 +45,15 @@ let signInState = { signInRequired: false, signedIn: false, name: null };
 let signInEnded = false;
 // Follows the portal's own sign-in (portal-sign-in.js), where the server has that on.
 let portalSignIn = null;
+// Whose session this page has stopped using, while the server still has to end it.
+let droppedId = null;
+// Goes up with every such change: an answer to an earlier question about the sign-in is out of date.
+let sessionChanges = 0;
+// The browser's own fetch: the page's is replaced where the portal is followed.
+const sessionFetch = (input, init) => browserFetch(input, init);
+let browserFetch = (input, init) => fetch(input, init);
+// The server's answer about a sign-in is waited for this long.
+const SIGN_IN_LIMIT_MS = 8000;
 
 // Takes a new sign-in state, and shows it if it changed.
 function setSignInState(state) {
@@ -188,25 +197,54 @@ function addFullScreenLink() {
 }
 
 async function fetchSignInState() {
+  const asked = sessionChanges;
   try {
-    const response = await fetch('/api/auth/me', { cache: 'no-store' });
-    if (response.ok) return await response.json();
+    const response = await sessionFetch('/api/auth/me', { cache: 'no-store', signal: AbortSignal.timeout(SIGN_IN_LIMIT_MS) });
+    if (!response.ok) return null;
+    const state = await response.json();
+    if (asked !== sessionChanges) return null;
+    // Still there on the server, but over for this page.
+    if (droppedId !== null && state.id === droppedId) return { ...state, signedIn: false, name: null, id: null, followsPortal: false };
+    return state;
   } catch (error) {
     // Without an answer the page works as before; the server still refuses what needs sign-in.
   }
   return null;
 }
 
-// Signs out without reloading the page, for when the portal's sign-in is gone. Says whether it worked.
-async function signOutInPlace() {
+// For when somebody's portal sign-in is gone: the page forgets them at once, without a reload, and
+// uses their session for nothing more. The cookie can't be removed from here, so until the server has
+// ended the session, requests go without it.
+function dropSession(id) {
+  droppedId = id;
+  sessionChanges += 1;
+  setSignInState({ ...signInState, signedIn: false, name: null, id: null, followsPortal: false });
+}
+
+function releaseSession() {
+  droppedId = null;
+  sessionChanges += 1;
+}
+
+// `fetch`, without the cookie while a session is being dropped.
+function fetchWithoutDropped(input, init) {
+  return droppedId === null ? sessionFetch(input, init) : sessionFetch(input, { ...init, credentials: 'omit' });
+}
+
+// Ends this browser's session if it is that person's, and says whether it's gone.
+async function endSessionOf(id) {
   try {
-    const response = await fetch('/auth/logout', { method: 'POST' });
-    if (!response.ok) return false;
+    const response = await sessionFetch('/auth/portal/end', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+      signal: AbortSignal.timeout(SIGN_IN_LIMIT_MS),
+    });
+    return response.ok || response.status === 404; // 404: a restarted server without this, and so without the session.
   } catch (error) {
-    return false; // The server ends such a session by itself within the hour.
+    return false; // Tried again soon. The server ends such a session by itself within the hour.
   }
-  setSignInState({ signInRequired: true, signedIn: false, name: null, id: null });
-  return true;
 }
 
 function showSignInProgress(slot, busy) {
@@ -234,13 +272,17 @@ async function initSignIn() {
   signInState = (await fetchSignInState()) || signInState;
   if (slot) renderSignIn(slot, signInState, notice);
   if (signInState.portalPage) {
+    browserFetch = window.fetch.bind(window);
+    window.fetch = fetchWithoutDropped;
     portalSignIn = startPortalSignIn(signInState.portalPage, {
       getState: () => signInState,
       refresh: async () => {
         const state = await fetchSignInState();
         if (state) setSignInState(state);
       },
-      signOut: signOutInPlace,
+      drop: dropSession,
+      endSession: endSessionOf,
+      release: releaseSession,
       showProgress: (busy) => showSignInProgress(slot, busy),
     });
   }
@@ -262,6 +304,6 @@ async function initSignIn() {
 if (typeof module !== 'undefined') {
   module.exports = {
     signInRefusalMessage, describeFailedResponse, setSignInState, takeSignInResult, SIGN_IN_ENDED, SIGN_IN_RESULT_MESSAGES,
-    openSignInWindow, signOutInPlace, showSignInProgress,
+    openSignInWindow, dropSession, releaseSession, endSessionOf, fetchWithoutDropped, fetchSignInState, showSignInProgress,
   };
 }
